@@ -1,0 +1,17 @@
+
+/* Phase 4: history & diff */
+.ngb-output-tall { max-height: 60vh; }
+.ngb-diff-line { font-family: var(--font-monospace); font-size: var(--font-smaller); white-space: pre-wrap; word-break: break-word; }
+.ngb-diff-add  { color: var(--color-green, #08b94e); background: rgba(8, 185, 78, 0.08); }
+.ngb-diff-del  { color: var(--color-red, #e93147); background: rgba(233, 49, 71, 0.08); }
+.ngb-diff-hunk { color: var(--text-accent); }
+.ngb-diff-meta { color: var(--text-muted); }
+.ngb-history-row {
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--radius-m);
+  padding: var(--size-4-2);
+  margin-bottom: var(--size-4-2);
+  background: var(--background-secondary);
+}
+.ngb-history-actions { display: flex; flex-wrap: wrap; gap: var(--size-4-1); margin-top: var(--size-4-2); }
+.ngb-history-actions button { font-size: var(--font-ui-small); }
