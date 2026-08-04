@@ -224,12 +224,18 @@ function pickKnown(obj) {
 var import_obsidian3 = require("obsidian");
 
 // src/settings/pathValidation.ts
-var CONTROL_CHARS = new RegExp("[\\u0000-\\u001F\\u007F]");
+function hasControlChars(s) {
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c <= 31 || c === 127) return true;
+  }
+  return false;
+}
 function validateRepoRelativePath(input) {
   if (typeof input !== "string") return { ok: false, reason: "Not a string." };
   let p = input.trim();
   if (p === "") return { ok: false, reason: "Empty path." };
-  if (CONTROL_CHARS.test(p)) return { ok: false, reason: "Control characters are not allowed." };
+  if (hasControlChars(p)) return { ok: false, reason: "Control characters are not allowed." };
   p = p.replace(/\\/g, "/");
   if (/^[A-Za-z]:/.test(p)) return { ok: false, reason: "Absolute (drive) paths are not allowed." };
   if (p.startsWith("/")) return { ok: false, reason: "Absolute paths are not allowed." };
@@ -269,24 +275,15 @@ function addCopyButton(parent, getText, label2 = "Copy", noticeText = "Copied to
   const iconEl = btn.createSpan();
   (0, import_obsidian.setIcon)(iconEl, "copy");
   btn.createSpan({ text: ` ${label2}` });
-  btn.addEventListener("click", async () => {
-    const text = getText();
-    try {
-      await navigator.clipboard.writeText(text);
-      new import_obsidian.Notice(noticeText);
-    } catch {
-      const ta = document.createElement("textarea");
-      ta.value = text;
-      document.body.appendChild(ta);
-      ta.select();
+  btn.addEventListener("click", () => {
+    void (async () => {
       try {
-        document.execCommand("copy");
+        await navigator.clipboard.writeText(getText());
         new import_obsidian.Notice(noticeText);
       } catch {
         new import_obsidian.Notice("Could not access the clipboard.");
       }
-      ta.remove();
-    }
+    })();
   });
   return btn;
 }
@@ -583,9 +580,11 @@ var NativeGitBridgeSettingTab = class extends import_obsidian3.PluginSettingTab 
     new import_obsidian3.Setting(containerEl).setName("Install command").setDesc(
       "Install Termux (F-Droid) and the Git Bridge Companion app, then paste this single command into Termux. It finds your vault automatically, installs git/jq/openssh, links storage, enables the companion trigger, verifies the repo and pairs with this plugin \u2014 no manual token copying. The Companion app has a 'Set up Termux' button that copies this command and opens Termux for you."
     ).addButton(
-      (b) => b.setButtonText("Copy command").setCta().onClick(async () => {
-        await navigator.clipboard.writeText(cmd);
-        new import_obsidian4.Notice("Install command copied.");
+      (b) => b.setButtonText("Copy command").setCta().onClick(() => {
+        void (async () => {
+          await navigator.clipboard.writeText(cmd);
+          new import_obsidian4.Notice("Install command copied.");
+        })();
       })
     );
     new import_obsidian3.Setting(containerEl).setName("Setup guide").setDesc(
@@ -599,27 +598,35 @@ var NativeGitBridgeSettingTab = class extends import_obsidian3.PluginSettingTab 
       (b) => b.setButtonText("Open companion setup").onClick(() => void this.plugin.openCompanionSetup())
     );
     new import_obsidian3.Setting(containerEl).setName("Enable on this device").setDesc("Master switch. Off by default on every new device.").addToggle(
-      (t) => t.setValue(s.enabledOnThisDevice).onChange(async (v) => {
-        await this.plugin.updateDeviceSettings({ enabledOnThisDevice: v });
-        this.display();
+      (t) => t.setValue(s.enabledOnThisDevice).onChange((v) => {
+        void (async () => {
+          await this.plugin.updateDeviceSettings({ enabledOnThisDevice: v });
+          this.refreshTab();
+        })();
       })
     );
     new import_obsidian3.Setting(containerEl).setName("Termux integration").setDesc("Allow this plugin to queue requests for the Termux runner.").addToggle(
-      (t) => t.setValue(s.termuxIntegrationEnabled).onChange(async (v) => {
-        await this.plugin.updateDeviceSettings({ termuxIntegrationEnabled: v });
+      (t) => t.setValue(s.termuxIntegrationEnabled).onChange((v) => {
+        void (async () => {
+          await this.plugin.updateDeviceSettings({ termuxIntegrationEnabled: v });
+        })();
       })
     );
     new import_obsidian3.Setting(containerEl).setName("Pairing token").setDesc(
       "Paste the token printed by the Termux installer (termux/install.sh). It authenticates requests between this plugin and the runner. Stored locally; never logged."
     ).addText((t) => {
       t.inputEl.type = "password";
-      t.setPlaceholder("token from installer").setValue(s.authToken).onChange(async (v) => {
-        await this.plugin.updateDeviceSettings({ authToken: v.trim() });
+      t.setPlaceholder("token from installer").setValue(s.authToken).onChange((v) => {
+        void (async () => {
+          await this.plugin.updateDeviceSettings({ authToken: v.trim() });
+        })();
       });
     });
     new import_obsidian3.Setting(containerEl).setName("Repository path (informational)").setDesc("The repo path as seen from Termux, e.g. /storage/emulated/0/Documents/Vault. The runner config is authoritative.").addText(
-      (t) => t.setValue(s.repoPathHint).onChange(async (v) => {
-        await this.plugin.updateDeviceSettings({ repoPathHint: v.trim() });
+      (t) => t.setValue(s.repoPathHint).onChange((v) => {
+        void (async () => {
+          await this.plugin.updateDeviceSettings({ repoPathHint: v.trim() });
+        })();
       })
     );
     new import_obsidian3.Setting(containerEl).setName("Repository rules").setHeading();
@@ -637,84 +644,110 @@ var NativeGitBridgeSettingTab = class extends import_obsidian3.PluginSettingTab 
       text: "Which Git entries appear on right click / long tap of a file or folder. Stage/Unstage is always shown while the bridge is enabled."
     });
     new import_obsidian3.Setting(containerEl).setName("Show .gitignore commands").setDesc("Add to / remove from .gitignore (shared, synced through git).").addToggle(
-      (t) => t.setValue(s.menuGitignore).onChange(async (v) => {
-        await this.plugin.updateDeviceSettings({ menuGitignore: v });
+      (t) => t.setValue(s.menuGitignore).onChange((v) => {
+        void (async () => {
+          await this.plugin.updateDeviceSettings({ menuGitignore: v });
+        })();
       })
     );
     new import_obsidian3.Setting(containerEl).setName("Show sparse commands").setDesc("Hide on this device / show again (sparse checkout exclusions).").addToggle(
-      (t) => t.setValue(s.menuSparse).onChange(async (v) => {
-        await this.plugin.updateDeviceSettings({ menuSparse: v });
+      (t) => t.setValue(s.menuSparse).onChange((v) => {
+        void (async () => {
+          await this.plugin.updateDeviceSettings({ menuSparse: v });
+        })();
       })
     );
     new import_obsidian3.Setting(containerEl).setName("Show .git exclude commands").setDesc("Add to / remove from .git/info/exclude (this clone only, never synced).").addToggle(
-      (t) => t.setValue(s.menuExclude).onChange(async (v) => {
-        await this.plugin.updateDeviceSettings({ menuExclude: v });
+      (t) => t.setValue(s.menuExclude).onChange((v) => {
+        void (async () => {
+          await this.plugin.updateDeviceSettings({ menuExclude: v });
+        })();
       })
     );
     new import_obsidian3.Setting(containerEl).setName("Notifications").setHeading();
     new import_obsidian3.Setting(containerEl).setName("Show a result window on success").setDesc(
       "Off: successful operations only update the status panel (and the log). Failures, conflicts and safety blocks are always shown as a window."
     ).addToggle(
-      (t) => t.setValue(s.showSuccessModals).onChange(async (v) => {
-        await this.plugin.updateDeviceSettings({ showSuccessModals: v });
+      (t) => t.setValue(s.showSuccessModals).onChange((v) => {
+        void (async () => {
+          await this.plugin.updateDeviceSettings({ showSuccessModals: v });
+        })();
       })
     );
     new import_obsidian3.Setting(containerEl).setName("Short messages").setDesc(
       "Where brief informational messages go. Note: a plugin cannot raise native Android toasts, so the choices are Obsidian's own notice, the status panel, or the log only."
     ).addDropdown(
-      (d) => d.addOption("notice", "Obsidian notice (toast)").addOption("status-only", "Status panel only").addOption("log-only", "Operation log only").setValue(s.notificationMode).onChange(async (v) => {
-        await this.plugin.updateDeviceSettings({
-          notificationMode: v
-        });
+      (d) => d.addOption("notice", "Obsidian notice (toast)").addOption("status-only", "Status panel only").addOption("log-only", "Operation log only").setValue(s.notificationMode).onChange((v) => {
+        void (async () => {
+          await this.plugin.updateDeviceSettings({
+            notificationMode: v
+          });
+        })();
       })
     );
     new import_obsidian3.Setting(containerEl).setName("Automatic actions").setHeading();
     new import_obsidian3.Setting(containerEl).setName("Pull when Obsidian opens").addToggle(
-      (t) => t.setValue(s.autoPullOnOpen).onChange(async (v) => {
-        await this.plugin.updateDeviceSettings({ autoPullOnOpen: v });
+      (t) => t.setValue(s.autoPullOnOpen).onChange((v) => {
+        void (async () => {
+          await this.plugin.updateDeviceSettings({ autoPullOnOpen: v });
+        })();
       })
     );
     new import_obsidian3.Setting(containerEl).setName("Sync when Obsidian closes / goes to background").setDesc("Queues a sync request during the close transition; Termux may finish it after Obsidian is gone.").addToggle(
-      (t) => t.setValue(s.autoSyncOnClose).onChange(async (v) => {
-        await this.plugin.updateDeviceSettings({ autoSyncOnClose: v });
+      (t) => t.setValue(s.autoSyncOnClose).onChange((v) => {
+        void (async () => {
+          await this.plugin.updateDeviceSettings({ autoSyncOnClose: v });
+        })();
       })
     );
     new import_obsidian3.Setting(containerEl).setName("Periodic sync while Obsidian is open (minutes, 0 = off)").addText(
-      (t) => t.setValue(String(s.periodicSyncMinutes)).onChange(async (v) => {
-        const n = Math.max(0, Math.floor(Number(v) || 0));
-        await this.plugin.updateDeviceSettings({ periodicSyncMinutes: n });
+      (t) => t.setValue(String(s.periodicSyncMinutes)).onChange((v) => {
+        void (async () => {
+          const n = Math.max(0, Math.floor(Number(v) || 0));
+          await this.plugin.updateDeviceSettings({ periodicSyncMinutes: n });
+        })();
       })
     );
     new import_obsidian3.Setting(containerEl).setName("Minimum interval between automatic syncs (minutes)").addText(
-      (t) => t.setValue(String(s.minAutoSyncIntervalMinutes)).onChange(async (v) => {
-        const n = Math.max(1, Math.floor(Number(v) || 15));
-        await this.plugin.updateDeviceSettings({ minAutoSyncIntervalMinutes: n });
+      (t) => t.setValue(String(s.minAutoSyncIntervalMinutes)).onChange((v) => {
+        void (async () => {
+          const n = Math.max(1, Math.floor(Number(v) || 15));
+          await this.plugin.updateDeviceSettings({ minAutoSyncIntervalMinutes: n });
+        })();
       })
     );
     new import_obsidian3.Setting(containerEl).setName("Only sync on Wi-Fi (best effort)").setDesc("Uses the WebView network API when available; skipped silently when the API is missing.").addToggle(
-      (t) => t.setValue(s.wifiOnly).onChange(async (v) => {
-        await this.plugin.updateDeviceSettings({ wifiOnly: v });
+      (t) => t.setValue(s.wifiOnly).onChange((v) => {
+        void (async () => {
+          await this.plugin.updateDeviceSettings({ wifiOnly: v });
+        })();
       })
     );
     new import_obsidian3.Setting(containerEl).setName("Skip automatic sync when battery is low (best effort)").addToggle(
-      (t) => t.setValue(s.skipOnLowBattery).onChange(async (v) => {
-        await this.plugin.updateDeviceSettings({ skipOnLowBattery: v });
+      (t) => t.setValue(s.skipOnLowBattery).onChange((v) => {
+        void (async () => {
+          await this.plugin.updateDeviceSettings({ skipOnLowBattery: v });
+        })();
       })
     );
     new import_obsidian3.Setting(containerEl).setName("Advanced").setHeading();
     new import_obsidian3.Setting(containerEl).setName("Operation timeout (seconds)").addText(
-      (t) => t.setValue(String(s.opTimeoutSeconds)).onChange(async (v) => {
-        const n = Math.min(3600, Math.max(10, Math.floor(Number(v) || DEFAULT_DEVICE_SETTINGS.opTimeoutSeconds)));
-        await this.plugin.updateDeviceSettings({ opTimeoutSeconds: n });
+      (t) => t.setValue(String(s.opTimeoutSeconds)).onChange((v) => {
+        void (async () => {
+          const n = Math.min(3600, Math.max(10, Math.floor(Number(v) || DEFAULT_DEVICE_SETTINGS.opTimeoutSeconds)));
+          await this.plugin.updateDeviceSettings({ opTimeoutSeconds: n });
+        })();
       })
     );
     new import_obsidian3.Setting(containerEl).setName("Companion intent URI template").setDesc('Advanced. "{id}" is replaced by the request id; change it only if the companion app uses a custom scheme.').addText(
-      (t) => t.setValue(s.companionUriTemplate).onChange(async (v) => {
-        await this.plugin.updateDeviceSettings({ companionUriTemplate: v.trim() });
+      (t) => t.setValue(s.companionUriTemplate).onChange((v) => {
+        void (async () => {
+          await this.plugin.updateDeviceSettings({ companionUriTemplate: v.trim() });
+        })();
       })
     );
     new import_obsidian3.Setting(containerEl).setName("Reset device-local settings").setDesc("Restores all settings on this device to defaults. The vault and repository are not touched.").addButton(
-      (b) => b.setButtonText("Reset").setWarning().onClick(() => {
+      (b) => b.setButtonText("Reset").setDestructive().onClick(() => {
         new ConfirmModal(
           this.app,
           {
@@ -729,11 +762,20 @@ var NativeGitBridgeSettingTab = class extends import_obsidian3.PluginSettingTab 
           async (confirmed) => {
             if (!confirmed) return;
             await this.plugin.resetDeviceSettings();
-            this.display();
+            this.refreshTab();
           }
         ).open();
       })
     );
+  }
+  /**
+   * Re-render the whole tab. `update()` is the 1.13+ entry point; `display()`
+   * remains as the fallback for older builds (and is what this tab implements).
+   */
+  refreshTab() {
+    const anyThis = this;
+    if (typeof anyThis.update === "function") anyThis.update();
+    else this.display();
   }
   /** Collapsible <details> block with a title; open state survives re-renders. */
   detailsSection(containerEl, title, hint) {
@@ -774,9 +816,11 @@ var NativeGitBridgeSettingTab = class extends import_obsidian3.PluginSettingTab 
   renderProtectedPathsSection(containerEl, s) {
     const { body, hintEl } = this.detailsSection(containerEl, "Protected paths", "");
     new import_obsidian3.Setting(body).setName("Auto-protect sparse exclusions").setDesc("Paths hidden by the repository's own sparse rules join the protected set automatically (read from git on every status).").addToggle(
-      (t) => t.setValue(s.autoProtectSparse).onChange(async (v) => {
-        await this.plugin.updateDeviceSettings({ autoProtectSparse: v });
-        refresh();
+      (t) => t.setValue(s.autoProtectSparse).onChange((v) => {
+        void (async () => {
+          await this.plugin.updateDeviceSettings({ autoProtectSparse: v });
+          refresh();
+        })();
       })
     );
     const derivedNote = body.createEl("p", { cls: "ngb-settings-note" });
@@ -897,7 +941,7 @@ function makeRequestId(now, rand) {
 function randomSuffix(len = 6) {
   const alphabet = "abcdefghijklmnopqrstuvwxyz0123456789";
   const arr = new Uint8Array(len);
-  const c = globalThis.crypto;
+  const c = typeof activeWindow !== "undefined" ? activeWindow.crypto : void 0;
   if (c?.getRandomValues) c.getRandomValues(arr);
   else for (let i = 0; i < len; i++) arr[i] = Math.floor(Math.random() * 256);
   let s = "";
@@ -956,7 +1000,7 @@ var BridgeClient = class {
   }
   sleep(ms) {
     if (this.opts.sleep) return this.opts.sleep(ms);
-    return new Promise((r) => setTimeout(r, ms));
+    return new Promise((r) => activeWindow.setTimeout(r, ms));
   }
   async ensureRuntimeDirs() {
     for (const dir of this.paths.all()) {
@@ -1413,7 +1457,9 @@ var _OperationLog = class _OperationLog {
     if (raw) {
       try {
         const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed)) this.entries = parsed.slice(-LOG_MAX_ENTRIES);
+        if (Array.isArray(parsed)) {
+          this.entries = parsed.slice(-LOG_MAX_ENTRIES);
+        }
       } catch {
       }
     }
@@ -1535,9 +1581,8 @@ var CommitMessageModal = class extends import_obsidian6.Modal {
     this.modalEl.addClass("ngb-modal");
     this.titleEl.setText(this.opts.title);
     const c = this.contentEl;
-    const ta = c.createEl("textarea", { cls: "ngb-mono" });
+    const ta = c.createEl("textarea", { cls: "ngb-mono ngb-textarea-full" });
     ta.rows = 3;
-    ta.style.width = "100%";
     ta.placeholder = this.opts.placeholder;
     ta.value = this.opts.initial ?? "";
     const note = c.createDiv({ cls: "ngb-invalid" });
@@ -2263,7 +2308,7 @@ var OperationLogModal = class extends import_obsidian11.Modal {
 var DEFAULT_SHARED_PREFS = { showStatusBar: true, showRibbonIcon: true };
 var MARKER_KEY = "active-op";
 var LAST_SYNC_KEY = "last-sync";
-var _NativeGitBridgePlugin = class _NativeGitBridgePlugin extends import_obsidian12.Plugin {
+var NativeGitBridgePlugin = class extends import_obsidian12.Plugin {
   constructor() {
     super(...arguments);
     this.sharedPrefs = { ...DEFAULT_SHARED_PREFS };
@@ -2923,10 +2968,7 @@ var _NativeGitBridgePlugin = class _NativeGitBridgePlugin extends import_obsidia
       opened = null;
     }
     if (!opened) {
-      const a = document.createElement("a");
-      a.href = uri;
-      a.rel = "noopener";
-      document.body.appendChild(a);
+      const a = activeDocument.body.createEl("a", { href: uri, attr: { rel: "noopener" } });
       a.click();
       a.remove();
     }
@@ -3183,6 +3225,7 @@ var _NativeGitBridgePlugin = class _NativeGitBridgePlugin extends import_obsidia
   isExcluded(path) {
     return [`/${path}`, path, `/${path}/`, `${path}/`].some((v) => this.excludeLines.includes(v));
   }
+  // .gitignore is a plain tracked file in the vault: edited directly, no Termux.
   async loadGitignore() {
     try {
       const raw = await this.app.vault.adapter.read(".gitignore");
@@ -3197,7 +3240,7 @@ var _NativeGitBridgePlugin = class _NativeGitBridgePlugin extends import_obsidia
     return this.gitignoreLines.some((l) => variants.includes(l.trim()));
   }
   async gitignoreAdd(entry2) {
-    if (entry2.trim() === "" || _NativeGitBridgePlugin.CONTROL_CHARS.test(entry2)) {
+    if (entry2.trim() === "" || hasControlChars(entry2)) {
       new import_obsidian12.Notice("Invalid .gitignore entry.");
       return;
     }
@@ -3910,10 +3953,6 @@ var _NativeGitBridgePlugin = class _NativeGitBridgePlugin extends import_obsidia
     this.activeCancel.cancel();
   }
 };
-// .gitignore is a plain tracked file in the vault: edited directly, no Termux.
-// Built via the RegExp constructor so this source file contains no raw control bytes.
-_NativeGitBridgePlugin.CONTROL_CHARS = new RegExp("[\\u0000-\\u001F\\u007F]");
-var NativeGitBridgePlugin = _NativeGitBridgePlugin;
 function compareVersions(a, b) {
   const pa = a.split(".");
   const pb = b.split(".");
@@ -3926,7 +3965,7 @@ function compareVersions(a, b) {
 }
 function getLocalStorageBackend() {
   try {
-    const ls = globalThis.localStorage;
+    const ls = typeof activeWindow !== "undefined" ? activeWindow.localStorage : void 0;
     if (!ls) return null;
     const probe = "__ngb_probe__";
     ls.setItem(probe, "1");
