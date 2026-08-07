@@ -25,7 +25,7 @@ function label(code: string): string {
  * as plain "added", twice (once here and once from the staged diff). The modal
  * then offered "Delete files locally" for a file that was not on disk at all,
  * the delete silently moved nothing, and the check kept blocking. Saying what
- * git actually reported is what makes the state repairable.
+ * git actually reported is what leaves the state repairable.
  */
 function worktreeLabel(index: string, worktree: string): string {
   // "??" and "UU" put the SAME code in both columns; they describe one state,
