@@ -409,6 +409,16 @@ fi
 # the plugin, a result file or any log.
 CREDS_DIR="$CONF_DIR/creds"
 PROFILE_CREDS="$CREDS_DIR/$PROFILE_ID"
+
+# Credential storage requires a username and password separated by a colon. A token
+# copied into the username alone leaves Git waiting for a password during
+# noninteractive fetches.
+normalize_cred_file() {
+  [ -f "$PROFILE_CREDS" ] || return 0
+  sed -i 's#^\(https://[^:@/]*\)@#\1:@#' "$PROFILE_CREDS" 2>/dev/null || true
+}
+normalize_cred_file
+
 REMOTE_URL="$(git -C "$REPO_DIR" remote get-url origin 2>/dev/null || true)"
 case "$REMOTE_URL" in
   https://*@*)
@@ -416,6 +426,9 @@ case "$REMOTE_URL" in
     say "   This works, but the token then appears in .git/config."
     if confirm "Move the token into this repository's own credential file (chmod 600) and clean the URL?"; then
       CREDS="${REMOTE_URL#https://}"; CREDS="${CREDS%%@*}"
+      # Token-as-username (no colon): the URL authenticated with an empty
+      # password, so the stored line must say so — see normalize_cred_file.
+      case "$CREDS" in *:*) : ;; *) CREDS="$CREDS:" ;; esac
       HOSTPATH="${REMOTE_URL#https://*@}"
       HOSTONLY="${HOSTPATH%%/*}"
       mkdir -p "$CREDS_DIR"; chmod 700 "$CREDS_DIR"
