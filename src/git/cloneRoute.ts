@@ -26,7 +26,11 @@ export function manualCloneCommand(opts: {
   const extras =
     (opts.filter !== undefined ? ` --filter=${opts.filter}` : "") +
     (opts.depth !== undefined ? ` --depth ${opts.depth}` : "");
-  const helper = `-c credential.helper="store --file=$HOME/.config/native-git-bridge/creds/${opts.profileId}"`;
+  // Git accumulates helpers across scopes. Reset the list before adding the
+  // profile store so inherited helpers cannot shadow it.
+  const helper =
+    `-c credential.helper= ` +
+    `-c credential.helper="store --file=$HOME/.config/native-git-bridge/creds/${opts.profileId}"`;
   return `rm -rf "${dir}" && git clone --no-checkout --progress${extras} ${helper} -- "${opts.url}" "${dir}"`;
 }
 
