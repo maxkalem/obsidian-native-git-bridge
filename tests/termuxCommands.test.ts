@@ -35,6 +35,14 @@ describe("identitySetupCommand", () => {
     expect(cmd).not.toMatch(/--get (user|credential)/);
   });
 
+  it("pages nothing: the listing runs at a tty where a broken core.pager kills it", () => {
+    // Use --no-pager so a missing pager cannot make a successful identity update appear
+    // to fail.
+    expect(identitySetupCommand(REPO)).toContain(
+      "git --no-pager config --local --name-only --get-regexp"
+    );
+  });
+
   it("trims a trailing slash so the quoted path stays canonical", () => {
     expect(identitySetupCommand(`${REPO}/`)).toContain(`cd "${REPO}"`);
   });
