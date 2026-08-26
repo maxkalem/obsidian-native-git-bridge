@@ -2144,6 +2144,9 @@ export default class NativeGitBridgePlugin extends Plugin {
       { id: "maintenance-cleanup", name: "Clean up repository storage (.git/objects)", cb: () => void this.cmdMaintenance() },
       { id: "drop-rescue-backup", name: "Delete repair backup branch (ngb-rescue)", cb: () => this.cmdRescueCleanup() },
       { id: "check-git-identity", name: "Check git identity (scopes only, no values)", cb: () => void this.cmdCheckIdentity() },
+      // The palette command can edit an existing identity because git config overwrites
+      // the current value.
+      { id: "set-git-identity", name: "Set or change the git identity (typed in Termux, never read here)", cb: () => this.cmdSetGitIdentity() },
       // The unified repair (0.6.6): one command walks every known problem in
       // sequence. The routes that start from an error window stay where they
       // are — a window that caught a specific failure is the shortest path to
@@ -4487,14 +4490,15 @@ export default class NativeGitBridgePlugin extends Plugin {
       );
     }
     const actions: { label: string; cta?: boolean; keepOpen?: boolean; onClick: () => void }[] = [];
-    if (!hasLocal) {
-      actions.push({
-        label: "Set the git identity…",
-        cta: true,
-        keepOpen: true,
-        onClick: () => this.cmdSetGitIdentity(),
-      });
-    } else if (hasGlobal) {
+    // Keep the identity command available for edits. Highlight it only when a missing
+    // identity blocks commits.
+    actions.push({
+      label: hasLocal ? "Change the git identity…" : "Set the git identity…",
+      cta: !hasLocal,
+      keepOpen: true,
+      onClick: () => this.cmdSetGitIdentity(),
+    });
+    if (hasLocal && hasGlobal) {
       actions.push({
         label: "Remove the global identity…",
         onClick: () => this.cmdDropGlobalIdentity(),
@@ -4877,6 +4881,10 @@ export default class NativeGitBridgePlugin extends Plugin {
         cone: d.sparseCone === "true",
         hasBase: sparsePatterns.includes("/*"),
         hasEmptyingDefault: sparsePatterns.includes("!/*/"),
+        // Anything the plugin's own model never writes: an include line other
+        // than the `/*` base, or the exclude-everything `!/*`. Such a set is
+        // somebody's hand-made definition and the repair must not touch it.
+        foreign: sparsePatterns.some((p) => (!p.startsWith("!") && p !== "/*") || p === "!/*"),
       },
       rescueBranches: list(d.rescueBranches),
       previousGitDirs: list(d.previousGitDirs),
@@ -4972,6 +4980,12 @@ export default class NativeGitBridgePlugin extends Plugin {
       if (item.step === "sparse" && item.act === "cone-needs-decision") {
         summary.push(
           "This repository uses cone-mode sparse checkout; per-path protection needs pattern (non-cone) mode, and switching modes is a decision, not a repair. In Termux: git sparse-checkout init --no-cone (then re-add exclusions here)."
+        );
+        continue;
+      }
+      if (item.step === "sparse" && item.act === "foreign-needs-decision") {
+        summary.push(
+          "The sparse definition is hand-made (an include list, not this plugin's include-everything-then-exclude shape). The repair leaves it alone: rebuilding it would destroy patterns nothing else stores. If files are unexpectedly missing, review .git/info/sparse-checkout in Termux."
         );
         continue;
       }
