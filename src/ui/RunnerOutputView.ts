@@ -191,11 +191,14 @@ export class RunnerOutputView extends ItemView {
     wrapBtn.setAttribute("aria-label", "Wrap long lines");
     setIcon(wrapBtn, "wrap-text");
     wrapBtn.addEventListener("click", () => {
-      // Await the preference write before reading it back: the highlight and
-      // the class must be set from what was SAVED, not from what was hoped.
+      // Restore the wrap button and console from the saved preference even if
+      // refreshing another panel throws.
       void (async () => {
-        await this.actions.toggleWrapLines();
-        this.applyWrapState();
+        try {
+          await this.actions.toggleWrapLines();
+        } finally {
+          this.applyWrapState();
+        }
       })();
     });
     this.wrapBtn = wrapBtn;
@@ -248,8 +251,12 @@ export class RunnerOutputView extends ItemView {
   /** The wrap toggle's highlight and the console's class, from the saved pref. */
   private applyWrapState(): void {
     const on = this.actions.wrapLines();
-    this.wrapBtn?.toggleClass("ngb-sv-icon-active", on);
-    this.wrapBtn?.setAttribute("aria-pressed", on ? "true" : "false");
+    if (this.wrapBtn) {
+      this.wrapBtn.toggleClass("ngb-sv-icon-active", on);
+      // Keep the wrap toggle visible on devices where the class stops taking effect.
+      this.wrapBtn.style.color = on ? "var(--text-accent)" : "";
+      this.wrapBtn.setAttribute("aria-pressed", on ? "true" : "false");
+    }
     this.streamBox?.toggleClass("ngb-out-wrap", on);
   }
 
@@ -291,6 +298,8 @@ export class RunnerOutputView extends ItemView {
   }
 
   private apply(s: RunnerOutputSnapshot): void {
+    // Resync the button and console with the saved wrap setting on each snapshot.
+    this.applyWrapState();
     const running = s.action !== null;
     if (this.cancelBtn) {
       // Hidden rather than disabled: nothing to cancel is not the same as a
