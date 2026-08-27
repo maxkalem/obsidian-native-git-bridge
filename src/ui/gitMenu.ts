@@ -145,14 +145,14 @@ export function buildMenuEntries(scope: MenuScope, f: GitMenuFlags): MenuEntry[]
       // spells the exact state out before anything is written.
       out.push({
         action: "restore-after-commit",
-        title: "Restore: after this commit",
+        title: "Restore file to state after this commit",
         icon: "rotate-ccw",
         danger: true,
       });
       if (scope.code === "M" || scope.code === "T") {
         out.push({
           action: "restore-before-commit",
-          title: "Restore: before this commit",
+          title: "Restore file to state before this commit",
           icon: "rotate-ccw",
           danger: true,
         });
@@ -166,9 +166,9 @@ export function buildMenuEntries(scope: MenuScope, f: GitMenuFlags): MenuEntry[]
         out.push({ action: "copy-remote-link", title: "Copy remote link", icon: "link" });
       }
     }
-    out.push({ action: "copy-path", title: "Copy path (vault)", icon: "copy" });
+    out.push({ action: "copy-path", title: "Copy path (from Vault folder)", icon: "copy" });
     if (f.absolutePathAvailable === true) {
-      out.push({ action: "copy-path-absolute", title: "Copy path (system)", icon: "copy" });
+      out.push({ action: "copy-path-absolute", title: "Copy path (from system root)", icon: "copy" });
     }
     return out;
   }
@@ -222,9 +222,9 @@ export function buildMenuEntries(scope: MenuScope, f: GitMenuFlags): MenuEntry[]
   }
   if (scope.kind !== "group") {
     // Keep copy-path labels consistent across both history menus.
-    out.push({ action: "copy-path", title: "Copy path (vault)", icon: "copy" });
+    out.push({ action: "copy-path", title: "Copy path (from Vault folder)", icon: "copy" });
     if (f.absolutePathAvailable === true) {
-      out.push({ action: "copy-path-absolute", title: "Copy path (system)", icon: "copy" });
+      out.push({ action: "copy-path-absolute", title: "Copy path (from system root)", icon: "copy" });
     }
   }
 
