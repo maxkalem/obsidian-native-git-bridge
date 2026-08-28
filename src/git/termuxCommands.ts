@@ -45,3 +45,57 @@ export function safeDirectoryCommand(repoPathHint: string): string | null {
   if (repo === null) return null;
   return `git config --global --add safe.directory "${repo}"`;
 }
+
+/**
+ * This affects every repository in Termux. Prefer a local helper reset when
+ * only one repository needs a different login. Unset by key to avoid printing
+ * a helper that may contain a token.
+ */
+export function dropGlobalCredHelperCommand(): string {
+  return (
+    `git config --global --unset-all credential.helper; ` +
+    `git --no-pager config --global --name-only --get-regexp '^credential\\.' ` +
+    `|| echo "no credential.* left in the global configuration"`
+  );
+}
+
+/** Profile ids are generated, and this is their whole alphabet. */
+const PROFILE_ID_RE = /^p-[0-9a-f]{8,32}$/;
+/**
+ * The https remote, in the subset that is safe to put inside double quotes.
+ * `lastRemoteUrl` comes from `git config`, not from a field this plugin
+ * validated, so a URL carrying `"`, `$`, a backtick or a backslash would be
+ * read by the shell rather than by git. Such a URL falls back to the plain
+ * fetch below instead of being quoted more cleverly.
+ */
+const QUOTABLE_HTTPS = /^https:\/\/[A-Za-z0-9._~:/?#[\]@!&'()*+,;=%-]+$/;
+
+/**
+ * The runner disables prompts. For HTTPS, reset the helper list before
+ * selecting the profile's store, reject the stale entry and fetch
+ * interactively. SSH needs only the fetch.
+ */
+export function credentialsSetupCommand(opts: {
+  repoPathHint: string;
+  profileId: string;
+  /** The remote as the last status reported it; empty when unknown. */
+  remoteUrl: string;
+}): string | null {
+  const repo = termuxRepoPath(opts.repoPathHint);
+  if (repo === null) return null;
+  const fetch = `cd "${repo}" && git fetch`;
+  const url = opts.remoteUrl.trim();
+  if (!QUOTABLE_HTTPS.test(url) || !PROFILE_ID_RE.test(opts.profileId)) return fetch;
+  const credsFile = `$HOME/.config/native-git-bridge/creds/${opts.profileId}`;
+  return (
+    `cd "${repo}" && ` +
+    // `;` and not `&&`: unsetting a key that is not there exits 5, and a
+    // repository whose helper was never configured is exactly the one that
+    // needs the two adds below.
+    `git config --local --unset-all credential.helper; ` +
+    `git config --local --add credential.helper '' && ` +
+    `git config --local --add credential.helper "store --file=${credsFile}" && ` +
+    `printf 'url=%s\\n\\n' "${url}" | git credential reject && ` +
+    `git fetch`
+  );
+}
