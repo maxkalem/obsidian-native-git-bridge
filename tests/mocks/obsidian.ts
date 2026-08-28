@@ -61,6 +61,8 @@ function fakeEl(tag = "div", cls = "", text = ""): Any {
     tagName: tag.toUpperCase(),
     className: cls,
     style: { setProperty: () => undefined, removeProperty: () => undefined },
+    // The modal can call focus after the test finishes.
+    focus: () => undefined,
     disabled: false,
     children: [] as Any[],
     parent: null as Any,
