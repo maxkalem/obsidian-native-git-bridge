@@ -18,6 +18,11 @@ export interface RepairContext {
   /** fsck named the index's cache-tree — damage inside device-local state. */
   cacheTreeBroken: boolean;
   hasUpstream: boolean;
+  /**
+   * A shallow refetch covers only the configured depth. It cannot establish that
+   * the remote lacks older objects.
+   */
+  shallow: boolean;
 }
 
 export type RepairStage = "scan" | "fetch-missing" | "refetch";
@@ -25,6 +30,8 @@ export type RepairStage = "scan" | "fetch-missing" | "refetch";
 export type RepairDecision =
   /** Nothing missing, nothing damaged: the store is complete. */
   | { kind: "clean" }
+  /** Still missing after a refetch, but the history here is SHORTENED. */
+  | { kind: "missing-shallow" }
   /** Nothing missing, but damaged (non-empty) objects remain — left alone by design. */
   | { kind: "damaged" }
   /** Objects are missing; ask the remote for exactly those. */
@@ -221,6 +228,9 @@ export function decideRepair(
   // upstream there is nothing to rebuild on, so the honest ending is the
   // remote-cannot-help one even when the evidence points local.
   if (ctx.hasUpstream && (ctx.ahead > 0 || ctx.cacheTreeBroken)) return { kind: "offer-reset" };
+  // A shallow refetch only covers the current depth. Missing older objects do not
+  // establish that the remote lacks them.
+  if (ctx.shallow) return { kind: "missing-shallow" };
   return { kind: "missing-remote" };
 }
 

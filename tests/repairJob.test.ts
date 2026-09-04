@@ -27,6 +27,7 @@ const ctx = (over: Partial<RepairContext> = {}): RepairContext => ({
   ahead: 0,
   cacheTreeBroken: false,
   hasUpstream: true,
+  shallow: false,
   ...over,
 });
 
@@ -37,6 +38,19 @@ describe("missingOids", () => {
     expect(ids).toContain(TREE);
     expect(ids).toContain("be11d9a27078d8e6c143ed68e238f8d1c7a8b5a6");
     expect(new Set(ids).size).toBe(ids.length);
+  });
+
+  it("reads git's `error: Could not read <oid>` form", () => {
+    // Keep the object ID extractor compatible with Git errors handled by
+    // missing_from_findings.
+    const out = missingOids(
+      "error: Could not read 01ea88ce455580c180a090e42582be282aeb45bd\n" +
+        "error: Could not read 0261f6ec31c39d760aeff33df3b565a0712e49da"
+    );
+    expect(out).toEqual([
+      "01ea88ce455580c180a090e42582be282aeb45bd",
+      "0261f6ec31c39d760aeff33df3b565a0712e49da",
+    ]);
   });
 
   it("caps the list at what one request accepts", () => {
@@ -89,6 +103,26 @@ describe("decideRepair", () => {
       ctx({ cacheTreeBroken: true })
     );
     expect(d.kind).toBe("offer-reset");
+  });
+
+  it("a SHORTENED history is never evidence about the remote", () => {
+    // Refetching at the current depth omits older objects. Deepen shallow history
+    // before deciding whether recovery failed.
+    const d = decideRepair(
+      "refetch",
+      { fsckMissing: BUNDLE_MISSING, fsckRemaining: BUNDLE_MISSING },
+      ctx({ shallow: true })
+    );
+    expect(d.kind).toBe("missing-shallow");
+    // Local-only evidence still outranks it: unpushed commits are not on the
+    // remote at any depth, and the reset is what keeps them.
+    expect(
+      decideRepair(
+        "refetch",
+        { fsckMissing: BUNDLE_MISSING, fsckRemaining: BUNDLE_MISSING },
+        ctx({ shallow: true, ahead: 7 })
+      ).kind
+    ).toBe("offer-reset");
   });
 
   it("without local-only evidence the honest ending is that the remote cannot help", () => {

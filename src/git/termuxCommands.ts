@@ -52,11 +52,7 @@ export function safeDirectoryCommand(repoPathHint: string): string | null {
  * a helper that may contain a token.
  */
 export function dropGlobalCredHelperCommand(): string {
-  return (
-    `git config --global --unset-all credential.helper; ` +
-    `git --no-pager config --global --name-only --get-regexp '^credential\\.' ` +
-    `|| echo "no credential.* left in the global configuration"`
-  );
+  return "git config --global --unset-all credential.helper";
 }
 
 /** Profile ids are generated, and this is their whole alphabet. */
