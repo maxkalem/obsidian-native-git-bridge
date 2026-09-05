@@ -880,6 +880,41 @@ sparse_safety_raw() {
   SAFE_STATUS="$GIT_OUT"
   run_git diff --cached --name-status -- "$@" || true
   SAFE_STAGED="$GIT_OUT"
+  merge_in_progress && subtract_merge_incoming "$@"
+}
+
+# During a merge, allow protected entries that match MERGE_HEAD exactly. Keep blocking
+# local edits, untracked files, unresolved conflicts and staged changes that differ
+# from the incoming version.
+subtract_merge_incoming() { # $@ = protected paths; filters SAFE_STATUS / SAFE_STAGED
+  local -A ours=()
+  local p line st path kept
+  while IFS= read -r p; do
+    [ -n "$p" ] && ours["$p"]=1
+  done < <(git -c core.quotePath=false diff --cached --name-only MERGE_HEAD -- "$@" 2>/dev/null || true)
+  kept=""
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    st="${line:0:2}"
+    path="${line:3}"
+    case "$path" in *" -> "*) path="${path##* -> }" ;; esac
+    [ -z "$path" ] && path="?"
+    if [ "$st" = "??" ] || [ "${st:1:1}" != " " ] || [[ "$st" == *U* ]] || [ "$st" = "AA" ] || [ "$st" = "DD" ] || [ -n "${ours[$path]+x}" ]; then
+      kept+="$line"$'\n'
+    fi
+  done <<< "$SAFE_STATUS"
+  SAFE_STATUS="${kept%$'\n'}"
+  kept=""
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    st="${line%%$'\t'*}"
+    path="${line##*$'\t'}"
+    [ -z "$path" ] && path="?"
+    if [[ "$st" == U* ]] || [ -n "${ours[$path]+x}" ]; then
+      kept+="$line"$'\n'
+    fi
+  done <<< "$SAFE_STAGED"
+  SAFE_STAGED="${kept%$'\n'}"
 }
 
 # ---- actions -----------------------------------------------------------------
