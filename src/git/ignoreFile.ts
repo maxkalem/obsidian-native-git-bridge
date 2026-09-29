@@ -38,6 +38,47 @@ export function ignoreEntryMatches(entries: readonly string[], path: string): bo
 }
 
 /**
+ * Predict common ignore patterns for the explorer. Git's next status corrects
+ * any mismatch.
+ */
+export function ignoreRuleCovers(entries: readonly string[], path: string): boolean {
+  const candidates = [path];
+  const parts = path.split("/");
+  for (let i = parts.length - 1; i >= 1; i--) candidates.push(parts.slice(0, i).join("/"));
+  for (const raw of entries) {
+    if (raw.startsWith("!")) continue;
+    const anchored = raw.startsWith("/") || raw.slice(0, -1).includes("/");
+    const rule = raw.replace(/^\//, "").replace(/\/$/, "");
+    if (rule === "") continue;
+    const re = new RegExp(`^${globToRegExp(rule)}$`);
+    for (const c of candidates) {
+      if (anchored ? re.test(c) : re.test(c.split("/").pop() ?? c)) return true;
+    }
+  }
+  return false;
+}
+
+function globToRegExp(glob: string): string {
+  let out = "";
+  for (let i = 0; i < glob.length; i++) {
+    const ch = glob.charAt(i);
+    if (ch === "*") {
+      if (glob[i + 1] === "*") {
+        out += ".*";
+        i++;
+      } else {
+        out += "[^/]*";
+      }
+    } else if (ch === "?") {
+      out += "[^/]";
+    } else {
+      out += ch.replace(/[.+^${}()|[\]\\]/g, "\\$&");
+    }
+  }
+  return out;
+}
+
+/**
  * Which of these paths does git currently TRACK, judged from the last status?
  *
  * Ignore rules (.gitignore, .git/info/exclude) affect untracked files only: a

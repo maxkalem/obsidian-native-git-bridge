@@ -16,12 +16,7 @@ export interface HistoryViewActions {
   openDiffAtCommit(file: RepoLogFile, entry: RepoLogEntry): void;
   /** Open the file itself (current working-tree version). */
   openFile(path: string): void;
-  /**
-   * The file-at-commit context menu (long press / right click on a file row):
-   * restore from this commit, view as of it, its diff, file history, copy.
-   * The file-history panel's rows answer the same questions; this is what
-   * keeps the two surfaces from answering differently (open item 10).
-   */
+  /** Share file-at-commit actions across both history views. */
   fileMenu(file: RepoLogFile, entry: RepoLogEntry, pos: { x: number; y: number }): void;
   /** Progress line of the operation in flight ("" when idle), for the wait indicator. */
   progressText(): string;

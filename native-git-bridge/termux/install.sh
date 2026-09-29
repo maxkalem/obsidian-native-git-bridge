@@ -685,7 +685,8 @@ NGB_RUNTIME_DIR="$RUNTIME_DIR"
 NGB_TOKEN="$TOKEN"
 CONF
 chmod 600 "$PROFILE_FILE"
-# Describe the access restriction in plain language.
+# Explain the effect of chmod 600:
+# what the mode MEANS instead of naming it.
 say "-- Profile ${NGB_GREEN}written${NGB_OFF} (only this Termux user can read it)."
 
 # Every profile on the device, numbered, with the one just written marked.

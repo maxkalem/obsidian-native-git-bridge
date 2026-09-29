@@ -1,6 +1,6 @@
 /*
 Obsidian Native Git Bridge - bundled output.
-Build: 260925.1547524
+Build: 261020.2127529
 */
 "use strict";
 var __defProp = Object.defineProperty;
@@ -36,7 +36,7 @@ var import_obsidian16 = require("obsidian");
 // src/constants.ts
 var PLUGIN_ID = "native-git-bridge";
 var PROTOCOL_VERSION = 1;
-var BUILD_STAMP = true ? "260925.1547524" : "dev";
+var BUILD_STAMP = true ? "261020.2127529" : "dev";
 var RUNNER_MIN_VERSION = 12;
 var RUNNER_SHIPPED_VERSION = 18;
 var COMPANION_MIN_VERSION = "0.4.1";
@@ -97,14 +97,20 @@ var LONG_OPERATION_SECONDS = 30;
 var SPARSE_SAFETY_WARNING = "Sparse checkout safety check failed. The excluded directories appear as Git changes. No commit or push was performed.";
 var STORAGE_PREFIX = "ngb:v1";
 var REPO_URL = "https://github.com/maxkalem/obsidian-native-git-bridge";
-function bootstrapCommand(pluginVersion, repoPathHint) {
+function bootstrapCommand(pluginVersion, vaultPath, repoPath) {
   const base = /^\d+\.\d+\.\d+$/.test(pluginVersion) ? `${REPO_URL}/releases/download/${pluginVersion}` : `${REPO_URL}/releases/latest/download`;
   const cmd = `curl -fsSL ${base}/bootstrap.sh | NGB_VERSION=${pluginVersion} bash -s --`;
-  return repoPathHint ? `${cmd} "${repoPathHint}"` : cmd;
+  const args = installerArguments(vaultPath, repoPath);
+  return args ? `${cmd} ${args}` : cmd;
 }
-function bootstrapCommandLocal(vaultPath, configDir) {
+function installerArguments(vaultPath, repoPath) {
+  if (!vaultPath) return "";
+  if (repoPath && repoPath !== vaultPath) return `"${repoPath}" --vault "${vaultPath}"`;
+  return `"${vaultPath}"`;
+}
+function bootstrapCommandLocal(vaultPath, configDir, repoPath) {
   const base = `${vaultPath}/${configDir}/plugins/${PLUGIN_ID}/termux`;
-  return `bash "${base}/bootstrap.sh" "${vaultPath}"`;
+  return `bash "${base}/bootstrap.sh" ${installerArguments(vaultPath, repoPath)}`;
 }
 var PAIRING_FILE = "pairing.json";
 var CLAIM_FILE = "claim.json";
@@ -1470,6 +1476,41 @@ function ignoreEntryMatches(entries, path) {
   const variants = [`/${path}`, path, `/${path}/`, `${path}/`];
   return entries.some((e) => variants.includes(e));
 }
+function ignoreRuleCovers(entries, path) {
+  const candidates = [path];
+  const parts = path.split("/");
+  for (let i = parts.length - 1; i >= 1; i--) candidates.push(parts.slice(0, i).join("/"));
+  for (const raw of entries) {
+    if (raw.startsWith("!")) continue;
+    const anchored = raw.startsWith("/") || raw.slice(0, -1).includes("/");
+    const rule = raw.replace(/^\//, "").replace(/\/$/, "");
+    if (rule === "") continue;
+    const re = new RegExp(`^${globToRegExp(rule)}$`);
+    for (const c of candidates) {
+      if (anchored ? re.test(c) : re.test(c.split("/").pop() ?? c)) return true;
+    }
+  }
+  return false;
+}
+function globToRegExp(glob) {
+  let out = "";
+  for (let i = 0; i < glob.length; i++) {
+    const ch = glob.charAt(i);
+    if (ch === "*") {
+      if (glob[i + 1] === "*") {
+        out += ".*";
+        i++;
+      } else {
+        out += "[^/]*";
+      }
+    } else if (ch === "?") {
+      out += "[^/]";
+    } else {
+      out += ch.replace(/[.+^${}()|[\]\\]/g, "\\$&");
+    }
+  }
+  return out;
+}
 function trackedPathsAmong(status, paths) {
   const tracked = /* @__PURE__ */ new Set();
   for (const e of [...status.staged, ...status.unstaged, ...status.conflicted]) {
@@ -1705,18 +1746,18 @@ var NativeGitBridgeSettingTab = class extends import_obsidian4.PluginSettingTab 
         // it when the companion reports it missing).
         action: () => this.plugin.copyCommandAndOpenTermux()
       },
-      ...localCmd === null ? [] : [
-        block("Offline install command", (el) => {
-          const localBox = el.createDiv({ cls: "ngb-cmd" });
-          localBox.setText(localCmd);
-          localBox.setAttribute("aria-label", "Offline install command");
-        }),
-        {
-          name: "Install without a network",
-          desc: "The Termux scripts ship inside this plugin's folder, so the vault on this device already carries them. This command installs and updates the runner from there \u2014 no GitHub, no downloads. Useful on a bad connection, and when the runner is behind after the plugin arrived through vault sync.",
-          action: () => this.plugin.copyLocalCommandAndOpenTermux()
-        }
-      ],
+      // Always on the page, so a path typed above does not have to re-render
+      // the tab to reveal it; without a path the box says what is missing.
+      block("Offline install command", (el) => {
+        const localBox = el.createDiv({ cls: "ngb-cmd" });
+        localBox.setText(localCmd ?? "Set the repository path below, then reopen this tab.");
+        localBox.setAttribute("aria-label", "Offline install command");
+      }),
+      {
+        name: "Install without a network",
+        desc: "The Termux scripts ship inside this plugin's folder, so the vault on this device already carries them. This command installs and updates the runner from there \u2014 no GitHub, no downloads. Useful on a bad connection, and when the runner is behind after the plugin arrived through vault sync.",
+        action: () => this.plugin.copyLocalCommandAndOpenTermux()
+      },
       {
         name: "Setup guide",
         desc: "The three parts in order (Termux, companion app, one pasted command) with the current state of this device and one-tap actions.",
@@ -1788,7 +1829,7 @@ var NativeGitBridgeSettingTab = class extends import_obsidian4.PluginSettingTab 
       },
       {
         name: "Repository path (informational)",
-        desc: "The repo path as seen from Termux, e.g. /storage/emulated/0/Documents/Vault. The runner config is authoritative.",
+        desc: "The repository's path as Termux sees it, e.g. /storage/emulated/0/Documents/Vault. When the repository is the folder above the vault, that folder; the vault's own path is derived from it. The runner config is authoritative.",
         control: { type: "text", key: "device.repoPathHint", placeholder: "/storage/emulated/0/\u2026" }
       }
     ];
@@ -1925,7 +1966,7 @@ var NativeGitBridgeSettingTab = class extends import_obsidian4.PluginSettingTab 
         {
           type: "list",
           heading: "Entries",
-          emptyState: "No entries loaded. Load from Termux reads the file.",
+          emptyState: "No entries, or the file has not been read yet. Reload from Termux reads it.",
           items: entries.map((e) => ({ name: e })),
           onDelete: (index) => {
             const e = entries[index];
@@ -1944,8 +1985,8 @@ var NativeGitBridgeSettingTab = class extends import_obsidian4.PluginSettingTab 
           }
         },
         {
-          name: "Load from Termux",
-          desc: "Read the current file through the runner (one round trip).",
+          name: "Reload from Termux",
+          desc: "Read the file again through the runner (one round trip). The list above is the copy the last status brought.",
           action: () => void this.plugin.refreshExcludeList().then(() => this.update())
         }
       ]
@@ -4434,7 +4475,11 @@ function maintenanceReportLines(s, rescueBranches, shallow = false) {
 function maintenanceVerdict(before, after) {
   const freedKb = totalKb(before) - totalKb(after);
   if (freedKb <= 0) return `Nothing to free: the object database stays at ${formatSize(totalKb(after))}.`;
-  return `Freed ${formatSize(freedKb)}: ${formatSize(totalKb(before))} down to ${formatSize(totalKb(after))} (${after.packCount} pack${after.packCount === 1 ? "" : "s"} now).`;
+  const packs = `${after.packCount} pack${after.packCount === 1 ? "" : "s"} now`;
+  const was = formatSize(totalKb(before));
+  const now = formatSize(totalKb(after));
+  if (was === now) return `Freed ${formatSize(freedKb)}; the object database stays at ${now} (${packs}).`;
+  return `Freed ${formatSize(freedKb)}: ${was} down to ${now} (${packs}).`;
 }
 
 // src/ui/HistoryView.ts
@@ -6179,44 +6224,98 @@ var FileHistoryView = class extends import_obsidian13.ItemView {
 };
 
 // src/ui/explorerSigns.ts
-var EMPTY = { files: /* @__PURE__ */ new Map(), folders: /* @__PURE__ */ new Map() };
+var EMPTY = { files: /* @__PURE__ */ new Map(), predicted: /* @__PURE__ */ new Map(), folders: /* @__PURE__ */ new Map(), predictedFolders: /* @__PURE__ */ new Set() };
 var RANK = { conflict: 5, deleted: 4, added: 3, modified: 2, untracked: 1 };
 function strip(path) {
   return path.replace(/\/+$/, "");
 }
-function signLetter(sign) {
+function signLetter(sign, predicted = false) {
+  let letter;
   switch (sign) {
     case "conflict":
-      return "!";
+      letter = "!";
+      break;
     case "deleted":
-      return "D";
+      letter = "";
+      break;
     case "added":
-      return "A";
+      letter = "A";
+      break;
     case "modified":
-      return "M";
+      letter = "M";
+      break;
     case "untracked":
-      return "U";
+      letter = "U";
+      break;
+  }
+  return predicted ? letter.toLowerCase() : letter;
+}
+function signTitle(sign, predicted = false) {
+  const base = (() => {
+    switch (sign) {
+      case "conflict":
+        return "Conflict";
+      case "deleted":
+        return "Deleted";
+      case "added":
+        return "Added";
+      case "modified":
+        return "Modified";
+      case "untracked":
+        return "Untracked";
+      case "mixed":
+        return "Several kinds of changes";
+    }
+  })();
+  return predicted ? `${base} (not confirmed by git yet)` : base;
+}
+function folderTitle(sign) {
+  return sign === "mixed" ? "Several kinds of changes inside" : `${signTitle(sign)} inside`;
+}
+function predictFromEvent(predictions, confirmed, event, at) {
+  if (event.kind === "rename") {
+    predictFromEvent(predictions, confirmed, { kind: "delete", path: event.oldPath }, at);
+    predictFromEvent(predictions, confirmed, { kind: "create", path: event.path }, at);
+    return;
+  }
+  const path = event.path;
+  const have = confirmed.get(path);
+  const guess = predictions.get(path);
+  const exists = have !== void 0 && have !== "deleted";
+  switch (event.kind) {
+    case "modify":
+    case "create": {
+      if (guess !== void 0 && (guess.sign === "modified" || guess.sign === "untracked")) {
+        guess.at = at;
+        return;
+      }
+      if (exists) {
+        if (guess !== void 0) predictions.delete(path);
+        return;
+      }
+      const sign = event.kind === "modify" || have === "deleted" ? "modified" : "untracked";
+      predictions.set(path, { sign, at });
+      return;
+    }
+    case "delete": {
+      if (guess !== void 0 && guess.sign === "untracked") {
+        predictions.delete(path);
+        return;
+      }
+      if (have === "deleted" || have === "conflict") return;
+      predictions.set(path, { sign: have === "untracked" ? "gone" : "deleted", at });
+      return;
+    }
   }
 }
-function signTitle(sign) {
-  switch (sign) {
-    case "conflict":
-      return "Conflict";
-    case "deleted":
-      return "Deleted";
-    case "added":
-      return "Added";
-    case "modified":
-      return "Modified";
-    case "untracked":
-      return "Untracked";
-    case "changed":
-      return "Changes inside";
+function prunePredictions(predictions, before) {
+  for (const [path, p] of predictions) {
+    if (p.at < before) predictions.delete(path);
   }
 }
-function computeExplorerSigns(status, offset) {
-  if (!status) return EMPTY;
+function confirmedSigns(status, offset) {
   const files = /* @__PURE__ */ new Map();
+  if (!status) return files;
   const put = (repoPath, sign) => {
     const v = toVault(offset, strip(repoPath));
     if (v === null || v === "") return;
@@ -6247,18 +6346,44 @@ function computeExplorerSigns(status, offset) {
       put(u, "untracked");
     }
   }
+  return files;
+}
+function computeExplorerSigns(status, offset, predictions = /* @__PURE__ */ new Map()) {
+  if (!status && predictions.size === 0) return EMPTY;
+  const files = confirmedSigns(status, offset);
+  const predicted = /* @__PURE__ */ new Map();
+  for (const [path, p] of predictions) {
+    const have = files.get(path);
+    if (p.sign === "gone") {
+      files.delete(path);
+      continue;
+    }
+    if (p.sign === "deleted") {
+      if (have !== "conflict") files.set(path, "deleted");
+      continue;
+    }
+    if (have !== void 0 && have !== "deleted") continue;
+    files.delete(path);
+    predicted.set(path, p.sign);
+  }
   const folders = /* @__PURE__ */ new Map();
-  for (const [path, sign] of files) {
+  const mark = (path, sign) => {
     const parts = path.split("/");
     for (let i = parts.length - 1; i >= 1; i--) {
       const folder = parts.slice(0, i).join("/");
-      const want = sign === "conflict" ? "conflict" : "changed";
       const have = folders.get(folder);
       if (have === "conflict") continue;
-      if (have === void 0 || want === "conflict") folders.set(folder, want);
+      if (sign === "conflict") folders.set(folder, "conflict");
+      else if (have === void 0) folders.set(folder, sign);
+      else if (have !== sign) folders.set(folder, "mixed");
     }
-  }
-  return { files, folders };
+  };
+  for (const [path, sign] of files) mark(path, sign);
+  const confirmedFolders = new Set(folders.keys());
+  for (const [path, sign] of predicted) mark(path, sign);
+  const predictedFolders = /* @__PURE__ */ new Set();
+  for (const folder of folders.keys()) if (!confirmedFolders.has(folder)) predictedFolders.add(folder);
+  return { files, predicted, folders, predictedFolders };
 }
 
 // src/ui/ExplorerSignsController.ts
@@ -6304,13 +6429,15 @@ var ExplorerSignsController = class {
           let letter = "";
           let kind = "";
           let title = "";
+          let predicted = false;
           if (on) {
             if (isFolder) {
               const s = signs.folders.get(path);
               if (s) {
                 letter = "\u25CF";
                 kind = s;
-                title = signTitle(s);
+                predicted = signs.predictedFolders.has(path);
+                title = predicted ? `${folderTitle(s)} (not confirmed by git yet)` : folderTitle(s);
               }
             } else {
               const s = signs.files.get(path);
@@ -6318,24 +6445,32 @@ var ExplorerSignsController = class {
                 letter = signLetter(s);
                 kind = s;
                 title = signTitle(s);
+              } else {
+                const p = signs.predicted.get(path);
+                if (p) {
+                  letter = signLetter(p, true);
+                  kind = p;
+                  title = signTitle(p, true);
+                  predicted = true;
+                }
               }
             }
           }
-          this.paintRow(row, letter, kind, title, isFolder);
+          this.paintRow(row, letter, kind, title, isFolder, predicted);
         }
       }
     } finally {
       for (const mo of this.observers) mo.takeRecords();
     }
   }
-  paintRow(row, letter, kind, title, isFolder) {
+  paintRow(row, letter, kind, title, isFolder, predicted) {
     const existing = row.querySelector(".ngb-sign");
     if (letter === "") {
       if (existing) existing.remove();
       row.removeClass("ngb-signed");
       return;
     }
-    const cls = `ngb-sign ngb-sign-${kind}${isFolder ? " ngb-sign-folder" : ""}`;
+    const cls = `ngb-sign ngb-sign-${kind}${isFolder ? " ngb-sign-folder" : ""}${predicted ? " ngb-sign-predicted" : ""}`;
     if (existing) {
       if (existing.className !== cls) existing.className = cls;
       if (existing.textContent !== letter) existing.setText(letter);
@@ -7103,7 +7238,17 @@ var NativeGitBridgePlugin = class extends import_obsidian16.Plugin {
      * kept here rather than derived on demand because the explorer asks per
      * row, thousands of times on a real vault, and the status changes once.
      */
-    this.explorerSignTable = { files: /* @__PURE__ */ new Map(), folders: /* @__PURE__ */ new Map() };
+    this.explorerSignTable = {
+      files: /* @__PURE__ */ new Map(),
+      predicted: /* @__PURE__ */ new Map(),
+      folders: /* @__PURE__ */ new Map(),
+      predictedFolders: /* @__PURE__ */ new Set()
+    };
+    /**
+     * Keep events newer than the start of the last status request. Its result may
+     * predate those changes.
+     */
+    this.signPredictions = /* @__PURE__ */ new Map();
     this.explorerSigns = new ExplorerSignsController(
       this.app,
       () => this.explorerSignTable,
@@ -7162,6 +7307,8 @@ var NativeGitBridgePlugin = class extends import_obsidian16.Plugin {
     this.editsSyncedUpTo = 0;
     /** One log line per stretch of skipped ticks, not one per tick. */
     this.periodicSkipLogged = false;
+    /** The confirmed half of the explorer table, for the predictions to check against. */
+    this.confirmedSignTable = /* @__PURE__ */ new Map();
     this.statusPollId = null;
     /**
      * Ask Termux to pair THIS vault, without re-running the installer.
@@ -7177,6 +7324,22 @@ var NativeGitBridgePlugin = class extends import_obsidian16.Plugin {
      */
     this.pairingPollMs = 500;
     this.pairingWaitMs = PAIRING_WAIT_MS;
+    /**
+     * The vault is one folder of a larger repository (a documentation folder in
+     * a code repository, ADR-003). A claim cannot point upward — a file on
+     * shared storage naming an ancestor could name any directory on the phone
+     * (threat model T13) — so the choice travels to the INSTALLER instead: the
+     * plugin writes `runtime/setup.json` saying how many folders up the
+     * repository is, and the one command the user pastes into Termux anyway
+     * (the runner install) finds the vault, reads the file, prints both
+     * absolute paths and asks the user to confirm them at the terminal before
+     * pairing. The runner never reads this file. The repository need not exist
+     * yet: the installer pairs the folder for bootstrap and Create / Clone here
+     * then land the repository above the vault. Nothing here needs git
+     * knowledge, and nothing beyond that one paste happens in Termux.
+     */
+    /** Folders between this vault and its repository per a pending setup intent; 0 when none. */
+    this.setupIntentAbove = 0;
     /**
      * The last thing the runner said about whether a repository exists at the
      * profile's directory. Set by a `REPO_MISSING` answer, cleared by a status
@@ -7197,6 +7360,8 @@ var NativeGitBridgePlugin = class extends import_obsidian16.Plugin {
     this.rootOffset = ROOTS_COINCIDE;
     /** One `exclude-add` per session at most; the runner's own add is idempotent. */
     this.trashExcludeChecked = false;
+    /** The same, for the log-bundle notes (`LOG_NOTE_GLOB`). */
+    this.logNoteExcludeChecked = false;
     /**
      * Warn once per session when the Termux-side runner predates this plugin
      * build. Updating main.js in the vault does not touch the runner script, so a
@@ -7310,7 +7475,7 @@ var NativeGitBridgePlugin = class extends import_obsidian16.Plugin {
         openFile: (p) => this.openRepoFile(p),
         // Long press / right click on a file row: the file-at-commit menu
         // (restore, view as of the commit, diff, history, copy) — the same
-        // answers the file-history panel gives for the same file (item 10).
+        // answers the file-history panel gives for the same file.
         fileMenu: (file, entry2, pos) => {
           const menu = new import_obsidian16.Menu();
           this.addMenuEntries(menu, {
@@ -7429,9 +7594,9 @@ var NativeGitBridgePlugin = class extends import_obsidian16.Plugin {
     this.addSettingTab(new NativeGitBridgeSettingTab(this.app, this));
     this.registerCommands();
     this.registerFileMenu();
-    this.registerEditTracking();
     this.explorerSigns.attach(this);
     this.app.workspace.onLayoutReady(() => {
+      this.registerVaultListeners();
       this.explorerSigns.schedule();
       void this.startupChecks();
     });
@@ -7474,8 +7639,8 @@ var NativeGitBridgePlugin = class extends import_obsidian16.Plugin {
    * than no entry.
    */
   absolutePathOf(rel) {
-    const root = this.deviceSettings.repoPathHint.trim().replace(/\/+$/, "");
-    if (root === "" || !root.startsWith("/")) return null;
+    const root = this.vaultPathOnDevice();
+    if (root === null) return null;
     return rel === "." ? root : `${root}/${rel}`;
   }
   /** Which panel group a path belongs to, from the last status the panel saw. */
@@ -7710,27 +7875,46 @@ var NativeGitBridgePlugin = class extends import_obsidian16.Plugin {
     };
   }
   /**
-   * Vault events feed the gate. Every path is a VAULT path; only what maps
-   * into the repository and lies outside the protected paths counts — a
-   * protected path can never be committed from here, so an edit there is not
-   * work to send.
+   * Ignore startup create events for existing files. Later changes feed both
+   * automatic sync and explorer signs.
    */
-  registerEditTracking() {
-    const seen = (path) => {
+  registerVaultListeners() {
+    const counts = (path) => {
       const inRepo = this.repoPathOf(path);
-      if (inRepo === null) return;
-      if (isPathProtected(inRepo, this.effectiveProtectedPaths())) return;
-      this.editCount++;
+      if (inRepo === null) return null;
+      if (isPathProtected(inRepo, this.effectiveProtectedPaths())) return null;
+      return inRepo;
     };
-    this.registerEvent(this.app.vault.on("modify", (f) => seen(f.path)));
-    this.registerEvent(this.app.vault.on("create", (f) => seen(f.path)));
-    this.registerEvent(this.app.vault.on("delete", (f) => seen(f.path)));
+    const seen = (f, event) => {
+      const paths = event.kind === "rename" ? [event.path, event.oldPath] : [event.path];
+      const inRepo = paths.map(counts);
+      if (inRepo.every((p) => p === null)) return;
+      this.editCount++;
+      if (f instanceof import_obsidian17.TFolder) return;
+      const eligible = inRepo.map((p) => p !== null && !this.ignoredByRules(p));
+      let guess = event;
+      if (event.kind === "rename") {
+        if (!eligible[0] && !eligible[1]) guess = null;
+        else if (!eligible[1]) guess = { kind: "create", path: event.path };
+        else if (!eligible[0]) guess = { kind: "delete", path: event.oldPath };
+      } else if (!eligible[0]) {
+        guess = null;
+      }
+      if (guess === null) return;
+      predictFromEvent(this.signPredictions, this.confirmedSignTable, guess, Date.now());
+      this.rebuildExplorerSigns();
+    };
+    this.registerEvent(this.app.vault.on("modify", (f) => seen(f, { kind: "modify", path: f.path })));
+    this.registerEvent(this.app.vault.on("create", (f) => seen(f, { kind: "create", path: f.path })));
+    this.registerEvent(this.app.vault.on("delete", (f) => seen(f, { kind: "delete", path: f.path })));
     this.registerEvent(
-      this.app.vault.on("rename", (f, oldPath) => {
-        seen(f.path);
-        seen(oldPath);
-      })
+      this.app.vault.on("rename", (f, oldPath) => seen(f, { kind: "rename", path: f.path, oldPath }))
     );
+  }
+  /** Rebuild the explorer's table from the last status and the predictions, and repaint. */
+  rebuildExplorerSigns() {
+    this.explorerSignTable = computeExplorerSigns(this.lastStatus?.status, this.rootOffset, this.signPredictions);
+    this.explorerSigns.schedule();
   }
   /**
    * (Re)start the status auto-refresh timer (Settings → "Auto-refresh
@@ -7902,6 +8086,7 @@ var NativeGitBridgePlugin = class extends import_obsidian16.Plugin {
   async startupChecks() {
     this.refreshStatusBarIdle();
     this.warnIfObsidianGitEnabledOnAndroid();
+    await this.readSetupIntent();
     await this.tryImportPairing();
     await this.reconcileAfterRestart();
     this.offerInterruptedRepair();
@@ -8320,19 +8505,19 @@ var NativeGitBridgePlugin = class extends import_obsidian16.Plugin {
     ];
   }
   /**
-   * The vault is one folder of a larger repository (a documentation folder in
-   * a code repository, ADR-003). A claim cannot point upward — a file on
-   * shared storage naming an ancestor could name any directory on the phone
-   * (threat model T13) — so the choice travels to the INSTALLER instead: the
-   * plugin writes `runtime/setup.json` saying how many folders up the
-   * repository is, and the one command the user pastes into Termux anyway
-   * (the runner install) finds the vault, reads the file, prints both
-   * absolute paths and asks the user to confirm them at the terminal before
-   * pairing. The runner never reads this file. The repository need not exist
-   * yet: the installer pairs the folder for bootstrap and Create / Clone here
-   * then land the repository above the vault. Nothing here needs git
-   * knowledge, and nothing beyond that one paste happens in Termux.
+   * A setup intent survives a restart on disk (the installer removes it once
+   * it has paired), and the install commands derive the vault's path from it
+   * until then, so it is read back on load.
    */
+  async readSetupIntent() {
+    const path = `${new RuntimePaths(this.app.vault.configDir).root}/${SETUP_FILE}`;
+    try {
+      if (!await this.app.vault.adapter.exists(path)) return;
+      const n = JSON.parse(await this.app.vault.adapter.read(path)).repoAbove;
+      if (typeof n === "number" && Number.isInteger(n) && n >= 1 && n <= 8) this.setupIntentAbove = n;
+    } catch {
+    }
+  }
   promptPairWithParent() {
     new CommitMessageModal(
       this.app,
@@ -8423,6 +8608,7 @@ var NativeGitBridgePlugin = class extends import_obsidian16.Plugin {
    */
   async writeSetupIntent(repoAbove, cloneUrl = "", hideOutside = false) {
     const root = new RuntimePaths(this.app.vault.configDir).root;
+    this.setupIntentAbove = repoAbove;
     try {
       await this.client.ensureRuntimeDirs();
       await this.app.vault.adapter.write(
@@ -8753,6 +8939,13 @@ var NativeGitBridgePlugin = class extends import_obsidian16.Plugin {
     if (!await this.setupPrecondition()) return;
     this.promptClone(await this.vaultHasRepository());
   }
+  /**
+   * Whether `.git/info/exclude`, as last reported, carries this line. The
+   * runner anchors what it writes with a leading `/`; the comparison drops it.
+   */
+  hasExcludeLine(pattern) {
+    return this.excludeLines.some((l) => l.trim().replace(/^\//, "") === pattern);
+  }
   promptInitRepo() {
     new CommitMessageModal(
       this.app,
@@ -9052,7 +9245,7 @@ var NativeGitBridgePlugin = class extends import_obsidian16.Plugin {
     }
     const cmd = manualCloneCommand({
       url: String(args.url),
-      vaultPath: this.deviceSettings.repoPathHint,
+      vaultPath: this.vaultPathOnDevice() ?? "",
       configDir: this.app.vault.configDir,
       profileId: this.deviceSettings.profileId,
       filter: typeof args.filter === "string" ? args.filter : void 0,
@@ -9494,6 +9687,11 @@ var NativeGitBridgePlugin = class extends import_obsidian16.Plugin {
       }
       const result = waited.result;
       await this.client.consume(req.id);
+      if (result.data?.branchInfo) {
+        const started = Date.parse(result.startedAt ?? "");
+        prunePredictions(this.signPredictions, Number.isFinite(started) ? started : Date.parse(req.createdAt));
+        this.rebuildExplorerSigns();
+      }
       this.checkRunnerVersion(result);
       await this.learnProfileId(result);
       this.log.add(
@@ -10481,6 +10679,13 @@ var NativeGitBridgePlugin = class extends import_obsidian16.Plugin {
   isGitignored(path) {
     return ignoreEntryMatches(parseIgnoreEntries(this.gitignoreLines.join("\n")), path);
   }
+  /**
+   * Predict ignored paths from both rule files, including rules on parent
+   * folders.
+   */
+  ignoredByRules(repoPath) {
+    return ignoreRuleCovers(parseIgnoreEntries(this.gitignoreLines.join("\n")), repoPath) || ignoreRuleCovers(this.excludeLines, repoPath);
+  }
   /** The cached `.gitignore`, for the settings tab and for tests. */
   currentGitignoreLines() {
     return [...this.gitignoreLines];
@@ -10756,17 +10961,24 @@ var NativeGitBridgePlugin = class extends import_obsidian16.Plugin {
    */
   async saveLogBundleAsNote(text, bundleName) {
     const notePath = `${bundleName.replace(/\.txt$/, "")}.md`;
-    const excluded = await this.runOperation("exclude-add", { path: LOG_NOTE_GLOB });
+    let excluded = this.hasExcludeLine(LOG_NOTE_GLOB) || this.logNoteExcludeChecked;
+    if (!excluded) {
+      const result = await this.runOperation("exclude-add", { path: LOG_NOTE_GLOB });
+      excluded = result?.ok === true;
+      if (excluded) {
+        this.logNoteExcludeChecked = true;
+        this.absorbExcludeList(result?.data?.excludeList);
+      }
+    }
     try {
       await this.app.vault.adapter.write(notePath, ["```", text, "```", ""].join("\n"));
     } catch (e) {
       new import_obsidian16.Notice(`Could not write ${notePath}: ${String(e)}`);
       return;
     }
-    if (excluded?.ok) this.excludeLines = (excluded.data?.excludeList ?? "").split("\n").filter(Boolean);
     this.openVaultFile(notePath);
     new import_obsidian16.Notice(
-      excluded?.ok ? `Saved as ${notePath}. ${LOG_NOTE_GLOB} is excluded from git on this device, so it is not a change.` : `Saved as ${notePath} \u2014 git was not told to ignore it, so it shows as untracked.`
+      excluded ? `Saved as ${notePath}. ${LOG_NOTE_GLOB} is excluded from git on this device, so it is not a change.` : `Saved as ${notePath} \u2014 git was not told to ignore it, so it shows as untracked.`
     );
     this.offerFileMenu(notePath);
   }
@@ -10915,6 +11127,7 @@ var NativeGitBridgePlugin = class extends import_obsidian16.Plugin {
       }
     }
     this.absorbGitignoreList(d.gitignoreList);
+    this.absorbExcludeList(d.excludeList);
     if (d.branchInfo) this.repoMissingReported = false;
     if (typeof d.rescueBranches === "string") this.offerRescueCleanup(d.rescueBranches);
     if (!d.branchInfo) return;
@@ -10949,8 +11162,8 @@ var NativeGitBridgePlugin = class extends import_obsidian16.Plugin {
       credsConfigured: d.credsConfigured === void 0 ? void 0 : d.credsConfigured === "true"
     };
     this.statusStale = false;
-    this.explorerSignTable = computeExplorerSigns(status, this.rootOffset);
-    this.explorerSigns.schedule();
+    this.confirmedSignTable = confirmedSigns(status, this.rootOffset);
+    this.rebuildExplorerSigns();
     this.maybeOfferPartialForSparse();
     this.applyStatusToStatusBar(status);
     this.pushStatusToView();
@@ -12730,7 +12943,7 @@ ${(d.fsckMissing ?? "").trim()}` : "still missing: nothing"
   async ensureTrashExcluded() {
     const pattern = trashExcludePattern(this.rootOffset);
     if (pattern === null || this.trashExcludeChecked) return;
-    if (this.excludeLines.some((l) => l.trim().replace(/^\//, "") === pattern)) {
+    if (this.hasExcludeLine(pattern)) {
       this.trashExcludeChecked = true;
       return;
     }
@@ -13136,19 +13349,48 @@ ${(d.fsckMissing ?? "").trim()}` : "still missing: nothing"
     void navigator.clipboard.writeText(url);
     new import_obsidian16.Notice("Release link copied - open it in Chrome or Firefox and install the APK from that page.");
   }
+  /**
+   * Derive the vault path from the repository layout. Return null without an
+   * absolute path hint.
+   */
+  vaultPathOnDevice() {
+    const hint = this.deviceSettings.repoPathHint.trim().replace(/\/+$/, "");
+    if (hint === "" || !hint.startsWith("/")) return null;
+    const s = this.deviceSettings;
+    if (s.vaultInRepo) {
+      return hint.endsWith(`/${s.vaultInRepo}`) ? hint : `${hint}/${s.vaultInRepo}`;
+    }
+    if (s.repoInVault) {
+      return hint.endsWith(`/${s.repoInVault}`) ? hint.slice(0, -(s.repoInVault.length + 1)) : hint;
+    }
+    const name = this.app.vault.getName();
+    if (this.setupIntentAbove === 1 && name !== "" && !hint.endsWith(`/${name}`)) return `${hint}/${name}`;
+    return hint;
+  }
+  /** The repository's absolute path when the roots are known to differ, else null. */
+  repoPathOnDevice() {
+    const vault = this.vaultPathOnDevice();
+    const s = this.deviceSettings;
+    if (vault === null) return null;
+    if (s.vaultInRepo) {
+      return vault.endsWith(`/${s.vaultInRepo}`) ? vault.slice(0, -(s.vaultInRepo.length + 1)) : null;
+    }
+    if (s.repoInVault) return `${vault}/${s.repoInVault}`;
+    return null;
+  }
   /** The one-line Termux install command (same one settings shows). */
   installCommand() {
-    return bootstrapCommand(this.manifest.version, this.deviceSettings.repoPathHint);
+    return bootstrapCommand(this.manifest.version, this.vaultPathOnDevice() ?? "", this.repoPathOnDevice() ?? void 0);
   }
   /**
    * The same install taken from the copy inside this vault instead of from a
-   * release. Only meaningful once the repository path is known, because Termux
+   * release. Only meaningful once the vault's path is known, because Termux
    * addresses the vault by its own absolute path.
    */
   installCommandLocal() {
-    const p = this.deviceSettings.repoPathHint.trim().replace(/\/+$/, "");
-    if (p === "" || !p.startsWith("/")) return null;
-    return bootstrapCommandLocal(p, this.app.vault.configDir);
+    const vault = this.vaultPathOnDevice();
+    if (vault === null) return null;
+    return bootstrapCommandLocal(vault, this.app.vault.configDir, this.repoPathOnDevice() ?? void 0);
   }
   /** Copy the offline install command, then bring Termux to the front. */
   copyLocalCommandAndOpenTermux() {

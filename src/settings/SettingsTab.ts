@@ -296,24 +296,22 @@ export class NativeGitBridgeSettingTab extends PluginSettingTab {
         // it when the companion reports it missing).
         action: () => this.plugin.copyCommandAndOpenTermux(),
       },
-      ...(localCmd === null
-        ? []
-        : [
-            block("Offline install command", (el) => {
-              const localBox = el.createDiv({ cls: "ngb-cmd" });
-              localBox.setText(localCmd);
-              localBox.setAttribute("aria-label", "Offline install command");
-            }),
-            {
-              name: "Install without a network",
-              desc:
-                "The Termux scripts ship inside this plugin's folder, so the vault on this device already " +
-                "carries them. This command installs and updates the runner from there — no GitHub, no " +
-                "downloads. Useful on a bad connection, and when the runner is behind after the plugin " +
-                "arrived through vault sync.",
-              action: () => this.plugin.copyLocalCommandAndOpenTermux(),
-            } satisfies SettingDefinition,
-          ]),
+      // Always on the page, so a path typed above does not have to re-render
+      // the tab to reveal it; without a path the box says what is missing.
+      block("Offline install command", (el) => {
+        const localBox = el.createDiv({ cls: "ngb-cmd" });
+        localBox.setText(localCmd ?? "Set the repository path below, then reopen this tab.");
+        localBox.setAttribute("aria-label", "Offline install command");
+      }),
+      {
+        name: "Install without a network",
+        desc:
+          "The Termux scripts ship inside this plugin's folder, so the vault on this device already " +
+          "carries them. This command installs and updates the runner from there — no GitHub, no " +
+          "downloads. Useful on a bad connection, and when the runner is behind after the plugin " +
+          "arrived through vault sync.",
+        action: () => this.plugin.copyLocalCommandAndOpenTermux(),
+      },
       {
         name: "Setup guide",
         desc: "The three parts in order (Termux, companion app, one pasted command) with the current state of this device and one-tap actions.",
@@ -396,7 +394,7 @@ export class NativeGitBridgeSettingTab extends PluginSettingTab {
       },
       {
         name: "Repository path (informational)",
-        desc: "The repo path as seen from Termux, e.g. /storage/emulated/0/Documents/Vault. The runner config is authoritative.",
+        desc: "The repository's path as Termux sees it, e.g. /storage/emulated/0/Documents/Vault. When the repository is the folder above the vault, that folder; the vault's own path is derived from it. The runner config is authoritative.",
         control: { type: "text", key: "device.repoPathHint", placeholder: "/storage/emulated/0/…" },
       },
     ];
@@ -545,7 +543,7 @@ export class NativeGitBridgeSettingTab extends PluginSettingTab {
         {
           type: "list",
           heading: "Entries",
-          emptyState: "No entries loaded. Load from Termux reads the file.",
+          emptyState: "No entries, or the file has not been read yet. Reload from Termux reads it.",
           items: entries.map((e) => ({ name: e })),
           onDelete: (index) => {
             const e = entries[index];
@@ -562,8 +560,8 @@ export class NativeGitBridgeSettingTab extends PluginSettingTab {
           },
         },
         {
-          name: "Load from Termux",
-          desc: "Read the current file through the runner (one round trip).",
+          name: "Reload from Termux",
+          desc: "Read the file again through the runner (one round trip). The list above is the copy the last status brought.",
           action: () => void this.plugin.refreshExcludeList().then(() => this.update()),
         },
       ],

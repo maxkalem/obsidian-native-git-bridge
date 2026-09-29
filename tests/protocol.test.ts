@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { bootstrapCommand, bootstrapCommandLocal } from "../src/constants";
+import { bootstrapCommand, bootstrapCommandLocal, installerArguments } from "../src/constants";
 import { createRequest, isValidProfileId, makeRequestId, parseResult } from "../src/bridge/protocol";
 import { isValidRequestId } from "../src/settings/pathValidation";
 import { idTimestampMs } from "../src/bridge/BridgeClient";
@@ -79,6 +79,19 @@ describe("bootstrapCommandLocal", () => {
       'bash "/storage/emulated/0/My Vault/.obsidian/plugins/native-git-bridge/termux/bootstrap.sh" ' +
         '"/storage/emulated/0/My Vault"'
     );
+  });
+});
+
+describe("installerArguments", () => {
+  it("names both folders once the roots differ, because a bare path means the vault is its own repository", () => {
+    expect(installerArguments("/s/NGB/docs", "/s/NGB")).toBe('"/s/NGB" --vault "/s/NGB/docs"');
+    expect(installerArguments("/s/Kalem", "/s/Kalem")).toBe('"/s/Kalem"');
+    expect(installerArguments("/s/Kalem")).toBe('"/s/Kalem"');
+    expect(installerArguments("")).toBe("");
+    expect(bootstrapCommandLocal("/s/NGB/docs", ".obsidian", "/s/NGB")).toBe(
+      'bash "/s/NGB/docs/.obsidian/plugins/native-git-bridge/termux/bootstrap.sh" "/s/NGB" --vault "/s/NGB/docs"'
+    );
+    expect(bootstrapCommand("0.6.7", "/s/NGB/docs", "/s/NGB")).toContain('-- "/s/NGB" --vault "/s/NGB/docs"');
   });
 });
 

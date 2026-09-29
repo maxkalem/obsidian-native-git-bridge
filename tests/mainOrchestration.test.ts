@@ -1300,7 +1300,8 @@ describe("repository bootstrap", () => {
     await (h.plugin as Any).cmdCheckIdentity();
     expect(__modalActionLabels).toContain("Remove the global identity…");
     expect(__modalActionLabels).not.toContain("Set the git identity…");
-    // Allow an existing identity to be edited from the same window.
+    // An identity once set must stay CHANGEABLE from the same window: the set
+    // command overwrites, so it doubles as the change route.
     expect(__modalActionLabels).toContain("Change the git identity…");
     expect(__modalActionLabels).not.toContain("Prefer this repository's credentials…");
   });
@@ -1704,7 +1705,8 @@ describe("repository bootstrap", () => {
   });
 
   it("the identity check reports scopes as a column and can re-run itself", async () => {
-    // Recheck the scope of each key after changing the configuration.
+    // Refresh the scope report after a change so the dialog reflects the new
+    // configuration.
     const h = await loadPlugin();
     await enableBridge(h);
     h.useFastClient();
@@ -2388,12 +2390,12 @@ describe("commit messages", () => {
   };
 
   it("each of the three triggers commits with ITS OWN slot's template", async () => {
-    // The history must keep saying WHICH
-    // trigger committed — manual sync, the automatic one, and sync-on-close
-    // each have a slot, defaulting to the old fixed strings.
+    // Automatic commit messages identify their trigger.
     const h = await loadPlugin();
     await enableBridge(h);
     h.useFastClient();
+    // Vault listeners are registered from onLayoutReady on a device.
+    (h.plugin as Any).registerVaultListeners();
     const messages: string[] = [];
     answerWith(h, (req: Any) => {
       if (req.action === "sync") messages.push(req.args?.message ?? "");
@@ -2423,6 +2425,7 @@ describe("commit messages", () => {
     const h = await loadPlugin();
     await enableBridge(h);
     h.useFastClient();
+    (h.plugin as Any).registerVaultListeners();
     let syncs = 0;
     answerWith(h, (req: Any) => {
       if (req.action === "sync") syncs++;
@@ -2865,8 +2868,9 @@ describe("git signs in the file explorer", () => {
     expect(signOf(ex, "Notes/deep/b.md")).toEqual({ text: "A", cls: "ngb-sign ngb-sign-added" });
     expect(signOf(ex, "loose.md")).toEqual({ text: "U", cls: "ngb-sign ngb-sign-untracked" });
     expect(signOf(ex, "Clean/c.md")).toBeNull();
-    expect(signOf(ex, "Notes")).toEqual({ text: "●", cls: "ngb-sign ngb-sign-changed ngb-sign-folder" });
-    expect(signOf(ex, "Notes/deep")).toEqual({ text: "●", cls: "ngb-sign ngb-sign-changed ngb-sign-folder" });
+    // A folder takes the kind below it; two kinds below read as "mixed".
+    expect(signOf(ex, "Notes")).toEqual({ text: "●", cls: "ngb-sign ngb-sign-mixed ngb-sign-folder" });
+    expect(signOf(ex, "Notes/deep")).toEqual({ text: "●", cls: "ngb-sign ngb-sign-added ngb-sign-folder" });
     expect(signOf(ex, "Clean")).toBeNull();
     // A second paint changes nothing and duplicates nothing.
     h.plugin.explorerSigns.apply();
@@ -2903,6 +2907,116 @@ describe("git signs in the file explorer", () => {
     await h.plugin.setSharedPref({ showExplorerSigns: true });
     expect(signOf(ex, "Notes/a.md")?.text).toBe("M");
     expect(signOf(ex, "Notes")?.text).toBe("●");
+  });
+
+  it("an edit Obsidian reports is painted as a guess at once, and the next status confirms or retires it", async () => {
+    // The plugin knows a note changed before
+    // git does, so the explorer shows it in its own style instead of waiting
+    // a round trip. Lower case and the accent colour, never a confirmed look.
+    const h = await loadPlugin();
+    await enableBridge(h);
+    h.useFastClient();
+    (h.plugin as Any).registerVaultListeners();
+    const ex = fakeExplorer(h, { folders: ["Notes"], files: ["Notes/a.md", "Notes/b.md"] });
+    answerWith(h, (req: Any) => JSON.parse(okStatusResult(req.id, RUNNER_MIN_VERSION)));
+    await h.plugin.cmdStatus(true);
+    h.plugin.explorerSigns.apply();
+    expect(signOf(ex, "Notes/a.md")).toBeNull();
+    h.app.fireVault("modify", { path: "Notes/a.md" });
+    h.app.fireVault("create", { path: "Notes/b.md" });
+    h.plugin.explorerSigns.apply();
+    expect(signOf(ex, "Notes/a.md")).toEqual({ text: "m", cls: "ngb-sign ngb-sign-modified ngb-sign-predicted" });
+    expect(signOf(ex, "Notes/b.md")).toEqual({ text: "u", cls: "ngb-sign ngb-sign-untracked ngb-sign-predicted" });
+    // The folder's dot rests on guesses alone, so it is a guess too.
+    expect(signOf(ex, "Notes")).toEqual({ text: "●", cls: "ngb-sign ngb-sign-mixed ngb-sign-folder ngb-sign-predicted" });
+    // The guesses were made before this status ran (the fake carries no
+    // startedAt, so the request's own time counts); git confirms one and
+    // says nothing about the other, which retires it.
+    for (const g of (h.plugin as Any).signPredictions.values()) g.at -= 1000;
+    answerWith(h, (req: Any) =>
+      JSON.parse(
+        okStatusResult(req.id, RUNNER_MIN_VERSION, {
+          branchInfo: "# branch.oid abc123\n# branch.head main\n1 .M N... 100644 100644 100644 aaaa bbbb Notes/a.md",
+        })
+      )
+    );
+    await h.plugin.cmdStatus(true);
+    h.plugin.explorerSigns.apply();
+    expect(signOf(ex, "Notes/a.md")).toEqual({ text: "M", cls: "ngb-sign ngb-sign-modified" });
+    expect(signOf(ex, "Notes/b.md")).toBeNull();
+    expect(signOf(ex, "Notes")).toEqual({ text: "●", cls: "ngb-sign ngb-sign-modified ngb-sign-folder" });
+    // A file git ignores is no guess: the plugin holds `.gitignore` from the
+    // status and does not promise a sign git will never show.
+    answerWith(h, (req: Any) => JSON.parse(okStatusResult(req.id, RUNNER_MIN_VERSION, { gitignoreList: "/Scratch/" })));
+    await h.plugin.cmdStatus(true);
+    h.app.fireVault("create", { path: "Scratch/tmp.md" });
+    expect((h.plugin as Any).signPredictions.size).toBe(0);
+  });
+});
+
+describe("the install commands and the vault's path on the device", () => {
+  it("derives the vault from the repository path and the layout, and names both folders once they differ", async () => {
+    // Pass both roots to the installer when the vault is a subdirectory.
+    const h = await loadPlugin();
+    await enableBridge(h);
+    await h.plugin.updateDeviceSettings({ repoPathHint: "/s/NGB" });
+    // No layout known yet: the hint is the vault.
+    expect(h.plugin.installCommandLocal()).toContain('"/s/NGB/.obsidian/plugins/native-git-bridge/termux/bootstrap.sh" "/s/NGB"');
+    // The setup intent says the repository is one folder up: the vault is
+    // the folder named after it, whichever of the two the user typed.
+    (h.plugin as Any).setupIntentAbove = 1;
+    expect(h.plugin.vaultPathOnDevice()).toBe("/s/NGB/TestVault");
+    expect(h.plugin.installCommand()).toContain('-- "/s/NGB/TestVault"');
+    await h.plugin.updateDeviceSettings({ repoPathHint: "/s/NGB/TestVault" });
+    expect(h.plugin.vaultPathOnDevice()).toBe("/s/NGB/TestVault");
+    // Paired, with the layout recorded: both folders are named.
+    (h.plugin as Any).setupIntentAbove = 0;
+    await h.plugin.updateDeviceSettings({ repoPathHint: "/s/NGB", vaultInRepo: "TestVault" });
+    expect(h.plugin.installCommandLocal()).toBe(
+      'bash "/s/NGB/TestVault/.obsidian/plugins/native-git-bridge/termux/bootstrap.sh" "/s/NGB" --vault "/s/NGB/TestVault"'
+    );
+    expect(h.plugin.installCommand()).toContain('-- "/s/NGB" --vault "/s/NGB/TestVault"');
+    // The mirror layout: the repository is a folder of the vault.
+    await h.plugin.updateDeviceSettings({ repoPathHint: "/s/Kalem/project", vaultInRepo: "", repoInVault: "project" });
+    expect(h.plugin.vaultPathOnDevice()).toBe("/s/Kalem");
+    expect(h.plugin.installCommand()).toContain('-- "/s/Kalem/project" --vault "/s/Kalem"');
+  });
+});
+
+describe("the log bundle note and .git/info/exclude", () => {
+  it("asks for the exclude line only while the last status did not show it there", async () => {
+    // Saving the log note cost a 17 s
+    // exclude-add every time, for a line that was already in the file. The
+    // exclude file rides along with status (v18), so the plugin can see it.
+    const h = await loadPlugin();
+    await enableBridge(h);
+    h.useFastClient();
+    const actions: string[] = [];
+    answerWith(h, (req: Any) => {
+      actions.push(req.action);
+      if (req.action === "exclude-add") return { ok: true, exitCode: 0, data: { excludeList: "/ngb-log-*.md\n" } };
+      return JSON.parse(okStatusResult(req.id, RUNNER_MIN_VERSION, { excludeList: "/.trash/\n" }));
+    });
+    await h.plugin.cmdStatus(true);
+    expect(h.plugin.currentExcludeLines()).toEqual(["/.trash/"]);
+    await (h.plugin as Any).saveLogBundleAsNote("bundle", "ngb-log-2026-10-20T16-01-02.txt");
+    expect(actions.filter((a) => a === "exclude-add")).toHaveLength(1);
+    expect(h.adapter.files.has("ngb-log-2026-10-20T16-01-02.md")).toBe(true);
+    // Added once: the answer carried the new list, and the next save trusts it.
+    await (h.plugin as Any).saveLogBundleAsNote("bundle", "ngb-log-2026-10-20T16-19-47.txt");
+    expect(actions.filter((a) => a === "exclude-add")).toHaveLength(1);
+    // A fresh plugin whose first status already shows the line never asks.
+    const g = await loadPlugin();
+    await enableBridge(g);
+    g.useFastClient();
+    const sent: string[] = [];
+    answerWith(g, (req: Any) => {
+      sent.push(req.action);
+      return JSON.parse(okStatusResult(req.id, RUNNER_MIN_VERSION, { excludeList: "/ngb-log-*.md\n" }));
+    });
+    await g.plugin.cmdStatus(true);
+    await (g.plugin as Any).saveLogBundleAsNote("bundle", "ngb-log-2026-10-20T16-30-00.txt");
+    expect(sent).toEqual(["status"]);
   });
 });
 

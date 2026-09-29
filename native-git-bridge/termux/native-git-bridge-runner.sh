@@ -472,6 +472,9 @@ pin_git_to_repo() {
   local parent="${NGB_REPO_DIR%/*}"
   export GIT_CEILING_DIRECTORIES="${parent:-/}"
   export GIT_DISCOVERY_ACROSS_FILESYSTEM=0
+  # Limit safe.directory to the paired path for this run, including repositories
+  # created after pairing (Git 2.31+).
+  export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="$NGB_REPO_DIR"
 }
 
 # A profile is in one of three states:
@@ -1135,17 +1138,18 @@ collect_untracked_children() {
 collect_status_fields() {
   run_git status --porcelain=v2 --branch || true; local branch_info="$GIT_OUT"
   local sparse_enabled="" sparse_cone="" sparse_list skip_count last_commit remote_url
-  # Five paths inside .git, one process: `--git-path` may be repeated and
-  # prints one line per path, in order. Answering them one at a time was five.
-  local gp_merge_head gp_merge_msg gp_rebase_merge gp_rebase_apply gp_shallow
+  # Six paths inside .git, one process: `--git-path` may be repeated and
+  # prints one line per path, in order. Answering them one at a time was six.
+  local gp_merge_head gp_merge_msg gp_rebase_merge gp_rebase_apply gp_shallow gp_exclude
   {
     read -r gp_merge_head || gp_merge_head=""
     read -r gp_merge_msg || gp_merge_msg=""
     read -r gp_rebase_merge || gp_rebase_merge=""
     read -r gp_rebase_apply || gp_rebase_apply=""
     read -r gp_shallow || gp_shallow=""
+    read -r gp_exclude || gp_exclude=""
   } < <(git rev-parse --git-path MERGE_HEAD --git-path MERGE_MSG --git-path rebase-merge \
-          --git-path rebase-apply --git-path shallow 2>/dev/null || true)
+          --git-path rebase-apply --git-path shallow --git-path info/exclude 2>/dev/null || true)
   # During a merge, expose git's own prepared MERGE_MSG ("Merge branch … \n\n
   # # Conflicts: …") so the plugin can prefill the commit modal after a manual
   # resolution and auto-use it for sync.
@@ -1244,18 +1248,15 @@ collect_status_fields() {
   # activation (`compute_root_offset`).
   compute_root_offset
   local vault_in_repo="$NGB_VAULT_IN_REPO" repo_in_vault="$NGB_REPO_IN_VAULT"
-  # `.gitignore` rides along with status (v18) rather than being fetched: it is
-  # a `cat` of one small file, no git process, and the plugin's file menu has
-  # to decide synchronously whether a path is ignored. Warming that cache used
-  # to be an adapter read at startup — free, but wrong the moment the two roots
-  # differ, and stale after any pull that changed the file. A round trip at
-  # startup instead would have been the worst of the three: 10-15 s on the
-  # device, for a cache.
+  # Return the small .gitignore file with status to avoid a second round trip.
+  local exclude_list=""
+  [ -r "$gp_exclude" ] && exclude_list="$(<"$gp_exclude")"
   DATA=$(obj_from_fields \
     branchInfo "$branch_info" \
     vaultInRepo "$vault_in_repo" \
     repoInVault "$repo_in_vault" \
     gitignoreList "$(cat "$NGB_REPO_DIR/.gitignore" 2>/dev/null || true)" \
+    excludeList "$exclude_list" \
     shallow "$is_shallow" \
     partialFilter "$partial_filter" \
     credsConfigured "$creds_configured" \

@@ -1,5 +1,5 @@
 import type { App, Plugin } from "obsidian";
-import { signLetter, signTitle, type ExplorerSigns } from "./explorerSigns";
+import { folderTitle, signLetter, signTitle, type ExplorerSigns } from "./explorerSigns";
 
 /**
  * Paints git signs onto Obsidian's file explorer.
@@ -71,13 +71,15 @@ export class ExplorerSignsController {
           let letter = "";
           let kind = "";
           let title = "";
+          let predicted = false;
           if (on) {
             if (isFolder) {
               const s = signs.folders.get(path);
               if (s) {
                 letter = "●";
                 kind = s;
-                title = signTitle(s);
+                predicted = signs.predictedFolders.has(path);
+                title = predicted ? `${folderTitle(s)} (not confirmed by git yet)` : folderTitle(s);
               }
             } else {
               const s = signs.files.get(path);
@@ -85,10 +87,18 @@ export class ExplorerSignsController {
                 letter = signLetter(s);
                 kind = s;
                 title = signTitle(s);
+              } else {
+                const p = signs.predicted.get(path);
+                if (p) {
+                  letter = signLetter(p, true);
+                  kind = p;
+                  title = signTitle(p, true);
+                  predicted = true;
+                }
               }
             }
           }
-          this.paintRow(row, letter, kind, title, isFolder);
+          this.paintRow(row, letter, kind, title, isFolder, predicted);
         }
       }
     } finally {
@@ -97,14 +107,23 @@ export class ExplorerSignsController {
     }
   }
 
-  private paintRow(row: HTMLElement, letter: string, kind: string, title: string, isFolder: boolean): void {
+  private paintRow(
+    row: HTMLElement,
+    letter: string,
+    kind: string,
+    title: string,
+    isFolder: boolean,
+    predicted: boolean
+  ): void {
     const existing = row.querySelector(".ngb-sign") as HTMLElement | null;
     if (letter === "") {
       if (existing) existing.remove();
       row.removeClass("ngb-signed");
       return;
     }
-    const cls = `ngb-sign ngb-sign-${kind}${isFolder ? " ngb-sign-folder" : ""}`;
+    const cls =
+      `ngb-sign ngb-sign-${kind}` +
+      `${isFolder ? " ngb-sign-folder" : ""}${predicted ? " ngb-sign-predicted" : ""}`;
     if (existing) {
       if (existing.className !== cls) existing.className = cls;
       if (existing.textContent !== letter) existing.setText(letter);

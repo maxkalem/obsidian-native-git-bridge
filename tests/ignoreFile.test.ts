@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { ignoreEntryMatches, parseIgnoreEntries, trackedPathsAmong } from "../src/git/ignoreFile";
+import { ignoreEntryMatches, ignoreRuleCovers, parseIgnoreEntries, trackedPathsAmong } from "../src/git/ignoreFile";
 import type { GitStatusSummary } from "../src/types";
 
 /**
@@ -107,5 +107,35 @@ describe("trackedPathsAmong", () => {
 
   it("answers nothing for a path git has not mentioned at all", () => {
     expect(trackedPathsAmong(status({}), ["quiet.md"])).toEqual([]);
+  });
+});
+
+describe("ignoreRuleCovers", () => {
+  /**
+   * The explorer's predicted signs are withheld for paths git would ignore.
+   * The common forms are read the way git reads them; a miss only shows a
+   * guess for one round trip.
+   */
+  const rules = parseIgnoreEntries(REAL_EXCLUDE);
+
+  it("an anchored folder rule covers everything below it", () => {
+    expect(ignoreRuleCovers(rules, ".obsidian/plugins/native-git-bridge/runtime/queue/r-1.json")).toBe(true);
+    expect(ignoreRuleCovers(rules, ".obsidian/plugins/native-git-bridge/main.js")).toBe(false);
+    expect(ignoreRuleCovers(rules, ".trash/old.md")).toBe(true);
+    expect(ignoreRuleCovers(rules, "Notes/.trash/old.md")).toBe(false);
+  });
+
+  it("a glob at the root and a name at any depth", () => {
+    expect(ignoreRuleCovers(rules, "ngb-log-2026-10-20T16-01-02.md")).toBe(true);
+    expect(ignoreRuleCovers(rules, "Notes/ngb-log-2026-10-20T16-01-02.md")).toBe(false);
+    expect(ignoreRuleCovers(["*.tmp", "build/"], "Deep/er/x.tmp")).toBe(true);
+    expect(ignoreRuleCovers(["*.tmp", "build/"], "Deep/build/out.md")).toBe(true);
+    expect(ignoreRuleCovers(["*.tmp", "build/"], "Deep/builder/out.md")).toBe(false);
+    expect(ignoreRuleCovers(["Scratch/**"], "Scratch/a/b.md")).toBe(true);
+  });
+
+  it("a negation is not honoured, and a dot in a rule is a dot", () => {
+    expect(ignoreRuleCovers(["!keep.md"], "keep.md")).toBe(false);
+    expect(ignoreRuleCovers(["a.md"], "axmd")).toBe(false);
   });
 });

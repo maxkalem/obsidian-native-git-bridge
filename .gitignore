@@ -3,3 +3,19 @@ companion/.gradle/
 companion/app/build/
 companion/build/
 *.log
+*.cmd
+
+# Local builds, test output and editor state
+/tmp/
+/coverage/
+*.tsbuildinfo
+*.local.json
+*.local.md
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+/.idea/
+/.vscode/
+*.code-workspace

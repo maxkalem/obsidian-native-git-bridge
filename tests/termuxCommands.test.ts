@@ -76,10 +76,6 @@ describe("dropGlobalCredHelperCommand", () => {
   });
 
   it("says nothing about itself: one action needs no echo", () => {
-    // An echo earns its place when a command
-    // runs in several steps, takes long enough that silence reads as a hang,
-    // or waits for the user to type. None of that is true here, and the
-    // window that offered the removal carries "Check again" for the proof.
     expect(cmd).not.toContain("echo");
     expect(cmd).not.toContain(";");
     expect(cmd).not.toContain("&&");

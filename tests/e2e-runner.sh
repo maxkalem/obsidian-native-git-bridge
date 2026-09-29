@@ -3273,6 +3273,9 @@ check '[ "$(jq -r ".data.vaultInRepo" "$RES")" = "docs" ]' "…and reports the v
 check '[ "$(jq -r ".data.repoInVault" "$RES")" = "" ]' "…with the mirror field empty: only one can be true"
 # The repository's own .gitignore, not whatever sits at that name in the vault.
 check 'jq -er ".data.gitignoreList" "$RES" | grep -qx "build/"' "…and .gitignore rides along from the REPOSITORY root"
+# And the clone's exclude file, read from the path the same rev-parse answers:
+# the plugin checks it before asking for a line that is already there.
+check 'jq -er ".data.excludeList" "$RES" | grep -qxF "docs/.trash/"' "…and .git/info/exclude rides along with status"
 
 req_sra "r-20260828T120001Z-sra02" gitignore-add '{"pattern":"*.tmp"}'
 NGB_CONFIG="$ROOT/conf-split-a/config" bash "$RUNNER"

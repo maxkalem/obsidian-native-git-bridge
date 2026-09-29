@@ -1,5 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { computeExplorerSigns, signLetter, signTitle } from "../src/ui/explorerSigns";
+import {
+  computeExplorerSigns,
+  folderTitle,
+  predictFromEvent,
+  prunePredictions,
+  signLetter,
+  signTitle,
+  type Predictions,
+} from "../src/ui/explorerSigns";
 import { ROOTS_COINCIDE, type RootOffset } from "../src/git/repoRoot";
 import type { GitStatusSummary } from "../src/types";
 
@@ -55,7 +63,13 @@ describe("computeExplorerSigns", () => {
     expect(t.files.get("c/fight.md")).toBe("conflict");
     expect(signLetter("conflict")).toBe("!");
     expect(signLetter("modified")).toBe("M");
-    expect(signTitle("changed")).toBe("Changes inside");
+    // A deleted file has no explorer row, so no letter; the folder dot is
+    // where a deletion shows.
+    expect(signLetter("deleted")).toBe("");
+    expect(signLetter("modified", true)).toBe("m");
+    expect(signTitle("modified", true)).toBe("Modified (not confirmed by git yet)");
+    expect(folderTitle("mixed")).toBe("Several kinds of changes inside");
+    expect(folderTitle("deleted")).toBe("Deleted inside");
   });
 
   it("lets the sign the user must act on win when a file is in several groups", () => {
@@ -92,8 +106,8 @@ describe("computeExplorerSigns", () => {
     expect(t.files.get("New Folder/idea.md")).toBe("untracked");
     expect(t.files.get("New Folder/deep/two.md")).toBe("untracked");
     expect(t.files.has("New Folder")).toBe(false);
-    expect(t.folders.get("New Folder")).toBe("changed");
-    expect(t.folders.get("New Folder/deep")).toBe("changed");
+    expect(t.folders.get("New Folder")).toBe("untracked");
+    expect(t.folders.get("New Folder/deep")).toBe("untracked");
   });
 
   it("marks the folder row itself when an older runner listed no children", () => {
@@ -110,7 +124,7 @@ describe("computeExplorerSigns", () => {
     expect(t.files.get("a.md")).toBe("deleted");
   });
 
-  it("every ancestor folder carries a dot, and a conflict below outranks everything", () => {
+  it("every ancestor folder carries the kind below it, mixed for several, and a conflict outranks everything", () => {
     const t = computeExplorerSigns(
       status({
         unstaged: [{ path: "Notes/2026/sep/a.md", index: ".", worktree: "M" }],
@@ -121,9 +135,26 @@ describe("computeExplorerSigns", () => {
     );
     expect(t.folders.get("Notes")).toBe("conflict");
     expect(t.folders.get("Notes/2026")).toBe("conflict");
-    expect(t.folders.get("Notes/2026/sep")).toBe("changed");
+    expect(t.folders.get("Notes/2026/sep")).toBe("modified");
     expect(t.folders.get("Notes/2026/oct")).toBe("conflict");
-    expect(t.folders.get("Inbox")).toBe("changed");
+    expect(t.folders.get("Inbox")).toBe("untracked");
+    // One kind below gives that kind; two kinds give "mixed"; a deletion
+    // alone gives "deleted", the only sign the folder has of it.
+    const m = computeExplorerSigns(
+      status({
+        unstaged: [
+          { path: "A/x.md", index: ".", worktree: "M" },
+          { path: "A/y.md", index: ".", worktree: "M" },
+          { path: "B/gone.md", index: ".", worktree: "D" },
+        ],
+        untracked: ["A/new.md"],
+        staged: [{ path: "C/s.md", index: "A", worktree: "." }],
+      }),
+      ROOTS_COINCIDE
+    );
+    expect(m.folders.get("A")).toBe("mixed");
+    expect(m.folders.get("B")).toBe("deleted");
+    expect(m.folders.get("C")).toBe("added");
     // The vault root is not a folder row.
     expect(t.folders.has("")).toBe(false);
   });
@@ -141,11 +172,102 @@ describe("computeExplorerSigns", () => {
     );
     expect(t.files.get("Notes/a.md")).toBe("modified");
     expect(t.files.has("src/main.ts")).toBe(false);
-    expect(t.folders.get("Notes")).toBe("changed");
+    expect(t.folders.get("Notes")).toBe("modified");
     expect(t.folders.has("src")).toBe(false);
     const repoInVault: RootOffset = { kind: "repo-in-vault", offset: "project" };
     const u = computeExplorerSigns(status({ untracked: ["a.md"] }), repoInVault);
     expect(u.files.get("project/a.md")).toBe("untracked");
-    expect(u.folders.get("project")).toBe("changed");
+    expect(u.folders.get("project")).toBe("untracked");
+  });
+});
+
+describe("predictions from vault events", () => {
+  /**
+   * What Obsidian reports between two statuses, folded against what git last
+   * confirmed. The rules are git's own: the next status will say the same,
+   * and that status retires every guess made before its run began.
+   */
+  const confirmed = (partial: Partial<GitStatusSummary>) =>
+    computeExplorerSigns(status(partial), ROOTS_COINCIDE).files;
+
+  it("an edit to a clean file is a predicted modification; a new file is predicted untracked", () => {
+    const p: Predictions = new Map();
+    const c = confirmed({});
+    predictFromEvent(p, c, { kind: "modify", path: "Notes/a.md" }, 10);
+    predictFromEvent(p, c, { kind: "create", path: "Inbox/new.md" }, 11);
+    const t = computeExplorerSigns(status({}), ROOTS_COINCIDE, p);
+    expect(t.predicted.get("Notes/a.md")).toBe("modified");
+    expect(t.predicted.get("Inbox/new.md")).toBe("untracked");
+    expect(t.files.size).toBe(0);
+    expect(t.folders.get("Notes")).toBe("modified");
+    expect(t.folders.get("Inbox")).toBe("untracked");
+    expect([...t.predictedFolders]).toEqual(["Notes", "Inbox"]);
+    // A confirmed change below keeps the folder's dot a fact.
+    const u = computeExplorerSigns(status({ untracked: ["Notes/x.md"] }), ROOTS_COINCIDE, p);
+    expect(u.folders.get("Notes")).toBe("mixed");
+    expect(u.predictedFolders.has("Notes")).toBe(false);
+    expect(u.predictedFolders.has("Inbox")).toBe(true);
+  });
+
+  it("never second-guesses a confirmed sign for a file git still sees", () => {
+    const p: Predictions = new Map();
+    const c = confirmed({
+      staged: [{ path: "a.md", index: "A", worktree: "." }],
+      untracked: ["u.md"],
+    });
+    predictFromEvent(p, c, { kind: "modify", path: "a.md" }, 1);
+    predictFromEvent(p, c, { kind: "modify", path: "u.md" }, 1);
+    expect(p.size).toBe(0);
+    const t = computeExplorerSigns(
+      status({ staged: [{ path: "a.md", index: "A", worktree: "." }], untracked: ["u.md"] }),
+      ROOTS_COINCIDE,
+      p
+    );
+    expect(t.files.get("a.md")).toBe("added");
+    expect(t.predicted.size).toBe(0);
+  });
+
+  it("a deletion: gone for an untracked file, deleted for a tracked one, nothing for one git never saw", () => {
+    const p: Predictions = new Map();
+    const c = confirmed({ untracked: ["Inbox/u.md"] });
+    predictFromEvent(p, c, { kind: "delete", path: "Inbox/u.md" }, 1);
+    predictFromEvent(p, c, { kind: "delete", path: "Notes/tracked.md" }, 1);
+    predictFromEvent(p, c, { kind: "create", path: "Scratch/tmp.md" }, 2);
+    predictFromEvent(p, c, { kind: "delete", path: "Scratch/tmp.md" }, 3);
+    const t = computeExplorerSigns(status({ untracked: ["Inbox/u.md"] }), ROOTS_COINCIDE, p);
+    expect(t.files.has("Inbox/u.md")).toBe(false);
+    expect(t.folders.has("Inbox")).toBe(false);
+    expect(t.files.get("Notes/tracked.md")).toBe("deleted");
+    expect(t.folders.get("Notes")).toBe("deleted");
+    expect(t.predicted.has("Scratch/tmp.md")).toBe(false);
+    expect(t.folders.has("Scratch")).toBe(false);
+  });
+
+  it("a rename is a deletion of the old name and a new file under the new one", () => {
+    const p: Predictions = new Map();
+    predictFromEvent(p, confirmed({}), { kind: "rename", path: "B/new.md", oldPath: "A/old.md" }, 1);
+    const t = computeExplorerSigns(status({}), ROOTS_COINCIDE, p);
+    expect(t.files.get("A/old.md")).toBe("deleted");
+    expect(t.predicted.get("B/new.md")).toBe("untracked");
+    // A deleted file written again is the tracked file modified.
+    const q: Predictions = new Map();
+    predictFromEvent(q, confirmed({ unstaged: [{ path: "x.md", index: ".", worktree: "D" }] }), { kind: "create", path: "x.md" }, 1);
+    const u = computeExplorerSigns(status({ unstaged: [{ path: "x.md", index: ".", worktree: "D" }] }), ROOTS_COINCIDE, q);
+    expect(u.predicted.get("x.md")).toBe("modified");
+    expect(u.files.has("x.md")).toBe(false);
+  });
+
+  it("a status retires every guess made before its run began, and keeps the later ones", () => {
+    const p: Predictions = new Map();
+    const c = confirmed({});
+    predictFromEvent(p, c, { kind: "modify", path: "early.md" }, 100);
+    predictFromEvent(p, c, { kind: "modify", path: "late.md" }, 300);
+    prunePredictions(p, 200);
+    expect([...p.keys()]).toEqual(["late.md"]);
+    // A repeated edit moves the guess forward, so a status that began
+    // between the two edits cannot retire it.
+    predictFromEvent(p, c, { kind: "modify", path: "late.md" }, 500);
+    prunePredictions(p, 400);
+    expect(p.has("late.md")).toBe(true);
   });
 });

@@ -106,11 +106,8 @@ describe("a panel opened during an operation", () => {
   });
 
   it("reports that it became visible, so the plugin can decide about a refresh", async () => {
-    // Open the history panel, come back, and this one says
-    // the tree is clean over a file that changed while they were away. The
-    // view only announces the event — whether it is worth a Termux round trip
-    // depends on how old the snapshot is and on what a round trip costs here,
-    // and the view knows neither.
+    // Refresh stale status when returning from history. A file can change while
+    // this pane is hidden.
     let shown = 0;
     const view = new StatusView({} as Any, actions({ panelShown: () => (shown += 1) })) as Any;
     await view.onOpen();

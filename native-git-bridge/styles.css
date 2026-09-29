@@ -320,10 +320,7 @@
   border-top: 1px solid var(--background-modifier-border);
 }
 /* Operation strip: [cancel] progress ............ [log] */
-/* No margin below it: the runner-detail line sits
-   directly underneath, and the two read as one block. The history panel used
-   to zero this with a rule of its own; the base value is zero now and that
-   rule went with it. */
+/* Keep the runner details adjacent to the status line. */
 .ngb-sv-strip {
   display: flex; align-items: center; justify-content: space-between;
   gap: var(--size-4-2); min-height: 2em;
@@ -1261,9 +1258,18 @@
 .ngb-sign-modified { color: var(--text-warning, #e0ac00); }
 .ngb-sign-added, .ngb-sign-untracked { color: var(--text-success, #08b94e); }
 .ngb-sign-untracked { opacity: 0.7; }
-.ngb-sign-deleted, .ngb-sign-conflict { color: var(--text-error); }
-/* Folders carry a dot, smaller and quieter than a file's letter: it says
-   "look inside", not what happened. */
+.ngb-sign-conflict { color: var(--text-error); }
+/* Distinguish unconfirmed explorer signs by shape as well as color. */
+.ngb-sign-predicted { color: var(--text-accent); opacity: 0.85; }
+/* A folder dot can be the only visible trace of a deleted file. */
 .ngb-sign-folder { font-size: 0.6em; opacity: 0.75; }
-.ngb-sign-folder.ngb-sign-changed { color: var(--text-warning, #e0ac00); }
+.ngb-sign-folder.ngb-sign-modified, .ngb-sign-folder.ngb-sign-mixed { color: var(--text-warning, #e0ac00); }
+.ngb-sign-folder.ngb-sign-added, .ngb-sign-folder.ngb-sign-untracked { color: var(--text-success, #08b94e); }
+.ngb-sign-folder.ngb-sign-untracked { opacity: 0.6; }
+.ngb-sign-folder.ngb-sign-deleted { color: var(--text-muted); }
 .ngb-sign-folder.ngb-sign-conflict { color: var(--text-error); opacity: 1; }
+/* A dot that rests on predictions alone is a guess like the letter below it. */
+.ngb-sign-folder.ngb-sign-predicted { color: var(--text-accent); opacity: 0.85; }
+/* A predicted deletion below: the same accent, faded towards grey, so it
+   reads apart from a predicted edit the way the muted confirmed dot does. */
+.ngb-sign-folder.ngb-sign-deleted.ngb-sign-predicted { opacity: 0.5; }

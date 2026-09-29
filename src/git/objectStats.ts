@@ -160,7 +160,11 @@ export function maintenanceReportLines(
 export function maintenanceVerdict(before: ObjectStats, after: ObjectStats): string {
   const freedKb = totalKb(before) - totalKb(after);
   if (freedKb <= 0) return `Nothing to free: the object database stays at ${formatSize(totalKb(after))}.`;
-  return `Freed ${formatSize(freedKb)}: ${formatSize(totalKb(before))} down to ${formatSize(totalKb(after))} (${
-    after.packCount
-  } pack${after.packCount === 1 ? "" : "s"} now).`;
+  const packs = `${after.packCount} pack${after.packCount === 1 ? "" : "s"} now`;
+  const was = formatSize(totalKb(before));
+  const now = formatSize(totalKb(after));
+  // A few megabytes out of several gigabytes round to the same figure, and
+  // "3.5 GB down to 3.5 GB" reads as a mistake; say what changed instead.
+  if (was === now) return `Freed ${formatSize(freedKb)}; the object database stays at ${now} (${packs}).`;
+  return `Freed ${formatSize(freedKb)}: ${was} down to ${now} (${packs}).`;
 }

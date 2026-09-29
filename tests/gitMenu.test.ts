@@ -43,7 +43,7 @@ describe("git context menu, one description for every surface", () => {
   });
 
   it("a file at a commit answers the file-history panel's questions, and no working-tree ones", () => {
-    // Open item 10: a repo-history row offered two things while the same file
+    // A repo-history row offered two things while the same file
     // in the file-history panel offered restore and view-at-commit — same
     // file, same commit, different answers.
     const at = (code: string): MenuScope => ({

@@ -84,7 +84,7 @@ import {
 } from "./git/termuxCommands";
 import { cloneRoute, manualCloneCommand } from "./git/cloneRoute";
 import { describeRestore, restoreBlockInFile } from "./git/restoreBlock";
-import { ignoreEntryMatches, parseIgnoreEntries, trackedPathsAmong } from "./git/ignoreFile";
+import { ignoreEntryMatches, ignoreRuleCovers, parseIgnoreEntries, trackedPathsAmong } from "./git/ignoreFile";
 import {
   maintenanceReportLines,
   maintenanceVerdict,
@@ -100,7 +100,16 @@ import { overrideWarning } from "./git/diffBudget";
 import { ConflictView, NGB_CONFLICT_VIEW } from "./ui/ConflictView";
 import { FileHistoryView, NGB_FILE_HISTORY_VIEW } from "./ui/FileHistoryView";
 import { ExplorerSignsController } from "./ui/ExplorerSignsController";
-import { computeExplorerSigns, type ExplorerSigns } from "./ui/explorerSigns";
+import {
+  computeExplorerSigns,
+  confirmedSigns,
+  predictFromEvent,
+  prunePredictions,
+  type ExplorerSigns,
+  type FileSign,
+  type Predictions,
+  type VaultEvent,
+} from "./ui/explorerSigns";
 import { runSelfCheck } from "./bridge/selfCheck";
 import { isValidBranchName, redactRemoteUrl, remoteFileUrl, validateRemoteUrl } from "./git/remoteUrl";
 import {
@@ -155,7 +164,7 @@ import {
   TERMUX_FDROID_URL,
   TERMUX_SITE_URL,
 } from "./constants";
-import { TFile } from "obsidian";
+import { TFile, TFolder, type TAbstractFile } from "obsidian";
 import { OperationLogModal } from "./ui/OperationLogModal";
 import { buildLogBundle, logBundleName, LOG_NOTE_GLOB } from "./ops/logBundle";
 import { lastProgressLine, progressForBundle } from "./ops/progressStream";
@@ -372,7 +381,17 @@ export default class NativeGitBridgePlugin extends Plugin {
    * kept here rather than derived on demand because the explorer asks per
    * row, thousands of times on a real vault, and the status changes once.
    */
-  private explorerSignTable: ExplorerSigns = { files: new Map(), folders: new Map() };
+  private explorerSignTable: ExplorerSigns = {
+    files: new Map(),
+    predicted: new Map(),
+    folders: new Map(),
+    predictedFolders: new Set(),
+  };
+  /**
+   * Keep events newer than the start of the last status request. Its result may
+   * predate those changes.
+   */
+  private signPredictions: Predictions = new Map();
   explorerSigns = new ExplorerSignsController(
     this.app,
     () => this.explorerSignTable,
@@ -572,7 +591,7 @@ export default class NativeGitBridgePlugin extends Plugin {
           openFile: (p) => this.openRepoFile(p),
           // Long press / right click on a file row: the file-at-commit menu
           // (restore, view as of the commit, diff, history, copy) — the same
-          // answers the file-history panel gives for the same file (item 10).
+          // answers the file-history panel gives for the same file.
           fileMenu: (file, entry, pos) => {
             const menu = new Menu();
             this.addMenuEntries(menu, {
@@ -709,10 +728,13 @@ export default class NativeGitBridgePlugin extends Plugin {
     this.addSettingTab(new NativeGitBridgeSettingTab(this.app, this));
     this.registerCommands();
     this.registerFileMenu();
-    this.registerEditTracking();
     this.explorerSigns.attach(this);
 
     this.app.workspace.onLayoutReady(() => {
+      // Vault listeners go in here, not in onload: Obsidian fires `create`
+      // for every existing file while the vault loads, and a listener
+      // registered earlier counts the whole vault as edited on every start.
+      this.registerVaultListeners();
       // The explorer exists only once the layout does; its first pass paints
       // whatever the last status left (nothing, on a fresh start).
       this.explorerSigns.schedule();
@@ -768,8 +790,8 @@ export default class NativeGitBridgePlugin extends Plugin {
    * than no entry.
    */
   private absolutePathOf(rel: string): string | null {
-    const root = this.deviceSettings.repoPathHint.trim().replace(/\/+$/, "");
-    if (root === "" || !root.startsWith("/")) return null;
+    const root = this.vaultPathOnDevice();
+    if (root === null) return null;
     return rel === "." ? root : `${root}/${rel}`;
   }
 
@@ -1052,27 +1074,53 @@ export default class NativeGitBridgePlugin extends Plugin {
   }
 
   /**
-   * Vault events feed the gate. Every path is a VAULT path; only what maps
-   * into the repository and lies outside the protected paths counts — a
-   * protected path can never be committed from here, so an edit there is not
-   * work to send.
+   * Ignore startup create events for existing files. Later changes feed both
+   * automatic sync and explorer signs.
    */
-  private registerEditTracking(): void {
-    const seen = (path: string) => {
+  private registerVaultListeners(): void {
+    const counts = (path: string): string | null => {
       const inRepo = this.repoPathOf(path);
-      if (inRepo === null) return;
-      if (isPathProtected(inRepo, this.effectiveProtectedPaths())) return;
-      this.editCount++;
+      if (inRepo === null) return null;
+      if (isPathProtected(inRepo, this.effectiveProtectedPaths())) return null;
+      return inRepo;
     };
-    this.registerEvent(this.app.vault.on("modify", (f) => seen(f.path)));
-    this.registerEvent(this.app.vault.on("create", (f) => seen(f.path)));
-    this.registerEvent(this.app.vault.on("delete", (f) => seen(f.path)));
+    const seen = (f: TAbstractFile, event: VaultEvent) => {
+      const paths = event.kind === "rename" ? [event.path, event.oldPath] : [event.path];
+      const inRepo = paths.map(counts);
+      if (inRepo.every((p) => p === null)) return;
+      this.editCount++;
+      // Folders have no sign of their own; their files report themselves.
+      if (f instanceof TFolder) return;
+      const eligible = inRepo.map((p) => p !== null && !this.ignoredByRules(p));
+      // A rename across the repository's edge, or into an ignored name, is
+      // only the half of it git will see.
+      let guess: VaultEvent | null = event;
+      if (event.kind === "rename") {
+        if (!eligible[0] && !eligible[1]) guess = null;
+        else if (!eligible[1]) guess = { kind: "create", path: event.path };
+        else if (!eligible[0]) guess = { kind: "delete", path: event.oldPath };
+      } else if (!eligible[0]) {
+        guess = null;
+      }
+      if (guess === null) return;
+      predictFromEvent(this.signPredictions, this.confirmedSignTable, guess, Date.now());
+      this.rebuildExplorerSigns();
+    };
+    this.registerEvent(this.app.vault.on("modify", (f) => seen(f, { kind: "modify", path: f.path })));
+    this.registerEvent(this.app.vault.on("create", (f) => seen(f, { kind: "create", path: f.path })));
+    this.registerEvent(this.app.vault.on("delete", (f) => seen(f, { kind: "delete", path: f.path })));
     this.registerEvent(
-      this.app.vault.on("rename", (f, oldPath) => {
-        seen(f.path);
-        seen(oldPath);
-      })
+      this.app.vault.on("rename", (f, oldPath) => seen(f, { kind: "rename", path: f.path, oldPath }))
     );
+  }
+
+  /** The confirmed half of the explorer table, for the predictions to check against. */
+  private confirmedSignTable: Map<string, FileSign> = new Map();
+
+  /** Rebuild the explorer's table from the last status and the predictions, and repaint. */
+  private rebuildExplorerSigns(): void {
+    this.explorerSignTable = computeExplorerSigns(this.lastStatus?.status, this.rootOffset, this.signPredictions);
+    this.explorerSigns.schedule();
   }
 
   private statusPollId: number | null = null;
@@ -1288,6 +1336,7 @@ export default class NativeGitBridgePlugin extends Plugin {
   private async startupChecks(): Promise<void> {
     this.refreshStatusBarIdle();
     this.warnIfObsidianGitEnabledOnAndroid();
+    await this.readSetupIntent();
     await this.tryImportPairing();
     await this.reconcileAfterRestart();
     this.offerInterruptedRepair();
@@ -1792,6 +1841,25 @@ export default class NativeGitBridgePlugin extends Plugin {
    * then land the repository above the vault. Nothing here needs git
    * knowledge, and nothing beyond that one paste happens in Termux.
    */
+  /** Folders between this vault and its repository per a pending setup intent; 0 when none. */
+  private setupIntentAbove = 0;
+
+  /**
+   * A setup intent survives a restart on disk (the installer removes it once
+   * it has paired), and the install commands derive the vault's path from it
+   * until then, so it is read back on load.
+   */
+  private async readSetupIntent(): Promise<void> {
+    const path = `${new RuntimePaths(this.app.vault.configDir).root}/${SETUP_FILE}`;
+    try {
+      if (!(await this.app.vault.adapter.exists(path))) return;
+      const n = (JSON.parse(await this.app.vault.adapter.read(path)) as { repoAbove?: unknown }).repoAbove;
+      if (typeof n === "number" && Number.isInteger(n) && n >= 1 && n <= 8) this.setupIntentAbove = n;
+    } catch {
+      /* unreadable or malformed: no intent */
+    }
+  }
+
   private promptPairWithParent(): void {
     new CommitMessageModal(
       this.app,
@@ -1887,6 +1955,7 @@ export default class NativeGitBridgePlugin extends Plugin {
    */
   private async writeSetupIntent(repoAbove: number, cloneUrl = "", hideOutside = false): Promise<void> {
     const root = new RuntimePaths(this.app.vault.configDir).root;
+    this.setupIntentAbove = repoAbove;
     try {
       await this.client.ensureRuntimeDirs();
       await this.app.vault.adapter.write(
@@ -2264,6 +2333,16 @@ export default class NativeGitBridgePlugin extends Plugin {
   private rootOffset: RootOffset = ROOTS_COINCIDE;
   /** One `exclude-add` per session at most; the runner's own add is idempotent. */
   private trashExcludeChecked = false;
+  /** The same, for the log-bundle notes (`LOG_NOTE_GLOB`). */
+  private logNoteExcludeChecked = false;
+
+  /**
+   * Whether `.git/info/exclude`, as last reported, carries this line. The
+   * runner anchors what it writes with a leading `/`; the comparison drops it.
+   */
+  private hasExcludeLine(pattern: string): boolean {
+    return this.excludeLines.some((l) => l.trim().replace(/^\//, "") === pattern);
+  }
 
   private promptInitRepo(): void {
     new CommitMessageModal(
@@ -2580,7 +2659,7 @@ export default class NativeGitBridgePlugin extends Plugin {
     }
     const cmd = manualCloneCommand({
       url: String(args.url),
-      vaultPath: this.deviceSettings.repoPathHint,
+      vaultPath: this.vaultPathOnDevice() ?? "",
       configDir: this.app.vault.configDir,
       profileId: this.deviceSettings.profileId,
       filter: typeof args.filter === "string" ? args.filter : undefined,
@@ -3136,6 +3215,14 @@ export default class NativeGitBridgePlugin extends Plugin {
       }
       const result = waited.result;
       await this.client.consume(req.id);
+      // A result that carries status has seen the files as they were when
+      // its run started; the explorer's guesses from before that moment are
+      // either in it or wrong. Both clocks are this device's.
+      if (result.data?.branchInfo) {
+        const started = Date.parse(result.startedAt ?? "");
+        prunePredictions(this.signPredictions, Number.isFinite(started) ? started : Date.parse(req.createdAt));
+        this.rebuildExplorerSigns();
+      }
       this.checkRunnerVersion(result);
       await this.learnProfileId(result);
       this.log.add(
@@ -4335,6 +4422,17 @@ export default class NativeGitBridgePlugin extends Plugin {
     return ignoreEntryMatches(parseIgnoreEntries(this.gitignoreLines.join("\n")), path);
   }
 
+  /**
+   * Predict ignored paths from both rule files, including rules on parent
+   * folders.
+   */
+  private ignoredByRules(repoPath: string): boolean {
+    return (
+      ignoreRuleCovers(parseIgnoreEntries(this.gitignoreLines.join("\n")), repoPath) ||
+      ignoreRuleCovers(this.excludeLines, repoPath)
+    );
+  }
+
   /** The cached `.gitignore`, for the settings tab and for tests. */
   currentGitignoreLines(): string[] {
     return [...this.gitignoreLines];
@@ -4660,26 +4758,26 @@ export default class NativeGitBridgePlugin extends Plugin {
    */
   private async saveLogBundleAsNote(text: string, bundleName: string): Promise<void> {
     const notePath = `${bundleName.replace(/\.txt$/, "")}.md`;
-    // It cannot live in `runtime/`, which is the folder that is already
-    // excluded from git: Obsidian does not index anything under its config
-    // directory, so such a file has no note menu and therefore no Share. The
-    // copy Obsidian can share has to be an ordinary file in the vault.
-    //
-    // Which would make it an untracked change — so the pattern goes into
-    // `.git/info/exclude` first. That file is per clone and never committed, so
-    // this stays a decision about THIS device, and one entry covers every
-    // bundle ever written. The runner's exclude-add is idempotent.
-    const excluded = await this.runOperation("exclude-add", { path: LOG_NOTE_GLOB });
+    // Obsidian can share only indexed notes outside its config directory.
+    // Exclude the log note locally before writing it.
+    let excluded = this.hasExcludeLine(LOG_NOTE_GLOB) || this.logNoteExcludeChecked;
+    if (!excluded) {
+      const result = await this.runOperation("exclude-add", { path: LOG_NOTE_GLOB });
+      excluded = result?.ok === true;
+      if (excluded) {
+        this.logNoteExcludeChecked = true;
+        this.absorbExcludeList(result?.data?.excludeList);
+      }
+    }
     try {
       await this.app.vault.adapter.write(notePath, ["```", text, "```", ""].join("\n"));
     } catch (e) {
       new Notice(`Could not write ${notePath}: ${String(e)}`);
       return;
     }
-    if (excluded?.ok) this.excludeLines = (excluded.data?.excludeList ?? "").split("\n").filter(Boolean);
     this.openVaultFile(notePath);
     new Notice(
-      excluded?.ok
+      excluded
         ? `Saved as ${notePath}. ${LOG_NOTE_GLOB} is excluded from git on this device, so it is not a change.`
         : `Saved as ${notePath} — git was not told to ignore it, so it shows as untracked.`
     );
@@ -4860,6 +4958,8 @@ export default class NativeGitBridgePlugin extends Plugin {
     // before it is asked — and a startup round trip to warm a cache would
     // cost the user ten seconds of Termux for nothing.
     this.absorbGitignoreList(d.gitignoreList);
+    // Use the exclude file returned with status to avoid another Termux request.
+    this.absorbExcludeList(d.excludeList);
     if (d.branchInfo) this.repoMissingReported = false;
     if (typeof d.rescueBranches === "string") this.offerRescueCleanup(d.rescueBranches);
     if (!d.branchInfo) return;
@@ -4896,8 +4996,8 @@ export default class NativeGitBridgePlugin extends Plugin {
       credsConfigured: d.credsConfigured === undefined ? undefined : d.credsConfigured === "true",
     };
     this.statusStale = false;
-    this.explorerSignTable = computeExplorerSigns(status, this.rootOffset);
-    this.explorerSigns.schedule();
+    this.confirmedSignTable = confirmedSigns(status, this.rootOffset);
+    this.rebuildExplorerSigns();
     this.maybeOfferPartialForSparse();
     this.applyStatusToStatusBar(status);
     this.pushStatusToView();
@@ -5521,8 +5621,8 @@ export default class NativeGitBridgePlugin extends Plugin {
         });
       }
     }
-    // Place the recheck action after the fixes so changes can be verified without
-    // reopening the window.
+    // Re-running from inside the window: every button here changes what the
+    // window reports, and the palette was the only way back to it. Last, so it never competes with the fix it verifies.
     actions.push({ label: "Check again", onClick: () => void this.cmdCheckIdentity() });
     new ResultModal(this.app, "Git identity check", lines, {
       actions: actions.length > 0 ? actions : undefined,
@@ -7004,7 +7104,7 @@ export default class NativeGitBridgePlugin extends Plugin {
     // No pattern means the vault (and its trash) sits outside the repository,
     // where git can never see it and a line would be a lie about the layout.
     if (pattern === null || this.trashExcludeChecked) return;
-    if (this.excludeLines.some((l) => l.trim().replace(/^\//, "") === pattern)) {
+    if (this.hasExcludeLine(pattern)) {
       this.trashExcludeChecked = true;
       return;
     }
@@ -7476,20 +7576,51 @@ export default class NativeGitBridgePlugin extends Plugin {
     new Notice("Release link copied - open it in Chrome or Firefox and install the APK from that page.");
   }
 
+  /**
+   * Derive the vault path from the repository layout. Return null without an
+   * absolute path hint.
+   */
+  vaultPathOnDevice(): string | null {
+    const hint = this.deviceSettings.repoPathHint.trim().replace(/\/+$/, "");
+    if (hint === "" || !hint.startsWith("/")) return null;
+    const s = this.deviceSettings;
+    if (s.vaultInRepo) {
+      return hint.endsWith(`/${s.vaultInRepo}`) ? hint : `${hint}/${s.vaultInRepo}`;
+    }
+    if (s.repoInVault) {
+      return hint.endsWith(`/${s.repoInVault}`) ? hint.slice(0, -(s.repoInVault.length + 1)) : hint;
+    }
+    const name = this.app.vault.getName();
+    if (this.setupIntentAbove === 1 && name !== "" && !hint.endsWith(`/${name}`)) return `${hint}/${name}`;
+    return hint;
+  }
+
+  /** The repository's absolute path when the roots are known to differ, else null. */
+  private repoPathOnDevice(): string | null {
+    const vault = this.vaultPathOnDevice();
+    const s = this.deviceSettings;
+    if (vault === null) return null;
+    if (s.vaultInRepo) {
+      return vault.endsWith(`/${s.vaultInRepo}`) ? vault.slice(0, -(s.vaultInRepo.length + 1)) : null;
+    }
+    if (s.repoInVault) return `${vault}/${s.repoInVault}`;
+    return null;
+  }
+
   /** The one-line Termux install command (same one settings shows). */
   installCommand(): string {
-    return bootstrapCommand(this.manifest.version, this.deviceSettings.repoPathHint);
+    return bootstrapCommand(this.manifest.version, this.vaultPathOnDevice() ?? "", this.repoPathOnDevice() ?? undefined);
   }
 
   /**
    * The same install taken from the copy inside this vault instead of from a
-   * release. Only meaningful once the repository path is known, because Termux
+   * release. Only meaningful once the vault's path is known, because Termux
    * addresses the vault by its own absolute path.
    */
   installCommandLocal(): string | null {
-    const p = this.deviceSettings.repoPathHint.trim().replace(/\/+$/, "");
-    if (p === "" || !p.startsWith("/")) return null;
-    return bootstrapCommandLocal(p, this.app.vault.configDir);
+    const vault = this.vaultPathOnDevice();
+    if (vault === null) return null;
+    return bootstrapCommandLocal(vault, this.app.vault.configDir, this.repoPathOnDevice() ?? undefined);
   }
 
   /** Copy the offline install command, then bring Termux to the front. */
