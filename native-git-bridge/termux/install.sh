@@ -1,15 +1,8 @@
 #!/data/data/com.termux/files/usr/bin/bash
-# Native Git Bridge - Termux installer.
-# Usage: bash install.sh [/absolute/path/to/repository] [--vault /absolute/path/to/vault] [--with-ssh]
-#
-# One path when the vault IS the repository, which is the usual arrangement.
-# Two when they differ: the repository is the git work tree, the vault is the
-# folder Obsidian opens (it holds .obsidian and this plugin's runtime folder),
-# and one has to contain the other — a documentation vault inside a code
-# repository, or one folder of a larger vault kept as a repository of its own.
-# The plugin can also say where the repository is through a setup-intent file
-# in its runtime folder (see intent_repo_above); a folder that is not a
-# repository yet is then paired for the plugin to create or clone into.
+# Native Git Bridge Termux installer.
+# Usage: bash install.sh [/absolute/path/to/repository] [--vault /absolute/path/to/vault] [--vault-name NAME] [--with-ssh]
+# When the paths differ, one must contain the other. A setup intent can pair a
+# folder before the plugin creates or clones the repository.
 set -u
 
 # Output width. Termux on a phone is far narrower than a desktop terminal (the
@@ -256,6 +249,62 @@ intent_repo_above() { # $1 vault -> "N" or ""
   n="$(jq -r '.repoAbove // empty' "$f" 2>/dev/null || true)"
   case "$n" in [1-8]) printf '%s' "$n" ;; *) printf '' ;; esac
 }
+# Validate the full intent for repoAbove: 0 and repoInVault before pairing from
+# shared storage.
+intent_present() { # $1 vault -> 0 when a readable intent exists
+  local f
+  f="$(intent_file_for "$1")"
+  [ -f "$f" ] && jq -e 'type == "object"' "$f" >/dev/null 2>&1
+}
+intent_repo_in_vault() { # $1 vault -> relative folder or ""
+  local f v
+  f="$(intent_file_for "$1")"
+  [ -f "$f" ] || { printf ''; return 0; }
+  v="$(jq -r '.repoInVault // empty' "$f" 2>/dev/null | head -1 | tr -d '\r\n' || true)"
+  case "$v" in
+    ''|/*|*..*|*' '*|.obsidian|.obsidian/*) printf '' ;;
+    *) printf '%s' "$v" ;;
+  esac
+}
+intent_branch() { # $1 vault -> branch name or ""
+  local f b
+  f="$(intent_file_for "$1")"
+  [ -f "$f" ] || { printf ''; return 0; }
+  b="$(jq -r '.branch // empty' "$f" 2>/dev/null | head -1 | tr -d '\r\n' || true)"
+  case "$b" in
+    ''|-*|*..*|*' '*|*'~'*|*'^'*|*':'*|*'?'*|*'*'*|*'['*|*'\\'*|*/|*.lock) printf '' ;;
+    *) printf '%s' "$b" ;;
+  esac
+}
+intent_create() { # $1 vault -> "true" or ""
+  local f
+  f="$(intent_file_for "$1")"
+  [ -f "$f" ] || { printf ''; return 0; }
+  [ "$(jq -r '.create // false' "$f" 2>/dev/null || true)" = "true" ] && printf 'true' || printf ''
+}
+
+# Prompt in Termux only when several branches are available and none was
+# specified. Otherwise let clone follow the remote default.
+choose_branch() { # $1 url -> branch or ""
+  local out heads count default pick
+  out="$(git ls-remote --symref -- "$1" HEAD 'refs/heads/*' 2>/dev/null || true)"
+  [ -n "$out" ] || { printf ''; return 0; }
+  heads="$(printf '%s\n' "$out" | sed -n 's|^[0-9a-f]*[[:space:]]refs/heads/||p')"
+  default="$(printf '%s\n' "$out" | sed -n 's|^ref: refs/heads/\(.*\)[[:space:]]HEAD$|\1|p' | head -1)"
+  count="$(printf '%s\n' "$heads" | grep -c . || true)"
+  if [ "$count" -le 1 ]; then printf ''; return 0; fi
+  say "-- The repository has $count branches:"
+  local n=0 b
+  while IFS= read -r b; do
+    n=$((n + 1))
+    if [ "$b" = "$default" ]; then sayr "$(printf '%2d. %s (default)' "$n" "$b")"; else sayr "$(printf '%2d. %s' "$n" "$b")"; fi
+  done <<< "$heads"
+  pick="$(ask_line 'Enter the number of the branch to follow (Enter = the default): ')"
+  if [ -z "$pick" ]; then printf ''; return 0; fi
+  b="$(printf '%s\n' "$heads" | sed -n "${pick}p")"
+  [ -n "$b" ] || fail "Invalid selection."
+  printf '%s' "$b"
+}
 
 # The rest of the plugin's intent: a remote to clone (validated by the
 # runner, which refuses anything that is not a plain https/ssh/scp/file URL,
@@ -281,18 +330,28 @@ intent_hide_outside() { # $1 vault -> "true" or ""
 # exactly what the plugin writes, so the runner treats them the same way —
 # validating the URL, landing the clone collision-safe, and answering into
 # results/ for the plugin to see later.
-queue_intent_requests() { # $1 runtime dir, $2 token, $3 clone URL or "", $4 "true" to hide outside
-  local rt="$1" token="$2" url="$3" hide="$4" now id1 id2
+queue_intent_requests() { # $1 runtime dir, $2 token, $3 clone URL or "", $4 "true" to hide outside, $5 branch or "", $6 "true" to create instead of clone
+  local rt="$1" token="$2" url="$3" hide="$4" branch="${5:-}" create="${6:-}" now id1 id2
   mkdir -p "$rt/requests"
   now="$(date -u +%s)"
-  QUEUED_CLONE_ID=""; QUEUED_HIDE_ID=""
+  QUEUED_CLONE_ID=""; QUEUED_HIDE_ID=""; QUEUED_INIT_ID=""
+  # Stage existing vault files for review. The plugin applies manual exclusions
+  # and commits on sync.
   if [ -n "$url" ]; then
     id1="r-$(date -u -d "@$now" +%Y%m%dT%H%M%SZ)-install-clone"
-    jq -n --arg id "$id1" --arg token "$token" --arg url "$url" \
+    jq -n --arg id "$id1" --arg token "$token" --arg url "$url" --arg branch "$branch" \
       --arg created "$(date -u -d "@$now" +%Y-%m-%dT%H:%M:%SZ)" \
-      '{protocolVersion:1,id:$id,token:$token,action:"clone-into-vault",createdAt:$created,timeoutSeconds:3600,args:{url:$url}}' \
+      '{protocolVersion:1,id:$id,token:$token,action:"clone-into-vault",createdAt:$created,timeoutSeconds:3600,
+        args:({url:$url,stageExisting:true,protectedPaths:[]} + (if $branch != "" then {branch:$branch} else {} end))}' \
       > "$rt/requests/$id1.json"
     QUEUED_CLONE_ID="$id1"
+  elif [ "$create" = "true" ]; then
+    id1="r-$(date -u -d "@$now" +%Y%m%dT%H%M%SZ)-install-init"
+    jq -n --arg id "$id1" --arg token "$token" \
+      --arg created "$(date -u -d "@$now" +%Y-%m-%dT%H:%M:%SZ)" \
+      '{protocolVersion:1,id:$id,token:$token,action:"init-repo",createdAt:$created,timeoutSeconds:600,args:{branch:"main",stageExisting:true,protectedPaths:[]}}' \
+      > "$rt/requests/$id1.json"
+    QUEUED_INIT_ID="$id1"
   fi
   if [ "$hide" = "true" ]; then
     id2="r-$(date -u -d "@$((now + 1))" +%Y%m%dT%H%M%SZ)-install-hide"
@@ -301,6 +360,19 @@ queue_intent_requests() { # $1 runtime dir, $2 token, $3 clone URL or "", $4 "tr
       '{protocolVersion:1,id:$id,token:$token,action:"hide-outside-vault",createdAt:$created,timeoutSeconds:600,args:{}}' \
       > "$rt/requests/$id2.json"
     QUEUED_HIDE_ID="$id2"
+  fi
+}
+
+# Match the runner's discovery ceiling so a parent repository cannot supply this
+# folder's status or ownership.
+own_repo_state() { # $1 dir
+  local out
+  if out="$(GIT_CEILING_DIRECTORIES="$(dirname "$1")" git -C "$1" rev-parse --is-inside-work-tree 2>&1)"; then
+    printf 'repo'
+  elif printf '%s' "$out" | grep -qi 'dubious ownership'; then
+    printf 'dubious'
+  else
+    printf 'none'
   fi
 }
 
@@ -326,21 +398,39 @@ describe_pair() { # $1 "vault<TAB>repo"
 # Arguments: the first bare path is the repository, `--vault PATH` the vault
 # when it differs, `--with-ssh` as before. A function so the e2e suite can
 # lift and exercise it without running the installer.
-install_args() { # $@ -> REPO_ARG, VAULT_ARG, WITH_SSH
-  REPO_ARG=""; VAULT_ARG=""; WITH_SSH=false
-  local a expect_vault=false
+install_args() { # $@ -> REPO_ARG, VAULT_ARG, VAULT_NAME, WITH_SSH
+  REPO_ARG=""; VAULT_ARG=""; VAULT_NAME=""; WITH_SSH=false
+  local a expect_vault=false expect_name=false
   for a in "$@"; do
     if [ "$expect_vault" = true ]; then VAULT_ARG="$a"; expect_vault=false; continue; fi
+    if [ "$expect_name" = true ]; then VAULT_NAME="$a"; expect_name=false; continue; fi
     case "$a" in
       --with-ssh) WITH_SSH=true ;;
       --vault) expect_vault=true ;;
       --vault=*) VAULT_ARG="${a#--vault=}" ;;
+      --vault-name) expect_name=true ;;
+      --vault-name=*) VAULT_NAME="${a#--vault-name=}" ;;
       --*) return 1 ;;
       *) [ -z "$REPO_ARG" ] && REPO_ARG="$a" ;;
     esac
   done
-  [ "$expect_vault" = false ] || return 1
+  [ "$expect_vault" = false ] && [ "$expect_name" = false ] || return 1
   return 0
+}
+
+# Obsidian supplies a vault name, so list all matching paths, including vaults
+# without a repository.
+vaults_named() { # $1 name
+  local roots="/storage/emulated/0 $HOME/storage/shared /sdcard"
+  local r d v
+  { for r in $roots; do
+      [ -d "$r" ] || continue
+      find "$r/" -maxdepth 5 -type d -name .obsidian 2>/dev/null
+    done; } | while IFS= read -r d; do
+      v="$(dirname "$d")"
+      [ "$(basename "$v")" = "$1" ] || continue
+      realpath "$v" 2>/dev/null || printf '%s\n' "$v"
+    done | sort -u
 }
 
 # The two roots have to nest (ADR-003). Prints nothing and succeeds for the
@@ -370,7 +460,7 @@ exclude_line_for() { # $1 repo, $2 dir inside it -> "rel/" or ""
   esac
 }
 
-install_args "$@" || fail "Usage: bash install.sh [/path/to/repository] [--vault /path/to/vault] [--with-ssh]"
+install_args "$@" || fail "Usage: bash install.sh [/path/to/repository] [--vault /path/to/vault] [--vault-name NAME] [--with-ssh]"
 
 # One rule ABOVE the title only: every section below brings its own rule, so
 # a closing one here put two rules back to back.
@@ -506,6 +596,29 @@ NGB_SCAN_ROOTS="" "$CONF_DIR/runner.sh" interactive || true
 # repository — the folder itself, or one above it).
 section "Vault"
 VAULT_DIR=""
+# A vault named rather than pathed: the plugin's own install command, which
+# knows the vault's name and not where Android keeps it. The path found takes
+# the place of the bare argument, so everything below reads the same.
+if [ -z "$REPO_ARG" ] && [ -n "$VAULT_NAME" ]; then
+  say "-- Looking for the vault named '$VAULT_NAME' on shared storage..."
+  NAMED="$(vaults_named "$VAULT_NAME")"
+  NCOUNT="$(printf '%s\n' "$NAMED" | grep -c . || true)"
+  if [ "$NCOUNT" -eq 1 ]; then
+    REPO_ARG="$NAMED"
+    say "-- Found: $REPO_ARG"
+  elif [ "$NCOUNT" -gt 1 ]; then
+    say "-- Found several folders of that name:"
+    n=0
+    printf '%s\n' "$NAMED" | while IFS= read -r line; do
+      n=$((n + 1)); sayr "$(printf '%2d. %s' "$n" "$line")"
+    done
+    PICK="$(ask_line 'Enter the number of the vault to use: ')"
+    REPO_ARG="$(printf '%s\n' "$NAMED" | sed -n "${PICK}p")"
+    [ -n "$REPO_ARG" ] || fail "Invalid selection."
+  else
+    fail "No Obsidian vault named '$VAULT_NAME' was found on shared storage. Pass its path instead: bash install.sh /storage/emulated/0/<path to the vault>"
+  fi
+fi
 if [ -z "$REPO_ARG" ]; then
   [ -z "$VAULT_ARG" ] || fail "--vault names the vault; the repository path has to be given with it."
   say "-- No path given; scanning shared storage for Obsidian vaults with a git repo..."
@@ -550,17 +663,31 @@ REPO_DIR="$REPO_ARG"
 # One path that is a VAULT carrying the plugin's setup intent: the path the
 # plugin's own install command passes is the vault, and the intent says where
 # the repository is. Explicit --vault always wins over the file.
-INTENT_ABOVE=""
+INTENT_ABOVE=""; INTENT_VAULT=""; INTENT_BELOW=""
 if [ -z "$VAULT_ARG" ] && [ -z "$VAULT_DIR" ]; then
   INTENT_ABOVE="$(intent_repo_above "$REPO_DIR")"
   if [ -n "$INTENT_ABOVE" ]; then
     VAULT_DIR="$REPO_DIR"
     REPO_DIR="$(ancestor_dir "$VAULT_DIR" "$INTENT_ABOVE")"
     [ -n "$REPO_DIR" ] || fail "The plugin asked for a repository $INTENT_ABOVE folder(s) above $VAULT_DIR, and there is no such folder."
+  elif intent_present "$REPO_DIR"; then
+    # The other two layouts the plugin can describe: the vault is its own
+    # repository, or the repository is one folder of it (created here if it
+    # does not exist, the way the plugin's own pairing creates it).
+    INTENT_VAULT="$REPO_DIR"
+    VAULT_DIR="$REPO_DIR"
+    INTENT_BELOW="$(intent_repo_in_vault "$VAULT_DIR")"
+    if [ -n "$INTENT_BELOW" ]; then
+      REPO_DIR="$VAULT_DIR/$INTENT_BELOW"
+      mkdir -p "$REPO_DIR" 2>/dev/null || fail "Could not create the repository folder $REPO_DIR"
+    fi
   fi
 elif [ -n "$VAULT_DIR" ] && [ -z "$VAULT_ARG" ]; then
   INTENT_ABOVE="$(intent_repo_above "$VAULT_DIR")"
 fi
+# One name for "this run follows what the plugin asked for", whichever layout.
+INTENT_VAULT_DIR=""
+if [ -n "$INTENT_ABOVE" ] || [ -n "$INTENT_VAULT" ]; then INTENT_VAULT_DIR="$VAULT_DIR"; fi
 # The vault: named, detected, or the repository itself. It has to be an
 # Obsidian vault — the runtime directory goes under its .obsidian, and that is
 # where the plugin will look for answers — and it has to nest with the
@@ -573,23 +700,18 @@ if [ "$VAULT_DIR" != "$REPO_DIR" ]; then
   roots_nest "$REPO_DIR" "$VAULT_DIR" || fail "The vault must be inside the repository or the repository inside the vault: $VAULT_DIR is neither, relative to $REPO_DIR."
 fi
 
-# 7+8. Verify repository; explain safe.directory if needed (repo on shared
-# storage is usually owned by a different uid, which new git versions reject).
-#
-# A folder that is NOT a repository yet is accepted when the vault is a
-# different folder (the plugin's setup intent, or --vault): the profile is
-# written in the runner's bootstrap state, and Create / Clone in the plugin
-# then land the repository here, above the vault. The user is told exactly
-# that and confirms both folders first. A plain single path stays what it
-# was: a vault that is its own repository, refused when it is not one — the
-# plugin pairs that case by itself, without this script.
+# Check this directory alone before offering safe.directory. A separate vault
+# allows pairing before clone or creation, once both paths are confirmed.
 BOOTSTRAP=false
-if [ "$VAULT_DIR" != "$REPO_DIR" ] && ! git -C "$REPO_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1 &&
-   ! git -C "$REPO_DIR" rev-parse --is-inside-work-tree 2>&1 | grep -qi 'dubious ownership'; then
+if { [ "$VAULT_DIR" != "$REPO_DIR" ] || [ -n "$INTENT_VAULT" ]; } && [ "$(own_repo_state "$REPO_DIR")" = "none" ]; then
   BOOTSTRAP=true
   say "-- There is no git repository in $REPO_DIR yet."
-  say "-- Repository (to be created or cloned from the plugin): $REPO_DIR"
-  say "-- Vault: $VAULT_DIR"
+  if [ "$VAULT_DIR" = "$REPO_DIR" ]; then
+    say "-- Vault and repository: $REPO_DIR (the vault becomes the repository)"
+  else
+    say "-- Repository (to be created or cloned from the plugin): $REPO_DIR"
+    say "-- Vault: $VAULT_DIR"
+  fi
   confirm "Pair this vault with that folder as its repository?" || fail "Nothing was changed."
 elif ! git -C "$REPO_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   if git -C "$REPO_DIR" rev-parse --is-inside-work-tree 2>&1 | grep -qi 'dubious ownership'; then
@@ -977,25 +1099,44 @@ run_self_test
 # prompt; the requests are the plugin's own shapes, so the plugin finds the
 # results and the fresh status the next time it looks. Nothing else in Termux
 # is needed of the user after this.
-INTENT_CLONE=""; INTENT_HIDE=""; CLONED_NOW=false
-if [ -n "$INTENT_ABOVE" ]; then
+INTENT_CLONE=""; INTENT_HIDE=""; INTENT_BRANCH=""; INTENT_CREATE=""; CLONED_NOW=false
+if [ -n "$INTENT_VAULT_DIR" ]; then
   INTENT_CLONE="$(intent_clone_url "$VAULT_DIR")"
   INTENT_HIDE="$(intent_hide_outside "$VAULT_DIR")"
+  INTENT_BRANCH="$(intent_branch "$VAULT_DIR")"
+  INTENT_CREATE="$(intent_create "$VAULT_DIR")"
+  # A repository that already exists here is neither cloned over nor created
+  # again; the intent then only pairs (and hides, when asked).
+  [ "$BOOTSTRAP" = true ] || { INTENT_CLONE=""; INTENT_CREATE=""; }
 fi
-if [ -n "$INTENT_CLONE" ] || [ "$INTENT_HIDE" = "true" ]; then
+if [ -n "$INTENT_CLONE" ] || [ "$INTENT_CREATE" = "true" ] || [ "$INTENT_HIDE" = "true" ]; then
   section "Repository"
-  [ -n "$INTENT_CLONE" ] && say "-- Cloning $INTENT_CLONE into $REPO_DIR (if the remote asks for a username and password, answer here; a token is saved for this repository)..."
+  if [ -n "$INTENT_CLONE" ]; then
+    [ -n "$INTENT_BRANCH" ] || INTENT_BRANCH="$(choose_branch "$INTENT_CLONE")"
+    say "-- Cloning $INTENT_CLONE into $REPO_DIR${INTENT_BRANCH:+ (branch $INTENT_BRANCH)} (if the remote asks for a username and password, answer here; a token is saved for this repository)..."
+  elif [ "$INTENT_CREATE" = "true" ]; then
+    say "-- Creating an empty repository in $REPO_DIR (branch main); what the vault already holds is staged for your first sync, not committed."
+  fi
   [ "$INTENT_HIDE" = "true" ] && say "-- Then hiding every folder of the repository outside the vault on this device."
-  queue_intent_requests "$RUNTIME_DIR" "$TOKEN" "$INTENT_CLONE" "$INTENT_HIDE"
+  queue_intent_requests "$RUNTIME_DIR" "$TOKEN" "$INTENT_CLONE" "$INTENT_HIDE" "$INTENT_BRANCH" "$INTENT_CREATE"
   "$CONF_DIR/runner.sh" interactive || true
   if [ -n "$QUEUED_CLONE_ID" ]; then
     if jq -e '.ok == true' "$RUNTIME_DIR/results/$QUEUED_CLONE_ID.json" >/dev/null 2>&1; then
-      say "-- Clone ${NGB_GREEN}done${NGB_OFF}: the repository is in $REPO_DIR, the vault's own files were kept."
+      say "-- Clone ${NGB_GREEN}done${NGB_OFF}: the repository is in $REPO_DIR; the vault's own files were kept and are staged, not committed."
       BOOTSTRAP=false
       CLONED_NOW=true
     else
       saybad "-- The clone did not finish: $(jq -r '.error.message // "no result"' "$RUNTIME_DIR/results/$QUEUED_CLONE_ID.json" 2>/dev/null || echo 'no result')"
-      saybad "   Nothing was written into the vault. Fix the cause (URL, credentials, network) and clone from the plugin: Set up repository -> Clone from a remote."
+      saybad "   Nothing was written into the vault. Fix the cause (URL, credentials, network) and clone from the plugin: Set up -> Clone."
+    fi
+  fi
+  if [ -n "$QUEUED_INIT_ID" ]; then
+    if jq -e '.ok == true' "$RUNTIME_DIR/results/$QUEUED_INIT_ID.json" >/dev/null 2>&1; then
+      say "-- Repository ${NGB_GREEN}created${NGB_OFF} in $REPO_DIR; the vault's files are staged, not committed."
+      BOOTSTRAP=false
+      CLONED_NOW=true
+    else
+      saybad "-- The repository was not created: $(jq -r '.error.message // "no result"' "$RUNTIME_DIR/results/$QUEUED_INIT_ID.json" 2>/dev/null || echo 'no result'). Create it from the plugin: Set up -> Create."
     fi
   fi
   if [ -n "$QUEUED_HIDE_ID" ]; then
@@ -1023,7 +1164,7 @@ cat > "$RUNTIME_DIR/pairing.json" <<PAIR
 PAIR
 say "-- Pairing file ${NGB_GREEN}written${NGB_OFF}; the Obsidian plugin will import the token automatically."
 # The setup intent is consumed: it asked for exactly this pairing.
-[ -n "$INTENT_ABOVE" ] && rm -f "$(intent_file_for "$VAULT_DIR")" 2>/dev/null
+[ -n "$INTENT_VAULT_DIR" ] && rm -f "$(intent_file_for "$VAULT_DIR")" 2>/dev/null
 
 # 12. Next steps. The former single block mixed the three actions with the
 # token, the profile id, two file paths and three notes; the user could not

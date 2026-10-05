@@ -1273,3 +1273,24 @@
 /* A predicted deletion below: the same accent, faded towards grey, so it
    reads apart from a predicted edit the way the muted confirmed dot does. */
 .ngb-sign-folder.ngb-sign-deleted.ngb-sign-predicted { opacity: 0.5; }
+
+/* ---------------------------------------- the setup wizard */
+/*
+ * Mark the selected card with a check so selection remains visible without
+ * color.
+ */
+.ngb-setup-lead { margin: var(--size-4-2) 0 var(--size-4-3); color: var(--text-muted); }
+.ngb-setup-options { display: flex; flex-direction: column; gap: var(--size-4-2); margin-bottom: var(--size-4-3); }
+.ngb-setup-option {
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--radius-m);
+  padding: var(--size-4-2) var(--size-4-3);
+  cursor: pointer;
+}
+.ngb-setup-option.is-selected { border-color: var(--interactive-accent); background: var(--background-modifier-hover); }
+.ngb-setup-option-label { font-weight: 600; }
+.ngb-setup-option.is-selected .ngb-setup-option-label::after { content: " \2713"; color: var(--interactive-accent); }
+.ngb-setup-option-desc { color: var(--text-muted); font-size: var(--font-ui-small); margin-top: var(--size-2-1); }
+.ngb-setup-url { width: 100%; }
+.ngb-setup-nav { display: flex; gap: var(--size-4-2); justify-content: flex-end; margin-top: var(--size-4-3); flex-wrap: wrap; }
+.ngb-setup-error { margin-top: var(--size-4-2); }

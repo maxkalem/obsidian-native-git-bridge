@@ -539,7 +539,7 @@ repo_is_usable() {
 # needs a repository and is answered with REPO_MISSING.
 bootstrap_action_allowed() {
   case "$1" in
-    ping|diagnostics|init-repo|clone-into-vault) return 0 ;;
+    ping|diagnostics|init-repo|clone-into-vault|remote-branches) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -3877,10 +3877,14 @@ restore_stashed_git() {
 }
 
 action_init_repo() {
-  local req_file="$1" branch msg initial
+  local req_file="$1" branch msg initial stage_existing
   branch=$(jq -r '.args.branch // "main"' "$req_file")
   initial=$(jq -r '.args.initialCommit // false' "$req_file")
+  stage_existing=$(jq -r '.args.stageExisting // false' "$req_file")
   msg=$(jq -r '.args.message // empty' "$req_file")
+  if [ "$stage_existing" = "true" ]; then
+    read_protected_paths "$req_file" || return 1
+  fi
   valid_branch_name "$branch" || {
     ERROR=$(err_json BAD_REQUEST "Invalid branch name." "" ""); return 1; }
   if [ "$PROFILE_STATE" = "ready" ]; then
@@ -3939,8 +3943,15 @@ action_init_repo() {
       committed=true
     fi
   fi
+  # Staged, not committed: what the vault
+  # already holds shows up in the panel as work to send, and the sync
+  # commits it when the user says so.
+  local staged_existing=false
+  if [ "$stage_existing" = "true" ] && [ "$initial" != "true" ]; then
+    stage_all_except_protected && staged_existing=true
+  fi
   collect_status_fields
-  DATA=$(merge_data "$DATA" "$(obj_from_fields initialised "true" branch "$branch" committed "$committed" excludedOutside "$HIDE_EXCLUDED")")
+  DATA=$(merge_data "$DATA" "$(obj_from_fields initialised "true" branch "$branch" committed "$committed" excludedOutside "$HIDE_EXCLUDED" stagedExisting "$staged_existing")")
 }
 
 action_set_remote() {
@@ -4068,16 +4079,45 @@ persist_clone_credentials() {
   log "CLONE credential.helper store --file=creds/$PROFILE_ID configured for this repository"
 }
 
-# Clone INTO a directory that already holds files (every vault holds at least
-# .obsidian/). A plain `git clone` refuses that, so: clone without a checkout
-# into a temporary directory inside the runtime folder (same filesystem, so the
-# move is a rename), move the .git in, then decide what to do about files that
-# exist on both sides. Nothing is overwritten without being asked.
+# Read branches before cloning. Request HEAD explicitly because --heads omits
+# the symref that identifies the default.
+action_remote_branches() {
+  local req_file="$1" url
+  url=$(jq -r '.args.url // empty' "$req_file")
+  if ! valid_remote_url "$url"; then
+    ERROR=$(err_json BAD_REQUEST \
+      "Invalid remote URL. Use https://host/owner/repo.git, ssh://host/path, git@host:owner/repo.git or file:///absolute/path. A URL with a password in it is refused: keep credentials in Termux (credential helper or SSH key)." "" "")
+    return 1
+  fi
+  local -a ccred=()
+  case "$url" in
+    https://*) ccred+=(-c "credential.helper=store --file=$(ensure_profile_creds_file)") ;;
+  esac
+  local saved_timeout="$NGB_NET_TIMEOUT" ok=0
+  NGB_NET_TIMEOUT=60
+  run_git_net ${ccred[@]+"${ccred[@]}"} ls-remote --symref -- "$url" HEAD 'refs/heads/*' || ok=1
+  NGB_NET_TIMEOUT="$saved_timeout"
+  if [ "$ok" != 0 ]; then
+    ERROR=$(err_json GIT_FAILED "Could not list the remote's branches." "$GIT_OUT" "$GIT_ERR")
+    return 1
+  fi
+  local branches default_branch
+  branches="$(printf '%s\n' "$GIT_OUT" | sed -n 's|^[0-9a-f]*[[:space:]]refs/heads/||p')"
+  default_branch="$(printf '%s\n' "$GIT_OUT" | sed -n 's|^ref: refs/heads/\(.*\)[[:space:]]HEAD$|\1|p' | head -1)"
+  DATA=$(obj_from_fields branches "$branches" defaultBranch "$default_branch")
+}
+
 action_clone_into_vault() {
-  local req_file="$1" url branch tmp head_branch replace
+  local req_file="$1" url branch tmp head_branch replace stage_existing resume fresh
   url=$(jq -r '.args.url // empty' "$req_file")
   branch=$(jq -r '.args.branch // empty' "$req_file")
   replace=$(jq -r '.args.replaceExisting // false' "$req_file")
+  stage_existing=$(jq -r '.args.stageExisting // false' "$req_file")
+  resume=$(jq -r '.args.resume // false' "$req_file")
+  fresh=$(jq -r '.args.fresh // false' "$req_file")
+  if [ "$stage_existing" = "true" ]; then
+    read_protected_paths "$req_file" || return 1
+  fi
   STASHED_GIT=""
   if ! valid_remote_url "$url"; then
     ERROR=$(err_json BAD_REQUEST \
@@ -4092,34 +4132,33 @@ action_clone_into_vault() {
     return 1
   fi
   tmp="$NGB_RUNTIME_DIR/clone-tmp"
-  # The manual route (v15): the user may have already downloaded the
-  # repository with a plain `git clone --no-checkout` pasted into Termux —
-  # git's own prompts and progress, credentials saved by the clone-time
-  # helper. When a repository is sitting there whose origin is EXACTLY the
-  # requested URL, adopt it instead of downloading again. HEAD must resolve:
-  # `git clone` writes the remote config before the transfer and the refs only
-  # after it, so a resolvable HEAD is what separates a finished download from
-  # one still running or killed — and an unfinished one is answered with a
-  # message, not wiped, because wiping it mid-transfer would fail the very
-  # command the user is watching. (An empty remote has no HEAD either; that
-  # rare clone simply downloads again below, which for an empty remote costs
-  # nothing.) A directory holding anything else is stale and is removed.
-  local predownloaded=0 pre_url=""
+  # Reuse a completed manual clone. A retry can reuse complete objects but must
+  # download interrupted packs again. A fresh attempt discards the scratch
+  # directory.
+  local predownloaded=0 pre_url="" resuming=0
   if [ -d "$tmp/repo/.git" ]; then
     pre_url="$(git -C "$tmp/repo" config --get remote.origin.url 2>/dev/null || true)"
     if [ "$pre_url" = "$url" ]; then
       if git -C "$tmp/repo" rev-parse --verify -q HEAD >/dev/null 2>&1; then
         predownloaded=1
         progress_note "clone: using the repository already downloaded in Termux (no second download)"
+      elif [ "$fresh" = "true" ]; then
+        progress_note "clone: discarding the interrupted download and starting over"
+      elif [ "$resume" = "true" ]; then
+        resuming=1
+        progress_note "clone: continuing the interrupted download (what arrived complete is kept)"
       else
-        ERROR=$(err_json GIT_FAILED \
-          "A download for this remote is in runtime/clone-tmp but is not finished (or was interrupted). Let the command in Termux finish and press Continue again; if it was interrupted, run the copied command again — it starts clean." "" "")
+        local have_kb
+        have_kb="$(du -sk "$tmp/repo/.git" 2>/dev/null | cut -f1 || true)"
+        DATA=$(obj_from_fields unfinishedKb "${have_kb:-0}")
+        ERROR=$(err_json CLONE_UNFINISHED \
+          "A download for this remote was started and did not finish. It can be continued (what arrived complete is kept) or started over." "" "")
         return 1
       fi
     fi
   fi
   if [ "$predownloaded" = 0 ]; then
-  rm -rf "$tmp"
+  [ "$resuming" = 1 ] || rm -rf "$tmp"
   mkdir -p "$tmp" || { ERROR=$(err_json GIT_FAILED "Could not create a working directory for the clone." "" ""); return 1; }
   local -a cargs=(clone --no-checkout --origin origin)
   [ -n "$branch" ] && cargs+=(--branch "$branch")
@@ -4149,11 +4188,34 @@ action_clone_into_vault() {
   local saved_timeout="$NGB_NET_TIMEOUT"
   NGB_NET_TIMEOUT="$NGB_CLONE_TIMEOUT"
   local ok=0
-  progress_note "clone: downloading the repository (no checkout yet)"
-  run_git_net ${ccred[@]+"${ccred[@]}"} "${cargs[@]}" || ok=1
+  if [ "$resuming" = 1 ]; then
+    # Resume the transfer using the existing remote and refspec. Finish setting
+    # up HEAD and the local branch after the fetch.
+    local -a fargs=(-C "$tmp/repo" fetch origin)
+    [ -n "$cfilter" ] && fargs+=(--filter=blob:none)
+    [ -n "$cdepth" ] && fargs+=(--depth "$cdepth")
+    run_git_net ${ccred[@]+"${ccred[@]}"} "${fargs[@]}" || ok=1
+    if [ "$ok" = 0 ]; then
+      git -C "$tmp/repo" remote set-head origin --auto >/dev/null 2>&1 || true
+      local want="$branch"
+      [ -n "$want" ] || want="$(git -C "$tmp/repo" symbolic-ref --short -q refs/remotes/origin/HEAD 2>/dev/null | sed 's|^origin/||' || true)"
+      if [ -n "$want" ] && git -C "$tmp/repo" show-ref --verify -q "refs/remotes/origin/$want"; then
+        git -C "$tmp/repo" update-ref "refs/heads/$want" "refs/remotes/origin/$want" &&
+          git -C "$tmp/repo" symbolic-ref HEAD "refs/heads/$want" &&
+          git -C "$tmp/repo" config "branch.$want.remote" origin &&
+          git -C "$tmp/repo" config "branch.$want.merge" "refs/heads/$want" || ok=1
+      fi
+    fi
+  else
+    progress_note "clone: downloading the repository (no checkout yet)"
+    run_git_net ${ccred[@]+"${ccred[@]}"} "${cargs[@]}" || ok=1
+  fi
   NGB_NET_TIMEOUT="$saved_timeout"
   if [ "$ok" != 0 ]; then
-    rm -rf "$tmp"
+    # A transfer that failed on its own (a wrong URL, no credentials) left
+    # nothing worth keeping, and git clone removes its directory anyway. A
+    # fetch that was continuing is left where it got to, for the next try.
+    [ "$resuming" = 1 ] || rm -rf "$tmp"
     ERROR=$(err_json GIT_FAILED "git clone failed. Nothing was written into the vault." "$GIT_OUT" "$GIT_ERR")
     return 1
   fi
@@ -4266,9 +4328,14 @@ action_clone_into_vault() {
   # pull and push have nothing to talk to.
   git rev-parse --abbrev-ref "@{upstream}" >/dev/null 2>&1 || \
     git branch --set-upstream-to="origin/$head_branch" "$head_branch" >/dev/null 2>&1 || true
+  # Stage existing vault contents for review, respecting the usual exclusions.
+  local staged_existing=false
+  if [ "$stage_existing" = "true" ]; then
+    stage_all_except_protected && staged_existing=true
+  fi
   if [ "$mrc" = "2" ]; then
     collect_status_fields
-    DATA=$(merge_data "$DATA" "$(obj_from_fields cloned "true" branch "$head_branch" collisions "$collisions")")
+    DATA=$(merge_data "$DATA" "$(obj_from_fields cloned "true" branch "$head_branch" collisions "$collisions" stagedExisting "$staged_existing")")
     ERROR=$(err_json GIT_FAILED \
       "The repository is in the vault, but some of its files could not be written into the working tree. They are listed as deleted in the panel; 'discard' restores them." \
       "" "$(printf '%s' "$MATERIALIZE_ERR" | redact_url)")
@@ -4277,7 +4344,7 @@ action_clone_into_vault() {
   collect_status_fields
   DATA=$(merge_data "$DATA" "$(obj_from_fields \
     cloned "true" branch "$head_branch" collisions "$collisions" \
-    configDirTracked "$config_tracked" previousGit "$STASHED_GIT")")
+    configDirTracked "$config_tracked" previousGit "$STASHED_GIT" stagedExisting "$staged_existing")")
 }
 
 # ---- request processing ------------------------------------------------------
@@ -4434,6 +4501,7 @@ process_request() {
     init-repo)             action_init_repo "$req_file" || { ok=false; ec=1; } ;;
     set-remote)            action_set_remote "$req_file" || { ok=false; ec=1; } ;;
     clone-into-vault)      action_clone_into_vault "$req_file" || { ok=false; ec=1; } ;;
+    remote-branches)       action_remote_branches "$req_file" || { ok=false; ec=1; } ;;
     adopt-remote)          action_adopt_remote "$req_file" || { ok=false; ec=1; } ;;
     *)
       ok=false; ec=1

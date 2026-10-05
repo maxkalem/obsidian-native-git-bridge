@@ -88,6 +88,9 @@ describe("installerArguments", () => {
     expect(installerArguments("/s/Kalem", "/s/Kalem")).toBe('"/s/Kalem"');
     expect(installerArguments("/s/Kalem")).toBe('"/s/Kalem"');
     expect(installerArguments("")).toBe("");
+    // No path yet, as on a first run: the vault's name, for the installer to find.
+    expect(installerArguments("", undefined, "My Vault")).toBe('--vault-name "My Vault"');
+    expect(bootstrapCommand("0.6.7", "", undefined, "docs")).toContain('-- --vault-name "docs"');
     expect(bootstrapCommandLocal("/s/NGB/docs", ".obsidian", "/s/NGB")).toBe(
       'bash "/s/NGB/docs/.obsidian/plugins/native-git-bridge/termux/bootstrap.sh" "/s/NGB" --vault "/s/NGB/docs"'
     );

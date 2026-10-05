@@ -114,7 +114,17 @@ Either way the plugin's runtime folder stays in the **vault** (that is what the 
 
 ## Step 3c: a vault that is not a repository yet
 
-*Settings → Native Git Bridge → Repository for this vault → **Set up repository***, also in the setup guide and the command palette. It looks at what the vault actually is and offers only the steps that apply:
+*Settings → Native Git Bridge → Repository for this vault → **Set up repository***, also in the setup guide and the command palette. While the vault has no repository (or is not paired yet) this opens a short wizard; once a repository exists it opens the management window described further down.
+
+**The wizard** asks two things and ends in one action.
+
+1. *Where are your notes?* **Clone**: they are already in a git repository, paste its URL (a lightweight clone is a toggle under it). **Create**: nowhere yet, start a new repository here.
+2. *Where is the repository?* **This whole vault** (the usual case), **this vault is one folder of a bigger repository** (a documentation folder in a code repository; the rest of the repository is hidden on this device), or **only one folder of this vault**.
+3. *Ready*: what will happen, in words, and one button. When the vault is already paired and the repository is the vault or a folder of it, the button is **Clone** or **Create** and the plugin does it through the runner on the device; if the repository has several branches you are asked which one to follow first. Otherwise the button is **Copy command & open Termux**: one pasted command installs or updates the runner, finds the vault by its name, shows the repository folder and the vault folder, asks you to confirm them, pairs, and clones or creates. A vault inside a bigger repository always goes this way, because the plugin may not point a pairing request at a folder above the vault. The offline variant of the command is offered next to it.
+
+In every case the notes the vault already held are **staged, never committed**: they show in the Git panel as work to send, and the first sync is what commits them (and pushes them once a remote is set). The default branch of a new repository is `main`. A clone that was interrupted (Termux stopped by Android, the phone put away) is offered for continuation the next time: what arrived complete is kept, the rest is downloaded again; *Start over* discards it.
+
+**Advanced** on the last screen opens the former window with every route on it:
 
 - **Pair first.** Termux has to know the vault before it can do anything in it. Pairing works before the repository exists: the plugin marks its pairing request accordingly, and until a repository is there the profile can answer nothing except "create one" and "clone one". Pairing is also where the repository's place is decided — the vault itself, or one folder inside it (Step 3b′).
 - **Create a repository here.** Choose the default branch (`main` by default), and decide whether to make a first commit of everything the vault already holds. The plugin's runtime folder is excluded automatically, and a repository created inside another paired vault is excluded from that outer repository straight away.

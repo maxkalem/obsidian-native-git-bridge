@@ -153,12 +153,12 @@ export const REPO_URL = "https://github.com/maxkalem/obsidian-native-git-bridge"
  * version handshake expects). Falls back to the newest release when this
  * version has no published assets yet (e.g. a local dev build).
  */
-export function bootstrapCommand(pluginVersion: string, vaultPath: string, repoPath?: string): string {
+export function bootstrapCommand(pluginVersion: string, vaultPath: string, repoPath?: string, vaultName?: string): string {
   const base = /^\d+\.\d+\.\d+$/.test(pluginVersion)
     ? `${REPO_URL}/releases/download/${pluginVersion}`
     : `${REPO_URL}/releases/latest/download`;
   const cmd = `curl -fsSL ${base}/bootstrap.sh | NGB_VERSION=${pluginVersion} bash -s --`;
-  const args = installerArguments(vaultPath, repoPath);
+  const args = installerArguments(vaultPath, repoPath, vaultName);
   return args ? `${cmd} ${args}` : cmd;
 }
 
@@ -166,8 +166,10 @@ export function bootstrapCommand(pluginVersion: string, vaultPath: string, repoP
  * Pass both paths when the roots are known to differ. With only a vault path,
  * the installer can read its setup intent.
  */
-export function installerArguments(vaultPath: string, repoPath?: string): string {
-  if (!vaultPath) return "";
+export function installerArguments(vaultPath: string, repoPath?: string, vaultName?: string): string {
+  // No path known, as on a first run: the plugin knows its vault's NAME, and
+  // the installer finds the folder of that name on shared storage.
+  if (!vaultPath) return vaultName ? `--vault-name "${vaultName.replace(/"/g, "")}"` : "";
   if (repoPath && repoPath !== vaultPath) return `"${repoPath}" --vault "${vaultPath}"`;
   return `"${vaultPath}"`;
 }

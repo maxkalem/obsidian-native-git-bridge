@@ -53,6 +53,34 @@ describe("identitySetupCommand", () => {
   });
 });
 
+/** A pasted Git command runs outside the runner and must handle repository ownership checks independently. */
+describe("a pasted command in a repository git would refuse over its owner", () => {
+  const TRUST = `export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="${REPO}"`;
+  const HTTPS = { repoPathHint: REPO, profileId: "p-1d13d5157dfa0a72", remoteUrl: "https://github.com/a/b.git" };
+
+  it("the identity command names the repository as safe BEFORE its first git call", () => {
+    const cmd = identitySetupCommand(REPO) ?? "";
+    expect(cmd).toContain(TRUST);
+    expect(cmd.indexOf(TRUST)).toBeLessThan(cmd.indexOf("git config"));
+  });
+
+  it("the credentials command does the same, for the https form and for the plain fetch", () => {
+    const https = credentialsSetupCommand(HTTPS) ?? "";
+    expect(https.indexOf(TRUST)).toBeGreaterThan(-1);
+    expect(https.indexOf(TRUST)).toBeLessThan(https.indexOf("git config"));
+    const plain = credentialsSetupCommand({ ...HTTPS, remoteUrl: "git@github.com:a/b.git" }) ?? "";
+    expect(plain.indexOf(TRUST)).toBeGreaterThan(-1);
+    expect(plain.indexOf(TRUST)).toBeLessThan(plain.indexOf("git fetch"));
+  });
+
+  it("runs in a subshell, so neither the trust nor the cd outlives the command", () => {
+    for (const cmd of [identitySetupCommand(REPO), credentialsSetupCommand(HTTPS)]) {
+      expect(cmd?.startsWith(`(cd "${REPO}" && `)).toBe(true);
+      expect(cmd?.endsWith(")")).toBe(true);
+    }
+  });
+});
+
 describe("safeDirectoryCommand", () => {
   it("refuses an unknown or relative path", () => {
     expect(safeDirectoryCommand("")).toBeNull();
@@ -91,6 +119,11 @@ describe("credentialsSetupCommand", () => {
   const PROFILE = "p-0123456789abcdef";
   const HTTPS = "https://github.com/maxkalem/obsidian-native-git-bridge.git";
   const base = { repoPathHint: REPO, profileId: PROFILE, remoteUrl: HTTPS };
+  // The fetch alone, whole: entered with the repository named as safe for
+  // this one command, and closed again (see the last suite in this file).
+  const FETCH_ONLY =
+    `(cd "${REPO}" && export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory ` +
+    `GIT_CONFIG_VALUE_0="${REPO}" && git fetch)`;
 
   it("refuses an unknown or relative path", () => {
     expect(credentialsSetupCommand({ ...base, repoPathHint: "" })).toBeNull();
@@ -112,22 +145,20 @@ describe("credentialsSetupCommand", () => {
     expect(cmd).toContain("git config --local --unset-all credential.helper; ");
     // The reject is what makes git ask instead of reusing what it has.
     expect(cmd).toContain(`printf 'url=%s\\n\\n' "${HTTPS}" | git credential reject`);
-    expect(cmd.endsWith("git fetch")).toBe(true);
+    expect(cmd.endsWith("git fetch)")).toBe(true);
   });
 
   it("is the fetch alone for ssh: no helper serves an ssh key", () => {
     const scp = credentialsSetupCommand({ ...base, remoteUrl: "git@github.com:maxkalem/x.git" });
     const ssh = credentialsSetupCommand({ ...base, remoteUrl: "ssh://git@github.com/maxkalem/x" });
-    expect(scp).toBe(`cd "${REPO}" && git fetch`);
-    expect(ssh).toBe(`cd "${REPO}" && git fetch`);
+    expect(scp).toBe(FETCH_ONLY);
+    expect(ssh).toBe(FETCH_ONLY);
   });
 
   it("falls back to the fetch when the remote or the profile is not known", () => {
-    expect(credentialsSetupCommand({ ...base, remoteUrl: "" })).toBe(`cd "${REPO}" && git fetch`);
-    expect(credentialsSetupCommand({ ...base, profileId: "" })).toBe(`cd "${REPO}" && git fetch`);
-    expect(credentialsSetupCommand({ ...base, profileId: "p-not-hex" })).toBe(
-      `cd "${REPO}" && git fetch`
-    );
+    expect(credentialsSetupCommand({ ...base, remoteUrl: "" })).toBe(FETCH_ONLY);
+    expect(credentialsSetupCommand({ ...base, profileId: "" })).toBe(FETCH_ONLY);
+    expect(credentialsSetupCommand({ ...base, profileId: "p-not-hex" })).toBe(FETCH_ONLY);
   });
 
   it("never lets a remote URL out of git's hands and into the shell's", () => {
@@ -142,9 +173,7 @@ describe("credentialsSetupCommand", () => {
       "https://github.com/a/b\\.git",
       "https://github.com/a/b .git",
     ]) {
-      expect(credentialsSetupCommand({ ...base, remoteUrl: bad })).toBe(
-        `cd "${REPO}" && git fetch`
-      );
+      expect(credentialsSetupCommand({ ...base, remoteUrl: bad })).toBe(FETCH_ONLY);
     }
   });
 

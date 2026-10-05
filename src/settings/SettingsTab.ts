@@ -18,7 +18,7 @@ import {
   type DeviceLocalSettings,
 } from "./DeviceLocalSettingsStore";
 import { ConfirmModal } from "../ui/modals";
-import { CommitMessageModal, promptNewTemplate, TemplateManagerModal } from "../ui/gitModals";
+import { entryPromptModal, promptNewTemplate, TemplateManagerModal } from "../ui/gitModals";
 import { MIN_NETWORK_TIMEOUT_SECONDS, RUNNER_MIN_VERSION } from "../constants";
 import { DEFAULT_COLORS, type NgbColorSet } from "../ui/colors";
 import { formatSize } from "../git/previousRepos";
@@ -449,7 +449,7 @@ export class NativeGitBridgeSettingTab extends PluginSettingTab {
           addItem: {
             name: "Add manual path",
             action: () =>
-              this.promptEntry("Add a protected path", "Folder/Subfolder", "Protect", async (v) => {
+              this.promptEntry("Add a protected path", "Folder/Subfolder", "Protect", "Path", async (v) => {
                 const res = validateProtectedPaths([...cur().protectedPaths, v]);
                 if (!res.ok) {
                   new Notice(`Rejected "${res.offending}": ${res.reason}`);
@@ -486,7 +486,7 @@ export class NativeGitBridgeSettingTab extends PluginSettingTab {
           addItem: {
             name: "Hide a path on this device",
             action: () =>
-              this.promptEntry("Hide a path on this device", "Folder/Subfolder", "Hide", (v) =>
+              this.promptEntry("Hide a path on this device", "Folder/Subfolder", "Hide", "Path", (v) =>
                 this.plugin.cmdSparseExclude(v, true).then(() => this.update())
               ),
           },
@@ -518,7 +518,7 @@ export class NativeGitBridgeSettingTab extends PluginSettingTab {
           addItem: {
             name: "Add an entry",
             action: () =>
-              this.promptEntry("Add to .gitignore", "pattern, e.g. /Scratch/ or *.tmp", "Add", (v) =>
+              this.promptEntry("Add to .gitignore", "pattern, e.g. /Scratch/ or *.tmp", "Add", "Pattern", (v) =>
                 this.plugin.gitignoreAdd(v).then(() => this.update())
               ),
           },
@@ -554,7 +554,7 @@ export class NativeGitBridgeSettingTab extends PluginSettingTab {
           addItem: {
             name: "Add to exclude",
             action: () =>
-              this.promptEntry("Add to .git/info/exclude", "Folder/Subfolder", "Exclude", (v) =>
+              this.promptEntry("Add to .git/info/exclude", "Folder/Subfolder", "Exclude", "Path", (v) =>
                 this.plugin.cmdExcludeChange(v, true).then(() => this.update())
               ),
           },
@@ -573,13 +573,10 @@ export class NativeGitBridgeSettingTab extends PluginSettingTab {
     title: string,
     placeholder: string,
     submitLabel: string,
+    subject: string,
     onDone: (value: string) => void | Promise<void>
   ): void {
-    new CommitMessageModal(this.app, { title, placeholder, submitLabel, initial: "" }, async (v) => {
-      if (v === null) return;
-      const trimmed = v.trim();
-      if (trimmed !== "") await onDone(trimmed);
-    }).open();
+    entryPromptModal(this.app, { title, placeholder, submitLabel, subject }, onDone).open();
   }
 
   // ------------------------------------------------------------------ groups

@@ -1243,6 +1243,23 @@ BEFORE_N="$(ls "$BCONF"/profiles/*.conf | wc -l)"
 brun >/dev/null
 check '[ "$(ls "$BCONF"/profiles/*.conf | wc -l)" = "$BEFORE_N" ]' "a plain claim still needs a repository (only bootstrap claims may pair without one)"
 
+echo "# phase 7: remote-branches lists the remote before anything is cloned"
+# Bootstrap state (no repository yet): the question has to be answerable
+# before the clone, so the plugin can ask which branch to follow.
+git -C "$ROOT/vault" branch e2e-second >/dev/null 2>&1 || true
+git -C "$ROOT/vault" push -q origin e2e-second 2>/dev/null || true
+breq "$F_RT" "r-20260806T100900Z-rbr01" "$F_TOKEN" remote-branches "$F_PID" "{\"url\":\"file://$ROOT/remote.git\"}"
+brun >/dev/null
+RES="$F_RT/results/r-20260806T100900Z-rbr01.json"
+check 'jq -e ".ok == true" "$RES" >/dev/null' "remote-branches answers in the bootstrap state"
+check 'jq -er ".data.branches" "$RES" | grep -qx "$MAIN_BRANCH"' "…lists the main branch"
+check 'jq -er ".data.branches" "$RES" | grep -qx "e2e-second"' "…and the second one"
+check '[ "$(jq -r ".data.defaultBranch" "$RES")" = "$MAIN_BRANCH" ]' "…and names the remote's default"
+breq "$F_RT" "r-20260806T100901Z-rbr02" "$F_TOKEN" remote-branches "$F_PID" '{"url":"file:///nonexistent/nope.git"}'
+brun >/dev/null
+check 'jq -e ".ok == false and .error.code == \"GIT_FAILED\"" "$F_RT/results/r-20260806T100901Z-rbr02.json" >/dev/null' "an unreachable remote is a failure of this call only"
+check '[ ! -d "$BOOT/Fresh/.git" ]' "…and nothing was created"
+
 echo "# phase 7: init-repo"
 breq "$F_RT" "r-20260806T101000Z-init01" "$F_TOKEN" init-repo "$F_PID" '{"branch":"trunk","initialCommit":true,"message":"e2e: first commit"}'
 brun >/dev/null
@@ -1258,6 +1275,22 @@ breq "$F_RT" "r-20260806T101001Z-init02" "$F_TOKEN" init-repo "$F_PID" '{"branch
 brun >/dev/null
 check 'jq -e ".error.code == \"REPO_EXISTS\"" "$F_RT/results/r-20260806T101001Z-init02.json" >/dev/null' "an existing repository is never re-initialised"
 check '[ "$(git -C "$BOOT/Fresh" symbolic-ref --short HEAD)" = "trunk" ]' "…and the refusal changed nothing"
+# Create with the vault's files STAGED and nothing committed: the first commit
+# happens during sync.
+newvault "$BOOT/StageOnly"
+SO_RT="$BOOT/StageOnly/.obsidian/plugins/native-git-bridge/runtime"
+mkdir -p "$BOOT/StageOnly/Private/Keep"
+echo "note" > "$BOOT/StageOnly/a.md"
+echo "secret" > "$BOOT/StageOnly/Private/Keep/s.md"
+brun >/dev/null
+SO_TOKEN="$(jq -r .token "$SO_RT/pairing.json")"; SO_PID="$(jq -r .profileId "$SO_RT/pairing.json")"
+breq "$SO_RT" "r-20260806T101005Z-init05" "$SO_TOKEN" init-repo "$SO_PID" '{"branch":"main","stageExisting":true,"protectedPaths":["Private/Keep"]}'
+brun >/dev/null
+RES="$SO_RT/results/r-20260806T101005Z-init05.json"
+check 'jq -e ".ok == true and .data.stagedExisting == \"true\" and .data.committed == \"false\"" "$RES" >/dev/null' "init-repo with stageExisting stages and does not commit"
+check 'git -C "$BOOT/StageOnly" status --porcelain | grep -q "^A  a.md"' "…the vault's note is staged as new"
+check '! git -C "$BOOT/StageOnly" rev-parse --verify -q HEAD >/dev/null 2>&1' "…and there is no commit"
+check '! git -C "$BOOT/StageOnly" status --porcelain | grep -q "^A  Private/Keep/s.md"' "…and the protected path was not staged"
 newvault "$BOOT/BadBranch"
 BB_RT="$BOOT/BadBranch/.obsidian/plugins/native-git-bridge/runtime"
 brun >/dev/null
@@ -1398,9 +1431,44 @@ breq "$CQ_RT" "r-20260806T106701Z-pre02" "$CQ_TOKEN" clone-into-vault "$CQ_PID" 
 brun >/dev/null
 RES="$CQ_RT/results/r-20260806T106701Z-pre02.json"
 check 'jq -e ".ok == false" "$RES" >/dev/null' "an unfinished download is refused, not adopted"
-check 'jq -er ".error.message" "$RES" | grep -qi "not finished"' "…with a message that says what to do"
+check 'jq -e ".error.code == \"CLONE_UNFINISHED\"" "$RES" >/dev/null' "…with its own code, so the plugin can offer to continue or start over"
+check 'jq -e ".data.unfinishedKb | tonumber >= 0" "$RES" >/dev/null' "…and says how much is already there"
 check '[ -d "$CQ_RT/clone-tmp/repo/.git" ]' "…and the directory is left for the running transfer"
 check '[ ! -d "$BOOT/CloneQ/.git" ]' "…and the vault stays untouched"
+
+# Continuing an interrupted download: the fetch goes into the repository the
+# clone left behind, and the clone finishes exactly as a fresh one would.
+newvault "$BOOT/CloneR"
+CR_RT="$BOOT/CloneR/.obsidian/plugins/native-git-bridge/runtime"
+echo "kept" > "$BOOT/CloneR/mine.md"
+brun >/dev/null
+CR_TOKEN="$(jq -r .token "$CR_RT/pairing.json")"; CR_PID="$(jq -r .profileId "$CR_RT/pairing.json")"
+mkdir -p "$CR_RT/clone-tmp"
+git init -q "$CR_RT/clone-tmp/repo"
+git -C "$CR_RT/clone-tmp/repo" remote add origin "file://$ROOT/remote.git"
+breq "$CR_RT" "r-20260806T106710Z-res01" "$CR_TOKEN" clone-into-vault "$CR_PID" "{\"url\":\"file://$ROOT/remote.git\",\"resume\":true,\"stageExisting\":true,\"protectedPaths\":[]}"
+brun >/dev/null
+RES="$CR_RT/results/r-20260806T106710Z-res01.json"
+check 'jq -e ".ok == true" "$RES" >/dev/null' "resume: the interrupted download is continued and the clone lands"
+check '[ -f "$BOOT/CloneR/Notes/note.md" ]' "…with the repository's files checked out"
+check '[ "$(git -C "$BOOT/CloneR" rev-parse --abbrev-ref "@{upstream}" 2>/dev/null)" = "origin/$MAIN_BRANCH" ]' "…on a branch that tracks the remote, as a fresh clone would"
+check '[ ! -e "$CR_RT/clone-tmp" ]' "…and the temporary directory is gone"
+# Clone stages existing vault files for review before the first sync.
+check 'jq -e ".data.stagedExisting == \"true\"" "$RES" >/dev/null' "stageExisting: the result says the vault's own files were staged"
+check 'git -C "$BOOT/CloneR" status --porcelain | grep -q "^A  mine.md"' "…the vault's own file is staged as new"
+check '[ "$(git -C "$BOOT/CloneR" rev-parse HEAD)" = "$(git -C "$ROOT/remote.git" rev-parse HEAD)" ]' "…and nothing was committed"
+# Starting over wipes the leftover and downloads fresh.
+newvault "$BOOT/CloneF"
+CF_RT="$BOOT/CloneF/.obsidian/plugins/native-git-bridge/runtime"
+brun >/dev/null
+CF_TOKEN="$(jq -r .token "$CF_RT/pairing.json")"; CF_PID="$(jq -r .profileId "$CF_RT/pairing.json")"
+mkdir -p "$CF_RT/clone-tmp"
+git init -q "$CF_RT/clone-tmp/repo"
+git -C "$CF_RT/clone-tmp/repo" remote add origin "file://$ROOT/remote.git"
+breq "$CF_RT" "r-20260806T106711Z-frs01" "$CF_TOKEN" clone-into-vault "$CF_PID" "{\"url\":\"file://$ROOT/remote.git\",\"fresh\":true}"
+brun >/dev/null
+check 'jq -e ".ok == true" "$CF_RT/results/r-20260806T106711Z-frs01.json" >/dev/null' "fresh: the leftover is discarded and the clone downloads again"
+check '[ -f "$BOOT/CloneF/Notes/note.md" ]' "…and lands"
 
 # A leftover pointing at a DIFFERENT remote is stale: removed, downloaded fresh.
 git -C "$CQ_RT/clone-tmp/repo" remote set-url origin "file:///somewhere/else.git"
@@ -1885,6 +1953,25 @@ inst_lift() { # source the four functions into the current shell
 ( inst_lift; roots_nest "$INST_LAB/vault/project" "$INST_LAB/vault" ) && ok "roots_nest: a repository inside the vault nests" || bad "roots_nest: a repository inside the vault nests"
 ( inst_lift; ! roots_nest "$INST_LAB/repo" "$INST_LAB/elsewhere" ) && ok "roots_nest: two unrelated directories are refused" || bad "roots_nest: two unrelated directories are refused"
 ( inst_lift; ! roots_nest "$INST_LAB/repo" "$INST_LAB/repo2" ) && ok "roots_nest: a string prefix is not a parent (repo vs repo2)" || bad "roots_nest: a string prefix is not a parent (repo vs repo2)"
+
+# Nest the new repository inside a tracked vault. Simulate Git's ownership
+# refusal only for the outer check.
+check "grep -q '^own_repo_state() {' \"$SCRIPT_DIR/native-git-bridge/termux/install.sh\"" "the installer defines own_repo_state (lifted below)"
+own_lift() {
+  eval "$(sed -n '/^own_repo_state() {/,/^}$/p' "$SCRIPT_DIR/native-git-bridge/termux/install.sh")"
+}
+mkdir -p "$INST_LAB/outer/Projects/proj/.obsidian"
+git -C "$INST_LAB/outer" init -q
+( own_lift; [ "$(own_repo_state "$INST_LAB/outer")" = "repo" ] ) && ok "own_repo_state: a folder with its own .git is a repository" || bad "own_repo_state: a folder with its own .git is a repository"
+( own_lift; [ "$(own_repo_state "$INST_LAB/outer/Projects")" = "none" ] ) && ok "own_repo_state: a folder inside another repository is not one itself" || bad "own_repo_state: a folder inside another repository is not one itself"
+( own_lift; [ "$(own_repo_state "$INST_LAB/outer/missing")" = "none" ] ) && ok "own_repo_state: a folder that does not exist yet is not a repository" || bad "own_repo_state: a folder that does not exist yet is not a repository"
+(
+  own_lift
+  git() { printf "fatal: detected dubious ownership in repository at '%s'\n" "$INST_LAB/outer" >&2; return 128; }
+  [ "$(own_repo_state "$INST_LAB/outer")" = "dubious" ]
+) && ok "own_repo_state: git's refusal over the owner is reported as such, not as no repository" || bad "own_repo_state: git's refusal over the owner is reported as such, not as no repository"
+git -C "$INST_LAB/outer/Projects" init -q
+( own_lift; [ "$(own_repo_state "$INST_LAB/outer/Projects")" = "repo" ] ) && ok "own_repo_state: once created, the inner folder is a repository of its own" || bad "own_repo_state: once created, the inner folder is a repository of its own"
 check '[ "$(inst_lift; exclude_line_for "$INST_LAB/repo" "$INST_LAB/repo/docs/.obsidian/plugins/native-git-bridge/runtime")" = "docs/.obsidian/plugins/native-git-bridge/runtime/" ]' \
   "the runtime exclude line is derived from the vault's place inside the repository"
 check '[ "$(inst_lift; exclude_line_for "$INST_LAB/repo" "$INST_LAB/repo/docs/.trash")" = "docs/.trash/" ]' \
@@ -1895,6 +1982,52 @@ check '[ -z "$(inst_lift; exclude_line_for "$INST_LAB/vault/project" "$INST_LAB/
   "a runtime directory OUTSIDE the repository gets no line at all"
 check '[ "$(inst_lift; describe_pair "$(printf "%s\t%s" /v /v)")" = "/v" ]' "a detected vault that is its own repository is listed once"
 check '[ "$(inst_lift; describe_pair "$(printf "%s\t%s" /r/docs /r)")" = "/r/docs  (repository: /r)" ]' "a detected vault inside a repository names the repository"
+
+echo "# installer: the setup intent for every layout, the vault by name, the branch question (lifted)"
+for fn in intent_file_for intent_present intent_repo_above intent_repo_in_vault intent_branch intent_create intent_clone_url queue_intent_requests vaults_named choose_branch; do
+  check "grep -q '^$fn() {' \"$SCRIPT_DIR/native-git-bridge/termux/install.sh\"" "the installer defines $fn (lifted below)"
+done
+intent_lift() {
+  eval "$(sed -n '/^install_args() {/,/^}$/p;/^intent_file_for() {/,/^}$/p;/^intent_present() {/,/^}$/p;/^intent_repo_above() {/,/^}$/p;/^intent_repo_in_vault() {/,/^}$/p;/^intent_branch() {/,/^}$/p;/^intent_create() {/,/^}$/p;/^intent_clone_url() {/,/^}$/p;/^queue_intent_requests() {/,/^}$/p;/^choose_branch() {/,/^}$/p;/^ask_line() {/,/^}$/p' "$SCRIPT_DIR/native-git-bridge/termux/install.sh")"
+  say() { :; }; sayr() { :; }; fail() { echo "FAIL: $*" >&2; exit 1; }
+}
+IV="$INST_LAB/intent-vault"
+mkdir -p "$IV/.obsidian/plugins/native-git-bridge/runtime"
+(
+  inst_lift
+  install_args --vault-name "My Vault" && [ "$VAULT_NAME" = "My Vault" ] && [ "$REPO_ARG" = "" ]
+) && ok "--vault-name carries the vault's name, no path" || bad "--vault-name carries the vault's name, no path"
+( inst_lift; ! install_args --vault-name ) && ok "a trailing --vault-name without a name is a usage error" || bad "a trailing --vault-name without a name is a usage error"
+printf '{"repoAbove":0,"cloneUrl":"file:///r.git","branch":"dev","create":false}\n' > "$IV/.obsidian/plugins/native-git-bridge/runtime/setup.json"
+check '(intent_lift; intent_present "$IV")' "an intent for the vault itself (repoAbove 0) is present"
+check '[ -z "$(intent_lift; intent_repo_above "$IV")" ]' "…and is not an ancestor intent"
+check '[ "$(intent_lift; intent_branch "$IV")" = "dev" ]' "…carries the branch to follow"
+check '[ "$(intent_lift; intent_clone_url "$IV")" = "file:///r.git" ]' "…and the URL"
+printf '{"repoAbove":0,"repoInVault":"Work/project","create":true}\n' > "$IV/.obsidian/plugins/native-git-bridge/runtime/setup.json"
+check '[ "$(intent_lift; intent_repo_in_vault "$IV")" = "Work/project" ]' "a repository inside the vault is named relative to it"
+check '[ "$(intent_lift; intent_create "$IV")" = "true" ]' "…and create means an empty repository, no clone"
+printf '{"repoInVault":"../up","branch":"-oProxyCommand=id"}\n' > "$IV/.obsidian/plugins/native-git-bridge/runtime/setup.json"
+check '[ -z "$(intent_lift; intent_repo_in_vault "$IV")" ]' "a folder that climbs out of the vault is ignored"
+check '[ -z "$(intent_lift; intent_branch "$IV")" ]' "an option-like branch name is ignored"
+rm -f "$IV/.obsidian/plugins/native-git-bridge/runtime/setup.json"
+# The queued requests: a clone stages what the vault holds and names the
+# branch when one was chosen; a creation is an init-repo that stages too.
+QRT="$INST_LAB/qrt"; rm -rf "$QRT"; mkdir -p "$QRT"
+(intent_lift; queue_intent_requests "$QRT" tok "file:///r.git" "" "dev" "")
+check '[ "$(jq -r ".args.branch" "$QRT"/requests/*-install-clone.json)" = "dev" ]' "the queued clone follows the chosen branch"
+check 'jq -e ".args.stageExisting == true" "$QRT"/requests/*-install-clone.json >/dev/null' "…and stages what the vault holds"
+rm -rf "$QRT"; mkdir -p "$QRT"
+(intent_lift; queue_intent_requests "$QRT" tok "" "" "" "true")
+check 'jq -e ".action == \"init-repo\" and .args.stageExisting == true and .args.branch == \"main\"" "$QRT"/requests/*-install-init.json >/dev/null' "create queues an init-repo on main that stages, nothing committed"
+check '[ -z "$(ls "$QRT"/requests/ | grep install-clone)" ]' "…and no clone"
+# The branch question: one branch asks nothing; several list them and read
+# the number from the terminal, which this suite has none of, so the default
+# wins silently.
+check '[ -z "$(intent_lift; choose_branch "file:///nonexistent/nope.git")" ]' "an unreachable remote asks nothing"
+check '[ -z "$(intent_lift; choose_branch "file://$ROOT/remote.git" 2>/dev/null)" ]' "several branches without a terminal fall back to the remote's default"
+# The vault by name: the scan roots are fixed Android paths, so the function
+# is exercised on its filter only, through a scan root of this suite's own.
+check '(intent_lift; vaults_named() { local r d v; for d in $(find "$INST_LAB/" -maxdepth 5 -type d -name .obsidian 2>/dev/null); do v="$(dirname "$d")"; [ "$(basename "$v")" = "$1" ] && realpath "$v"; done | sort -u; }; [ "$(vaults_named intent-vault)" = "$(realpath "$IV")" ])' "a vault is found by its folder name"
 
 echo "# installer: apt_filter reshapes pkg/apt output for a phone screen (lifted)"
 # The device install showed the raw pkg/apt firehose: mirror verdicts hidden

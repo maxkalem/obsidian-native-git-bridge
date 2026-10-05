@@ -910,7 +910,8 @@ describe("repository bootstrap", () => {
     }));
     // The panel's refresh button and the palette Status command pass the flag.
     await h.plugin.cmdStatus(true, true);
-    expect(__modalTitles).toContain("Set up the repository");
+    // No repository yet: the first-run wizard, not the management window.
+    expect(__modalTitles).toContain("Set up git for this vault");
     expect(__modalTitles).not.toContain("Native Git: status failed");
   });
 
@@ -954,7 +955,7 @@ describe("repository bootstrap", () => {
       error: { code: "REPO_MISSING", message: "This vault is not a git repository yet. Clone one or create one." },
     }));
     await (h.plugin as Any).cmdPull();
-    expect(__modalTitles).toContain("Set up the repository");
+    expect(__modalTitles).toContain("Set up git for this vault");
     expect(__modalTitles).not.toContain("Native Git: pull failed");
   });
 
@@ -1925,7 +1926,9 @@ describe("repository bootstrap", () => {
     // One request, no onCollision argument, no second attempt: the vault's own
     // versions are kept and become ordinary local changes to review.
     expect(sent).toHaveLength(1);
-    expect(sent[0].args).toEqual({ url: "git@example.com:v.git" });
+    // Stage existing vault files without committing them. Apply the usual path
+    // protections.
+    expect(sent[0].args).toEqual({ url: "git@example.com:v.git", stageExisting: true, protectedPaths: [] });
     expect(__openedModals).toContain("ResultModal");
   });
 
@@ -2733,6 +2736,127 @@ describe("sync on close (fire and forget)", () => {
   });
 });
 
+describe("the setup wizard's routes", () => {
+  const choice = (p: Record<string, unknown>) => ({
+    mode: "clone",
+    url: "git@example.com:v.git",
+    lightweight: false,
+    layout: "vault",
+    above: 1,
+    inside: "",
+    branch: "",
+    ...p,
+  });
+
+  it("direct clone: lists the remote's branches first and sends the clone with the vault's files staged", async () => {
+    const h = await loadPlugin();
+    await enableBridge(h);
+    h.useFastClient();
+    const sent: Any[] = [];
+    answerWith(h, (req: Any) => {
+      sent.push(req);
+      if (req.action === "remote-branches") return { ok: true, exitCode: 0, data: { branches: "main\n", defaultBranch: "main" } };
+      return {
+        ok: true,
+        exitCode: 0,
+        data: {
+          cloned: "true",
+          branch: "main",
+          collisions: "",
+          stagedExisting: "true",
+          branchInfo: "# branch.oid abc\n# branch.head main\n1 A. N... 000000 100644 100644 0000 aaaa mine.md",
+        },
+      };
+    });
+    await h.plugin.runSetupChoice(choice({}) as Any, "direct");
+    expect(sent.map((r) => r.action)).toEqual(["remote-branches", "clone-into-vault"]);
+    // One branch: no question. The clone stages what the vault holds.
+    expect(sent[1].args).toEqual({ url: "git@example.com:v.git", stageExisting: true, protectedPaths: [] });
+    expect(__modalTitles).toContain("Repository cloned");
+    expect(__modalBodies.join("\n")).toContain("staged, not committed");
+  });
+
+  it("direct clone with several branches asks which one, the default marked", async () => {
+    const h = await loadPlugin();
+    await enableBridge(h);
+    h.useFastClient();
+    answerWith(h, () => ({ ok: true, exitCode: 0, data: { branches: "dev\nmain\n", defaultBranch: "main" } }));
+    // The answer is a tap in the window; nothing here taps, so the call stays
+    // open and the window is what is asserted.
+    void h.plugin.runSetupChoice(choice({}) as Any, "direct");
+    await new Promise((r) => setTimeout(r, 20));
+    expect(__modalTitles).toContain("Which branch should this vault follow?");
+    expect(__modalActionLabels).toContain("main (default)");
+    expect(__modalActionLabels).toContain("dev");
+  });
+
+  it("direct create: init-repo on main with the vault's files staged, nothing committed", async () => {
+    const h = await loadPlugin();
+    await enableBridge(h);
+    h.useFastClient();
+    const sent: Any[] = [];
+    answerWith(h, (req: Any) => {
+      sent.push(req);
+      return {
+        ok: true,
+        exitCode: 0,
+        data: {
+          initialised: "true",
+          branch: "main",
+          committed: "false",
+          stagedExisting: "true",
+          branchInfo: "# branch.oid (initial)\n# branch.head main\n1 A. N... 000000 100644 100644 0000 aaaa a.md",
+        },
+      };
+    });
+    await h.plugin.runSetupChoice(choice({ mode: "create" }) as Any, "direct");
+    expect(sent.map((r) => r.action)).toEqual(["init-repo"]);
+    expect(sent[0].args).toEqual({ branch: "main", initialCommit: false, stageExisting: true, protectedPaths: [] });
+    expect(__modalTitles).toContain("Repository created");
+    expect(__modalBodies.join("\n")).toContain("1 file the vault already held is staged, not committed");
+  });
+
+  it("an interrupted earlier download is offered for continuation, and Continue resends with resume", async () => {
+    const h = await loadPlugin();
+    await enableBridge(h);
+    h.useFastClient();
+    const sent: Any[] = [];
+    answerWith(h, (req: Any) => {
+      sent.push(req);
+      if (req.action === "remote-branches") return { ok: true, exitCode: 0, data: { branches: "main\n", defaultBranch: "main" } };
+      if (req.args?.resume) return { ok: true, exitCode: 0, data: { cloned: "true", branch: "main", collisions: "" } };
+      return { ok: false, exitCode: 1, data: { unfinishedKb: "2048" }, error: { code: "CLONE_UNFINISHED", message: "unfinished" } };
+    });
+    await h.plugin.runSetupChoice(choice({}) as Any, "direct");
+    expect(__modalTitles).toContain("An earlier download was interrupted");
+    expect(__modalActionLabels).toContain("Continue the download");
+    expect(__modalActionLabels).toContain("Start over");
+    expect(__modalBodies.join("\n")).toContain("2.0 MB already downloaded");
+    // The Continue button's action, taken directly.
+    await (h.plugin as Any).sendClone({ url: "git@example.com:v.git", resume: true });
+    expect(sent.at(-1).args.resume).toBe(true);
+    expect(__modalTitles).toContain("Repository cloned");
+  });
+
+  it("the paste route writes the intent for every layout and offers both commands", async () => {
+    const h = await loadPlugin();
+    __setPlatformAndroid(true);
+    await h.plugin.updateDeviceSettings({ repoPathHint: "/s/NGB" });
+    await h.plugin.runSetupChoice(choice({ mode: "create", layout: "inside", inside: "project" }) as Any, "paste");
+    const intent = JSON.parse(h.adapter.files.get(`${paths.root}/setup.json`)!);
+    expect(intent).toMatchObject({ repoAbove: 0, repoInVault: "project", create: true });
+    expect(intent.cloneUrl).toBeUndefined();
+    expect(__modalTitles).toContain("One paste in Termux");
+    expect(__modalActionLabels).toContain("Copy command & open Termux");
+    expect(__modalActionLabels).toContain("Copy offline command");
+    await h.plugin.runSetupChoice(choice({ layout: "above", above: 1, branch: "dev" }) as Any, "paste");
+    const above = JSON.parse(h.adapter.files.get(`${paths.root}/setup.json`)!);
+    expect(above).toMatchObject({ repoAbove: 1, cloneUrl: "git@example.com:v.git", branch: "dev", hideOutside: true });
+    // The install command now names the vault one folder below the repository.
+    expect(h.plugin.installCommand()).toContain('"/s/NGB/TestVault"');
+  });
+});
+
 describe("the vault inside a larger repository (ADR-003, the installer's route)", () => {
   it("writes the setup intent for the installer and hands over the one paste; the pairing import consumes it", async () => {
     const h = await loadPlugin();
@@ -2772,8 +2896,7 @@ describe("the vault inside a larger repository (ADR-003, the installer's route)"
     await h.plugin.cmdStatus(true, true);
     // REPO_MISSING + no repository -> the setup window with Create / Clone, not an error.
     expect(await h.plugin.vaultHasRepository()).toBe(false);
-    expect(__modalTitles).toContain("Set up the repository");
-    expect(__modalActionLabels).toContain("Create a repository here");
+    expect(__modalTitles).toContain("Set up git for this vault");
     // A status that carries a branch says the repository is back.
     h.runner.onTrigger = (id) => {
       h.adapter.files.set(paths.resultFile(id), okStatusResult(id, RUNNER_MIN_VERSION, { vaultInRepo: "Documentation" }));

@@ -14,6 +14,11 @@ export class CommitMessageModal extends Modal {
       submitLabel: string;
       initial?: string;
       /**
+       * Use the field's own label in validation errors. Default to Commit
+       * message for existing callers.
+       */
+      subject?: string;
+      /**
        * Two pickers under the input: "Recent messages" and "Templates", side by side, opening one
        * CLOSES the other, and a picked entry APPENDS to the text instead of
        * replacing it, so a message can be composed from pieces. Entries are
@@ -77,12 +82,13 @@ export class CommitMessageModal extends Modal {
     const note = c.createDiv({ cls: "ngb-invalid" });
     const doSubmit = () => {
       const msg = ta.value.trim();
+      const subject = this.opts.subject ?? "Commit message";
       if (msg.length === 0) {
-        note.setText("Commit message must not be empty.");
+        note.setText(`${subject} must not be empty.`);
         return;
       }
       if (msg.length > 1000) {
-        note.setText("Commit message is longer than 1000 characters.");
+        note.setText(`${subject} is longer than 1000 characters.`);
         return;
       }
       this.resolved = true;
@@ -130,6 +136,19 @@ export function promptNewTemplate(app: App, onSave: (template: string) => void |
       if (msg !== null) await onSave(msg);
     }
   ).open();
+}
+
+/** Prompt for a single settings value and pass it to the completion handler. */
+export function entryPromptModal(
+  app: App,
+  opts: { title: string; placeholder: string; submitLabel: string; subject: string },
+  onDone: (value: string) => void | Promise<void>
+): CommitMessageModal {
+  return new CommitMessageModal(app, { ...opts, initial: "" }, async (v) => {
+    if (v === null) return;
+    const trimmed = v.trim();
+    if (trimmed !== "") await onDone(trimmed);
+  });
 }
 
 /**

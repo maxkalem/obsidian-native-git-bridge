@@ -11,6 +11,17 @@ function termuxRepoPath(repoPathHint: string): string | null {
 }
 
 /**
+ * Shared storage can report another owner. Apply the ownership exception only to
+ * this repository and command.
+ */
+function enterRepo(repo: string): string {
+  return (
+    `cd "${repo}" && ` +
+    `export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="${repo}"`
+  );
+}
+
+/**
  * Set a LOCAL git identity, with git's own prompts. `read -p` is what makes
  * the values visible as they are typed, and the closing `--name-only` listing
  * is what makes git answer visibly that both keys now exist — without ever
@@ -27,9 +38,9 @@ export function identitySetupCommand(repoPathHint: string): string | null {
   const repo = termuxRepoPath(repoPathHint);
   if (repo === null) return null;
   return (
-    `cd "${repo}" && read -p "user.name: " n && git config --local user.name "$n" && ` +
+    `(${enterRepo(repo)} && read -p "user.name: " n && git config --local user.name "$n" && ` +
     `read -p "user.email: " e && git config --local user.email "$e" && ` +
-    `git --no-pager config --local --name-only --get-regexp '^user\\.'`
+    `git --no-pager config --local --name-only --get-regexp '^user\\.')`
   );
 }
 
@@ -79,12 +90,12 @@ export function credentialsSetupCommand(opts: {
 }): string | null {
   const repo = termuxRepoPath(opts.repoPathHint);
   if (repo === null) return null;
-  const fetch = `cd "${repo}" && git fetch`;
+  const fetch = `(${enterRepo(repo)} && git fetch)`;
   const url = opts.remoteUrl.trim();
   if (!QUOTABLE_HTTPS.test(url) || !PROFILE_ID_RE.test(opts.profileId)) return fetch;
   const credsFile = `$HOME/.config/native-git-bridge/creds/${opts.profileId}`;
   return (
-    `cd "${repo}" && ` +
+    `(${enterRepo(repo)} && ` +
     // `;` and not `&&`: unsetting a key that is not there exits 5, and a
     // repository whose helper was never configured is exactly the one that
     // needs the two adds below.
@@ -92,6 +103,6 @@ export function credentialsSetupCommand(opts: {
     `git config --local --add credential.helper '' && ` +
     `git config --local --add credential.helper "store --file=${credsFile}" && ` +
     `printf 'url=%s\\n\\n' "${url}" | git credential reject && ` +
-    `git fetch`
+    `git fetch)`
   );
 }

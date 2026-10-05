@@ -1,6 +1,6 @@
 /*
 Obsidian Native Git Bridge - bundled output.
-Build: 261020.2127529
+Build: 261126.1544759
 */
 "use strict";
 var __defProp = Object.defineProperty;
@@ -31,12 +31,12 @@ __export(main_exports, {
   streamAction: () => streamAction
 });
 module.exports = __toCommonJS(main_exports);
-var import_obsidian16 = require("obsidian");
+var import_obsidian17 = require("obsidian");
 
 // src/constants.ts
 var PLUGIN_ID = "native-git-bridge";
 var PROTOCOL_VERSION = 1;
-var BUILD_STAMP = true ? "261020.2127529" : "dev";
+var BUILD_STAMP = true ? "261126.1544759" : "dev";
 var RUNNER_MIN_VERSION = 12;
 var RUNNER_SHIPPED_VERSION = 18;
 var COMPANION_MIN_VERSION = "0.4.1";
@@ -97,14 +97,14 @@ var LONG_OPERATION_SECONDS = 30;
 var SPARSE_SAFETY_WARNING = "Sparse checkout safety check failed. The excluded directories appear as Git changes. No commit or push was performed.";
 var STORAGE_PREFIX = "ngb:v1";
 var REPO_URL = "https://github.com/maxkalem/obsidian-native-git-bridge";
-function bootstrapCommand(pluginVersion, vaultPath, repoPath) {
+function bootstrapCommand(pluginVersion, vaultPath, repoPath, vaultName) {
   const base = /^\d+\.\d+\.\d+$/.test(pluginVersion) ? `${REPO_URL}/releases/download/${pluginVersion}` : `${REPO_URL}/releases/latest/download`;
   const cmd = `curl -fsSL ${base}/bootstrap.sh | NGB_VERSION=${pluginVersion} bash -s --`;
-  const args = installerArguments(vaultPath, repoPath);
+  const args = installerArguments(vaultPath, repoPath, vaultName);
   return args ? `${cmd} ${args}` : cmd;
 }
-function installerArguments(vaultPath, repoPath) {
-  if (!vaultPath) return "";
+function installerArguments(vaultPath, repoPath, vaultName) {
+  if (!vaultPath) return vaultName ? `--vault-name "${vaultName.replace(/"/g, "")}"` : "";
   if (repoPath && repoPath !== vaultPath) return `"${repoPath}" --vault "${vaultPath}"`;
   return `"${vaultPath}"`;
 }
@@ -169,7 +169,8 @@ var ACTION_MIN_RUNNER = /* @__PURE__ */ new Map([
   ["gitignore-list", 18],
   ["gitignore-add", 18],
   ["gitignore-remove", 18],
-  ["hide-outside-vault", 18]
+  ["hide-outside-vault", 18],
+  ["remote-branches", 18]
 ]);
 var MUTATING_ACTIONS = /* @__PURE__ */ new Set([
   "sparse-reapply",
@@ -1194,12 +1195,13 @@ var CommitMessageModal = class extends import_obsidian3.Modal {
     const note2 = c.createDiv({ cls: "ngb-invalid" });
     const doSubmit = () => {
       const msg = ta.value.trim();
+      const subject = this.opts.subject ?? "Commit message";
       if (msg.length === 0) {
-        note2.setText("Commit message must not be empty.");
+        note2.setText(`${subject} must not be empty.`);
         return;
       }
       if (msg.length > 1e3) {
-        note2.setText("Commit message is longer than 1000 characters.");
+        note2.setText(`${subject} is longer than 1000 characters.`);
         return;
       }
       this.resolved = true;
@@ -1235,6 +1237,13 @@ function promptNewTemplate(app, onSave) {
       if (msg !== null) await onSave(msg);
     }
   ).open();
+}
+function entryPromptModal(app, opts, onDone) {
+  return new CommitMessageModal(app, { ...opts, initial: "" }, async (v) => {
+    if (v === null) return;
+    const trimmed = v.trim();
+    if (trimmed !== "") await onDone(trimmed);
+  });
 }
 var TemplateManagerModal = class extends import_obsidian3.Modal {
   constructor(app, io) {
@@ -1874,7 +1883,7 @@ var NativeGitBridgeSettingTab = class extends import_obsidian4.PluginSettingTab 
           },
           addItem: {
             name: "Add manual path",
-            action: () => this.promptEntry("Add a protected path", "Folder/Subfolder", "Protect", async (v) => {
+            action: () => this.promptEntry("Add a protected path", "Folder/Subfolder", "Protect", "Path", async (v) => {
               const res = validateProtectedPaths([...cur().protectedPaths, v]);
               if (!res.ok) {
                 new import_obsidian4.Notice(`Rejected "${res.offending}": ${res.reason}`);
@@ -1913,6 +1922,7 @@ var NativeGitBridgeSettingTab = class extends import_obsidian4.PluginSettingTab 
               "Hide a path on this device",
               "Folder/Subfolder",
               "Hide",
+              "Path",
               (v) => this.plugin.cmdSparseExclude(v, true).then(() => this.update())
             )
           }
@@ -1943,6 +1953,7 @@ var NativeGitBridgeSettingTab = class extends import_obsidian4.PluginSettingTab 
               "Add to .gitignore",
               "pattern, e.g. /Scratch/ or *.tmp",
               "Add",
+              "Pattern",
               (v) => this.plugin.gitignoreAdd(v).then(() => this.update())
             )
           }
@@ -1980,6 +1991,7 @@ var NativeGitBridgeSettingTab = class extends import_obsidian4.PluginSettingTab 
               "Add to .git/info/exclude",
               "Folder/Subfolder",
               "Exclude",
+              "Path",
               (v) => this.plugin.cmdExcludeChange(v, true).then(() => this.update())
             )
           }
@@ -1993,12 +2005,8 @@ var NativeGitBridgeSettingTab = class extends import_obsidian4.PluginSettingTab 
     };
   }
   /** One-line text prompt for the add rows; `onDone` may be async. */
-  promptEntry(title, placeholder, submitLabel, onDone) {
-    new CommitMessageModal(this.app, { title, placeholder, submitLabel, initial: "" }, async (v) => {
-      if (v === null) return;
-      const trimmed = v.trim();
-      if (trimmed !== "") await onDone(trimmed);
-    }).open();
+  promptEntry(title, placeholder, submitLabel, subject, onDone) {
+    entryPromptModal(this.app, { title, placeholder, submitLabel, subject }, onDone).open();
   }
   // ------------------------------------------------------------------ groups
   menuItems() {
@@ -4198,10 +4206,13 @@ function termuxRepoPath(repoPathHint) {
   if (repo === "" || !repo.startsWith("/")) return null;
   return repo;
 }
+function enterRepo(repo) {
+  return `cd "${repo}" && export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="${repo}"`;
+}
 function identitySetupCommand(repoPathHint) {
   const repo = termuxRepoPath(repoPathHint);
   if (repo === null) return null;
-  return `cd "${repo}" && read -p "user.name: " n && git config --local user.name "$n" && read -p "user.email: " e && git config --local user.email "$e" && git --no-pager config --local --name-only --get-regexp '^user\\.'`;
+  return `(${enterRepo(repo)} && read -p "user.name: " n && git config --local user.name "$n" && read -p "user.email: " e && git config --local user.email "$e" && git --no-pager config --local --name-only --get-regexp '^user\\.')`;
 }
 function safeDirectoryCommand(repoPathHint) {
   const repo = termuxRepoPath(repoPathHint);
@@ -4216,11 +4227,11 @@ var QUOTABLE_HTTPS = /^https:\/\/[A-Za-z0-9._~:/?#[\]@!&'()*+,;=%-]+$/;
 function credentialsSetupCommand(opts) {
   const repo = termuxRepoPath(opts.repoPathHint);
   if (repo === null) return null;
-  const fetch = `cd "${repo}" && git fetch`;
+  const fetch = `(${enterRepo(repo)} && git fetch)`;
   const url = opts.remoteUrl.trim();
   if (!QUOTABLE_HTTPS.test(url) || !PROFILE_ID_RE.test(opts.profileId)) return fetch;
   const credsFile = `$HOME/.config/native-git-bridge/creds/${opts.profileId}`;
-  return `cd "${repo}" && git config --local --unset-all credential.helper; git config --local --add credential.helper '' && git config --local --add credential.helper "store --file=${credsFile}" && printf 'url=%s\\n\\n' "${url}" | git credential reject && git fetch`;
+  return `(${enterRepo(repo)} && git config --local --unset-all credential.helper; git config --local --add credential.helper '' && git config --local --add credential.helper "store --file=${credsFile}" && printf 'url=%s\\n\\n' "${url}" | git credential reject && git fetch)`;
 }
 
 // src/git/cloneRoute.ts
@@ -6665,7 +6676,7 @@ function isValidBranchName(name) {
 }
 
 // src/main.ts
-var import_obsidian17 = require("obsidian");
+var import_obsidian18 = require("obsidian");
 
 // src/ui/OperationLogModal.ts
 var import_obsidian14 = require("obsidian");
@@ -6724,6 +6735,311 @@ var OperationLogModal = class extends import_obsidian14.Modal {
   }
   onClose() {
     this.contentEl.empty();
+  }
+};
+
+// src/ui/SetupWizard.ts
+var import_obsidian15 = require("obsidian");
+
+// src/ops/setupPlan.ts
+var DEFAULT_SETUP_CHOICE = {
+  mode: "clone",
+  url: "",
+  lightweight: false,
+  layout: "vault",
+  above: 1,
+  inside: "",
+  branch: ""
+};
+function setupRoute(choice, paired) {
+  if (choice.layout === "above") return "paste";
+  return paired ? "direct" : "paste";
+}
+function intentFor(choice, vaultName, now) {
+  const intent = {
+    createdAt: now.toISOString(),
+    vault: vaultName,
+    repoAbove: choice.layout === "above" ? choice.above : 0
+  };
+  if (choice.layout === "inside" && choice.inside !== "") intent.repoInVault = choice.inside;
+  if (choice.mode === "clone") {
+    intent.cloneUrl = choice.url;
+    if (choice.branch !== "") intent.branch = choice.branch;
+  } else {
+    intent.create = true;
+  }
+  if (choice.layout === "above") intent.hideOutside = true;
+  return intent;
+}
+function branchQuestion(branches, defaultBranch) {
+  const list = branches.filter((b) => b.trim() !== "");
+  if (list.length <= 1) return { ask: false, branch: list[0] ?? "" };
+  return { ask: true, branch: defaultBranch !== "" && list.includes(defaultBranch) ? defaultBranch : list[0] ?? "" };
+}
+function describeChoice(choice, vaultName) {
+  const lines = [];
+  if (choice.mode === "clone") {
+    lines.push(`Clone ${choice.url}${choice.branch ? ` (branch ${choice.branch})` : ""}${choice.lightweight ? ", lightweight" : ""}.`);
+  } else {
+    lines.push("Create a new, empty repository (branch main).");
+  }
+  switch (choice.layout) {
+    case "vault":
+      lines.push(`The repository is this vault, ${vaultName}.`);
+      break;
+    case "above":
+      lines.push(
+        choice.above === 1 ? `The repository is the folder that contains this vault; ${vaultName} is one folder of it. The rest of the repository is hidden on this device.` : `The repository root is ${choice.above} folders above this vault. The rest of the repository is hidden on this device.`
+      );
+      break;
+    case "inside":
+      lines.push(`The repository is the folder ${choice.inside} inside this vault. Notes outside it stay out of git.`);
+      break;
+  }
+  lines.push(
+    choice.mode === "clone" ? "What this vault already holds is kept and staged, not committed; your first sync commits it." : "What this vault already holds is staged, not committed; your first sync commits it."
+  );
+  return lines;
+}
+function validInsideFolder(raw, configDir) {
+  const folder = raw.trim().replace(/^\/+|\/+$/g, "");
+  if (folder === "") return { ok: false, reason: "Name the folder, relative to the vault root (for example project or Work/project)." };
+  if (folder.startsWith("..") || folder.includes("/../") || folder.endsWith("/..") || folder.includes("\\"))
+    return { ok: false, reason: "The folder has to be inside the vault." };
+  if (folder === configDir || folder.startsWith(`${configDir}/`))
+    return { ok: false, reason: `${configDir} is Obsidian's own folder and cannot be the repository.` };
+  return { ok: true, folder };
+}
+
+// src/ui/SetupWizard.ts
+var SetupWizardModal = class extends import_obsidian15.Modal {
+  constructor(app, ctx) {
+    super(app);
+    this.ctx = ctx;
+    this.choice = { ...DEFAULT_SETUP_CHOICE };
+    this.screen = 1;
+    this.error = "";
+    /** The first screen's title; the later screens retitle the window. */
+    this.title = "Set up git for this vault";
+  }
+  onOpen() {
+    this.modalEl.addClass("ngb-modal", "ngb-setup-wizard");
+    this.render();
+  }
+  onClose() {
+    this.contentEl.empty();
+  }
+  /** For tests: the window's state without a DOM. */
+  state() {
+    return { screen: this.screen, choice: { ...this.choice } };
+  }
+  /** Apply a screen's answer the way its controls do, and move on. Pure of DOM. */
+  answer(partial) {
+    const next = { ...this.choice, ...partial };
+    const problem = this.validate(next, this.screen);
+    if (problem !== null) {
+      this.error = problem;
+      return problem;
+    }
+    this.choice = next;
+    this.error = "";
+    if (this.screen < 3) this.screen = this.screen + 1;
+    return null;
+  }
+  back() {
+    if (this.screen > 1) this.screen = this.screen - 1;
+    this.error = "";
+  }
+  validate(c, screen) {
+    if (screen === 1 && c.mode === "clone") {
+      const v = validateRemoteUrl(c.url);
+      if (!v.ok) return v.reason ?? "That URL cannot be used.";
+      c.url = v.url;
+    }
+    if (screen === 2 && c.layout === "inside") {
+      const f = validInsideFolder(c.inside, this.ctx.configDir);
+      if (!f.ok) return f.reason;
+      c.inside = f.folder;
+    }
+    if (screen === 2 && c.layout === "above" && (!Number.isInteger(c.above) || c.above < 1 || c.above > 8)) {
+      return "How many folders up: 1 is the folder that contains this vault, at most 8.";
+    }
+    return null;
+  }
+  render() {
+    const c = this.contentEl;
+    c.empty();
+    switch (this.screen) {
+      case 1:
+        this.renderMode(c);
+        break;
+      case 2:
+        this.renderLayout(c);
+        break;
+      case 3:
+        this.renderReady(c);
+        break;
+    }
+    if (this.error !== "") c.createDiv({ cls: "ngb-status-error ngb-setup-error", text: this.error });
+  }
+  pick(c, current, options, onPick) {
+    const list = c.createDiv({ cls: "ngb-setup-options" });
+    for (const o of options) {
+      const row = list.createDiv({ cls: `ngb-setup-option${o.value === current ? " is-selected" : ""}` });
+      row.setAttribute("role", "button");
+      row.createDiv({ cls: "ngb-setup-option-label", text: o.label });
+      row.createDiv({ cls: "ngb-setup-option-desc", text: o.desc });
+      row.addEventListener("click", () => {
+        onPick(o.value);
+        this.error = "";
+        this.render();
+      });
+    }
+  }
+  renderMode(c) {
+    this.titleEl.setText(this.title);
+    c.createDiv({ cls: "ngb-setup-lead", text: "Where are your notes?" });
+    this.pick(
+      c,
+      this.choice.mode,
+      [
+        {
+          value: "clone",
+          label: "Clone",
+          desc: "They are already in a git repository (GitHub, Codeberg, your own server). Download it into this vault."
+        },
+        {
+          value: "create",
+          label: "Create",
+          desc: "Nowhere yet. Start a new repository here; a remote can be added later."
+        }
+      ],
+      (v) => {
+        this.choice.mode = v;
+      }
+    );
+    if (this.choice.mode === "clone") {
+      new import_obsidian15.Setting(c).setName("Repository URL").setDesc("https://\u2026, ssh://\u2026, git@host:owner/repo.git. Never a password: credentials stay in Termux.").addText((t) => {
+        t.setPlaceholder("https://github.com/you/vault.git");
+        t.setValue(this.choice.url);
+        t.onChange((v) => {
+          this.choice.url = v.trim();
+        });
+        t.inputEl.addClass("ngb-setup-url");
+      });
+      new import_obsidian15.Setting(c).setName("Lightweight clone").setDesc("File content is downloaded when something needs it. Less storage, needs the network for old versions.").addToggle((t) => {
+        t.setValue(this.choice.lightweight);
+        t.onChange((v) => {
+          this.choice.lightweight = v;
+        });
+      });
+    }
+    this.navigation(c, { next: this.choice.mode === "clone" ? "Next: where is the repository?" : "Next: where is the repository?" });
+  }
+  renderLayout(c) {
+    this.titleEl.setText("Where is the repository?");
+    this.pick(
+      c,
+      this.choice.layout,
+      [
+        {
+          value: "vault",
+          label: "This whole vault",
+          desc: `The usual case: ${this.ctx.vaultName} is the repository.`
+        },
+        {
+          value: "above",
+          label: "This vault is one folder of a bigger repository",
+          desc: "For example a documentation folder in a code repository. The repository root is the folder that contains this vault; the rest of it is hidden on this device."
+        },
+        {
+          value: "inside",
+          label: "Only one folder of this vault",
+          desc: "The repository is a folder inside the vault; notes outside it stay out of git."
+        }
+      ],
+      (v) => {
+        this.choice.layout = v;
+      }
+    );
+    if (this.choice.layout === "above") {
+      new import_obsidian15.Setting(c).setName("Folders up").setDesc("1 = the folder that contains this vault, 2 = the one above that.").addText((t) => {
+        t.setValue(String(this.choice.above));
+        t.inputEl.type = "number";
+        t.inputEl.min = "1";
+        t.inputEl.max = "8";
+        t.onChange((v) => {
+          this.choice.above = parseInt(v, 10);
+        });
+      });
+    }
+    if (this.choice.layout === "inside") {
+      new import_obsidian15.Setting(c).setName("Folder").setDesc("Relative to the vault root, for example project or Work/project. Created if it does not exist.").addText((t) => {
+        t.setPlaceholder("project");
+        t.setValue(this.choice.inside);
+        t.onChange((v) => {
+          this.choice.inside = v;
+        });
+      });
+    }
+    this.navigation(c, { next: "Next: ready", back: true });
+  }
+  renderReady(c) {
+    this.titleEl.setText("Ready");
+    const sec = c.createDiv({ cls: "ngb-section" });
+    for (const line of describeChoice(this.choice, this.ctx.vaultName)) sec.createDiv({ text: line });
+    const route = setupRoute(this.choice, this.ctx.paired);
+    const how = c.createDiv({ cls: "ngb-setup-lead" });
+    if (route === "paste") {
+      how.setText(
+        this.choice.layout === "above" ? "This layout is set up from Termux: one pasted command installs or updates the runner, shows both folders for you to confirm, pairs, and does the rest. No git knowledge needed." : "Termux is not paired with this vault yet. One pasted command installs or updates the runner, pairs this vault, and does the rest. If this phone already has the runner, pairing directly also works."
+      );
+    } else {
+      how.setText(
+        this.choice.mode === "clone" ? "The clone runs through Termux in the background; if the repository has several branches, you choose one first." : "The repository is created through Termux in the background."
+      );
+    }
+    const btns = c.createDiv({ cls: "ngb-buttons ngb-action-buttons" });
+    const main = btns.createEl("button", {
+      cls: "mod-cta",
+      text: route === "paste" ? "Copy command & open Termux" : this.choice.mode === "clone" ? "Clone" : "Create"
+    });
+    main.addEventListener("click", () => {
+      this.close();
+      this.ctx.onDone(this.choice, route);
+    });
+    if (route === "paste" && this.choice.layout !== "above") {
+      const direct = btns.createEl("button", { text: "Termux is set up already: pair and continue" });
+      direct.addEventListener("click", () => {
+        this.close();
+        this.ctx.onDone(this.choice, "direct");
+      });
+    }
+    this.navigation(c, { back: true, advanced: true });
+  }
+  navigation(c, opts) {
+    const nav = c.createDiv({ cls: "ngb-buttons ngb-setup-nav" });
+    if (opts.back) {
+      const b = nav.createEl("button", { text: "Back" });
+      b.addEventListener("click", () => {
+        this.back();
+        this.render();
+      });
+    }
+    if (opts.next !== void 0) {
+      const n = nav.createEl("button", { cls: "mod-cta", text: opts.next });
+      n.addEventListener("click", () => {
+        this.answer({});
+        this.render();
+      });
+    }
+    if (opts.advanced) {
+      const a = nav.createEl("button", { text: "Advanced\u2026" });
+      a.addEventListener("click", () => {
+        this.close();
+        this.ctx.onAdvanced();
+      });
+    }
   }
 };
 
@@ -6929,10 +7245,10 @@ function proposeRename(path, taken) {
 }
 
 // src/ui/RunnerOutputView.ts
-var import_obsidian15 = require("obsidian");
+var import_obsidian16 = require("obsidian");
 var NGB_OUTPUT_VIEW = "native-git-bridge-output";
 var NGB_OUTPUT_ICON = "terminal";
-var RunnerOutputView = class extends import_obsidian15.ItemView {
+var RunnerOutputView = class extends import_obsidian16.ItemView {
   constructor(leaf, actions) {
     super(leaf);
     this.actions = actions;
@@ -7010,13 +7326,13 @@ Retrying every second.`
     const body = c.createDiv({ cls: "ngb-sv-body" });
     this.panelBodyEl = body;
     const footBar = c.createDiv({ cls: "ngb-sv-footbar" });
-    const mobile = import_obsidian15.Platform.isPhone;
+    const mobile = import_obsidian16.Platform.isPhone;
     const bar = (mobile ? footBar : headEl).createDiv({ cls: "ngb-sv-toolbar" });
     this.tabBtns.clear();
     const tabBtn = (tab, icon, label2) => {
       const b = bar.createEl("button", { cls: "clickable-icon ngb-sv-icon ngb-out-tab" });
       b.setAttribute("aria-label", label2);
-      (0, import_obsidian15.setIcon)(b, icon);
+      (0, import_obsidian16.setIcon)(b, icon);
       b.addEventListener("click", () => this.setTab(tab));
       this.tabBtns.set(tab, b);
     };
@@ -7027,7 +7343,7 @@ Retrying every second.`
     bar.createDiv({ cls: "ngb-out-tab-sep" });
     const wrapBtn = bar.createEl("button", { cls: "clickable-icon ngb-sv-icon" });
     wrapBtn.setAttribute("aria-label", "Wrap long lines");
-    (0, import_obsidian15.setIcon)(wrapBtn, "wrap-text");
+    (0, import_obsidian16.setIcon)(wrapBtn, "wrap-text");
     wrapBtn.addEventListener("click", () => {
       void (async () => {
         try {
@@ -7040,7 +7356,7 @@ Retrying every second.`
     this.wrapBtn = wrapBtn;
     const refreshBtn = bar.createEl("button", { cls: "clickable-icon ngb-sv-icon" });
     refreshBtn.setAttribute("aria-label", "Read the output again now");
-    (0, import_obsidian15.setIcon)(refreshBtn, "refresh-cw");
+    (0, import_obsidian16.setIcon)(refreshBtn, "refresh-cw");
     refreshBtn.addEventListener("click", () => void this.tick());
     this.refreshBtn = refreshBtn;
     const strip2 = headEl.createDiv({ cls: "ngb-sv-strip" });
@@ -7049,18 +7365,18 @@ Retrying every second.`
       cls: "clickable-icon ngb-sv-icon ngb-sv-icon-warn ngb-sv-cancel-slot"
     });
     cancel.setAttribute("aria-label", "Cancel current operation");
-    (0, import_obsidian15.setIcon)(cancel, "x");
+    (0, import_obsidian16.setIcon)(cancel, "x");
     cancel.addEventListener("click", () => this.actions.cancel());
     this.cancelBtn = cancel;
     this.headlineEl = stripLeft.createSpan({ cls: "ngb-sv-progress-text" });
     const stripRight = strip2.createDiv({ cls: "ngb-sv-strip-right" });
     const histBtn = stripRight.createEl("button", { cls: "clickable-icon ngb-sv-icon" });
     histBtn.setAttribute("aria-label", "Repository history");
-    (0, import_obsidian15.setIcon)(histBtn, "history");
+    (0, import_obsidian16.setIcon)(histBtn, "history");
     histBtn.addEventListener("click", () => this.actions.openHistoryPanel());
     const statusBtn = stripRight.createEl("button", { cls: "clickable-icon ngb-sv-icon" });
     statusBtn.setAttribute("aria-label", "Git panel");
-    (0, import_obsidian15.setIcon)(statusBtn, "git-branch");
+    (0, import_obsidian16.setIcon)(statusBtn, "git-branch");
     statusBtn.addEventListener("click", () => this.actions.openStatusPanel());
     this.streamBox = body.createEl("pre", { cls: "ngb-out-stream" });
     this.streamEl = this.streamBox.createEl("code");
@@ -7227,7 +7543,7 @@ var MARKER_KEY = "active-op";
 var REPAIR_JOB_KEY = "repair-job";
 var LAST_SYNC_KEY = "last-sync";
 var RECENT_COMMIT_MESSAGES_KEY = "recent-commit-messages";
-var NativeGitBridgePlugin = class extends import_obsidian16.Plugin {
+var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
   constructor() {
     super(...arguments);
     this.sharedPrefs = { ...DEFAULT_SHARED_PREFS };
@@ -7455,13 +7771,13 @@ var NativeGitBridgePlugin = class extends import_obsidian16.Plugin {
         openOutput: () => void this.openOutputPanel(),
         showChangeWords: () => this.sharedPrefs.showChangeWords,
         fileMenu: (p, group, pos) => {
-          const menu = new import_obsidian16.Menu();
+          const menu = new import_obsidian17.Menu();
           this.buildGitMenu(menu, p, group);
           menu.showAtPosition(pos);
         },
         groupAction: (group, kind) => this.groupAction(group, kind),
         groupMenu: (group, pos) => {
-          const menu = new import_obsidian16.Menu();
+          const menu = new import_obsidian17.Menu();
           this.buildGroupMenu(menu, group);
           menu.showAtPosition(pos);
         }
@@ -7477,7 +7793,7 @@ var NativeGitBridgePlugin = class extends import_obsidian16.Plugin {
         // (restore, view as of the commit, diff, history, copy) — the same
         // answers the file-history panel gives for the same file.
         fileMenu: (file, entry2, pos) => {
-          const menu = new import_obsidian16.Menu();
+          const menu = new import_obsidian17.Menu();
           this.addMenuEntries(menu, {
             kind: "file-at-commit",
             path: file.path,
@@ -7623,7 +7939,7 @@ var NativeGitBridgePlugin = class extends import_obsidian16.Plugin {
    * panel, so the two can never drift apart.
    */
   buildGitMenu(menu, path, known, kind = "file") {
-    if (!import_obsidian16.Platform.isAndroidApp) return;
+    if (!import_obsidian17.Platform.isAndroidApp) return;
     if (!this.deviceSettings.enabledOnThisDevice) return;
     const v = validateRepoRelativePath(path);
     if (!v.ok) return;
@@ -7730,17 +8046,17 @@ var NativeGitBridgePlugin = class extends import_obsidian16.Plugin {
           const url = remoteFileUrl(this.lastRemoteUrl, scope.path, scope.hash);
           if (url !== null) {
             void navigator.clipboard.writeText(url);
-            new import_obsidian16.Notice("Remote link copied.");
+            new import_obsidian17.Notice("Remote link copied.");
           }
           return;
         }
         case "copy-path":
           void navigator.clipboard.writeText(scope.path);
-          new import_obsidian16.Notice("Path copied.");
+          new import_obsidian17.Notice("Path copied.");
           return;
         case "copy-path-absolute":
           void navigator.clipboard.writeText(this.absolutePathOf(scope.path) ?? scope.path);
-          new import_obsidian16.Notice("Absolute path copied.");
+          new import_obsidian17.Notice("Absolute path copied.");
           return;
         default:
           return;
@@ -7778,17 +8094,17 @@ var NativeGitBridgePlugin = class extends import_obsidian16.Plugin {
         return;
       case "open-external": {
         const inVault = this.vaultPathOf(path);
-        if (inVault === null) new import_obsidian16.Notice(this.outsideVaultMessage(path));
+        if (inVault === null) new import_obsidian17.Notice(this.outsideVaultMessage(path));
         else this.openWithDefaultApp(inVault);
         return;
       }
       case "copy-path":
         void navigator.clipboard.writeText(path);
-        new import_obsidian16.Notice("Path copied.");
+        new import_obsidian17.Notice("Path copied.");
         return;
       case "copy-path-absolute":
         void navigator.clipboard.writeText(this.absolutePathOf(path) ?? path);
-        new import_obsidian16.Notice("Absolute path copied.");
+        new import_obsidian17.Notice("Absolute path copied.");
         return;
       case "abort-merge":
         void this.cmdAbortMerge();
@@ -7890,7 +8206,7 @@ var NativeGitBridgePlugin = class extends import_obsidian16.Plugin {
       const inRepo = paths.map(counts);
       if (inRepo.every((p) => p === null)) return;
       this.editCount++;
-      if (f instanceof import_obsidian17.TFolder) return;
+      if (f instanceof import_obsidian18.TFolder) return;
       const eligible = inRepo.map((p) => p !== null && !this.ignoredByRules(p));
       let guess = event;
       if (event.kind === "rename") {
@@ -8035,7 +8351,7 @@ var NativeGitBridgePlugin = class extends import_obsidian16.Plugin {
   notify(message) {
     const mode = this.deviceSettings.notificationMode;
     this.log.add("info", "notify", message);
-    if (mode === "notice") new import_obsidian16.Notice(message);
+    if (mode === "notice") new import_obsidian17.Notice(message);
     else if (mode === "status-only") {
       this.progressText = message;
       this.updateProgressInView(message);
@@ -8090,7 +8406,7 @@ var NativeGitBridgePlugin = class extends import_obsidian16.Plugin {
     await this.tryImportPairing();
     await this.reconcileAfterRestart();
     this.offerInterruptedRepair();
-    if (import_obsidian16.Platform.isAndroidApp && !this.deviceSettings.authToken && !this.store.getValue("setup-guide-shown")) {
+    if (import_obsidian17.Platform.isAndroidApp && !this.deviceSettings.authToken && !this.store.getValue("setup-guide-shown")) {
       this.store.setValue("setup-guide-shown", "1");
       this.openSetupGuide("First run: this device is not set up yet.");
     }
@@ -8141,7 +8457,7 @@ var NativeGitBridgePlugin = class extends import_obsidian16.Plugin {
     return disabled !== "true";
   }
   warnIfObsidianGitEnabledOnAndroid() {
-    if (!import_obsidian16.Platform.isAndroidApp) return;
+    if (!import_obsidian17.Platform.isAndroidApp) return;
     if (this.deviceSettings.suppressObsidianGitWarning) return;
     if (!this.isObsidianGitActiveOnDevice()) return;
     this.log.add("warn", "compat", "obsidian-git ACTIVE on this Android device alongside Native Git Bridge.");
@@ -8261,9 +8577,9 @@ var NativeGitBridgePlugin = class extends import_obsidian16.Plugin {
    * the installer's alone, where the user types both paths at a terminal.
    */
   async cmdPairThisVault(opts = {}) {
-    if (!import_obsidian16.Platform.isAndroidApp) {
-      new import_obsidian16.Notice("Native Git Bridge works on Android only (it delegates git to Termux).");
-      return;
+    if (!import_obsidian17.Platform.isAndroidApp) {
+      new import_obsidian17.Notice("Native Git Bridge works on Android only (it delegates git to Termux).");
+      return false;
     }
     const adapter = this.app.vault.adapter;
     const root = new RuntimePaths(this.app.vault.configDir).root;
@@ -8274,7 +8590,7 @@ var NativeGitBridgePlugin = class extends import_obsidian16.Plugin {
       const choice = this.checkRepoFolderChoice(opts.repoInVault);
       if (!choice.ok) {
         new ResultModal(this.app, "That folder cannot be the repository", [choice.reason], { isError: true }).open();
-        return;
+        return false;
       }
       repoInVault = choice.offset;
     }
@@ -8287,7 +8603,7 @@ var NativeGitBridgePlugin = class extends import_obsidian16.Plugin {
       new ResultModal(this.app, "Pairing failed", [`The repository folder could not be prepared: ${String(e)}`], {
         isError: true
       }).open();
-      return;
+      return false;
     }
     try {
       await this.client.ensureRuntimeDirs();
@@ -8308,11 +8624,11 @@ var NativeGitBridgePlugin = class extends import_obsidian16.Plugin {
       new ResultModal(this.app, "Pairing failed", [`The pairing request could not be written: ${String(e)}`], {
         isError: true
       }).open();
-      return;
+      return false;
     }
     this.log.add("info", "pairing", "Pairing request written; asking Termux to pick it up.");
     this.makeTransport().trigger(`r-${(/* @__PURE__ */ new Date()).toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z")}-pair`);
-    new import_obsidian16.Notice("Asked Termux to pair this vault\u2026");
+    new import_obsidian17.Notice("Asked Termux to pair this vault\u2026");
     const deadline = Date.now() + this.pairingWaitMs;
     for (; ; ) {
       await new Promise((r) => window.setTimeout(r, this.pairingPollMs));
@@ -8323,11 +8639,13 @@ var NativeGitBridgePlugin = class extends import_obsidian16.Plugin {
             if (await adapter.exists(claimPath)) await adapter.remove(claimPath);
           } catch {
           }
-          new ResultModal(this.app, "This vault is paired", [
-            `Profile: ${this.deviceSettings.profileId || "(unnamed)"}`,
-            "Termux answered with a token of its own for this vault. Other vaults keep their own profiles and tokens."
-          ]).open();
-          return;
+          if (!opts.quiet) {
+            new ResultModal(this.app, "This vault is paired", [
+              `Profile: ${this.deviceSettings.profileId || "(unnamed)"}`,
+              "Termux answered with a token of its own for this vault. Other vaults keep their own profiles and tokens."
+            ]).open();
+          }
+          return true;
         }
       }
       if (Date.now() >= deadline) break;
@@ -8351,6 +8669,7 @@ var NativeGitBridgePlugin = class extends import_obsidian16.Plugin {
         ]
       }
     ).open();
+    return false;
   }
   /**
    * Repositories set aside by a re-clone, read from the manifests the runner
@@ -8607,51 +8926,145 @@ var NativeGitBridgePlugin = class extends import_obsidian16.Plugin {
    * carries a password, because the validator refuses one.
    */
   async writeSetupIntent(repoAbove, cloneUrl = "", hideOutside = false) {
+    await this.writeIntentFile({
+      createdAt: (/* @__PURE__ */ new Date()).toISOString(),
+      vault: this.app.vault.getName(),
+      repoAbove,
+      ...cloneUrl ? { cloneUrl } : {},
+      ...hideOutside ? { hideOutside: true } : {}
+    });
+  }
+  /** Write the intent in the selected vault before showing the installer command. */
+  async writeIntentFile(intent) {
     const root = new RuntimePaths(this.app.vault.configDir).root;
-    this.setupIntentAbove = repoAbove;
+    this.setupIntentAbove = intent.repoAbove;
     try {
       await this.client.ensureRuntimeDirs();
-      await this.app.vault.adapter.write(
-        `${root}/${SETUP_FILE}`,
-        JSON.stringify(
-          {
-            createdAt: (/* @__PURE__ */ new Date()).toISOString(),
-            vault: this.app.vault.getName(),
-            repoAbove,
-            ...cloneUrl ? { cloneUrl } : {},
-            ...hideOutside ? { hideOutside: true } : {}
-          },
-          null,
-          2
-        )
-      );
+      await this.app.vault.adapter.write(`${root}/${SETUP_FILE}`, JSON.stringify(intent, null, 2));
     } catch (e) {
       new ResultModal(this.app, "Could not prepare the pairing", [String(e)], { isError: true }).open();
+      return false;
+    }
+    const what = intent.cloneUrl ? `clone ${redactRemoteUrl(intent.cloneUrl)}${intent.branch ? ` (${intent.branch})` : ""}` : intent.create ? "create a repository" : "pair only";
+    const where = intent.repoAbove > 0 ? `the repository is ${intent.repoAbove} folder(s) above this vault` : intent.repoInVault ? `the repository is ${intent.repoInVault}/ inside this vault` : "the vault is the repository";
+    this.log.add("info", "pairing", `Setup intent written: ${where}, ${what}${intent.hideOutside ? ", hide the rest" : ""}; the installer will do it.`);
+    const lines = [
+      "Copy the install command and paste it into Termux. It installs or updates the runner, finds this vault, shows the repository folder and the vault folder, and asks you to confirm them.",
+      intent.cloneUrl ? "It then clones the remote right there: answer the username and password prompt if one appears, and pick a branch if the repository has several. What this vault already holds is kept and staged, not committed." : intent.create ? "It then creates the repository. What this vault already holds is staged, not committed; your first sync commits it." : "When it finishes, come back here: the pairing is imported by itself, and Set up offers Clone or Create."
+    ];
+    const actions = [
+      {
+        label: "Copy command & open Termux",
+        cta: true,
+        keepOpen: true,
+        onClick: () => this.copyCommandAndOpenTermux()
+      }
+    ];
+    if (this.installCommandLocal() !== null) {
+      actions.push({
+        label: "Copy offline command",
+        keepOpen: true,
+        onClick: () => this.copyLocalCommandAndOpenTermux()
+      });
+    }
+    new ResultModal(this.app, "One paste in Termux", lines, { actions }).open();
+    return true;
+  }
+  /**
+   * The paste route saves the setup intent for Termux. Direct setup can pair the
+   * vault immediately.
+   */
+  async runSetupChoice(choice, route) {
+    if (route === "paste") {
+      await this.writeIntentFile(intentFor(choice, this.app.vault.getName(), /* @__PURE__ */ new Date()));
       return;
     }
-    this.log.add(
-      "info",
-      "pairing",
-      `Setup intent written: the repository is ${repoAbove} folder(s) above this vault${cloneUrl ? `, clone ${redactRemoteUrl(cloneUrl)}` : ""}${hideOutside ? ", hide the rest" : ""}; the installer will do it.`
-    );
+    if (this.deviceSettings.authToken === "") {
+      const paired = await this.cmdPairThisVault({
+        ...choice.layout === "inside" ? { repoInVault: choice.inside } : {},
+        quiet: true
+      });
+      if (!paired) return;
+    }
+    if (choice.mode === "create") {
+      await this.runInitDirect();
+      return;
+    }
+    const branch = await this.chooseBranch(choice.url);
+    if (branch === null) return;
+    await this.runClone(choice.url, false, choice.lightweight ? "blob:none" : void 0, branch);
+  }
+  /**
+   * Ask only when several branches are available. An omitted branch follows the
+   * remote default. Null means cancellation.
+   */
+  async chooseBranch(url) {
+    const needs = ACTION_MIN_RUNNER.get("remote-branches") ?? 0;
+    if (this.lastRunnerVersion > 0 && this.lastRunnerVersion < needs) return "";
+    const result = await this.runOperation("remote-branches", { url });
+    if (!result?.ok) return "";
+    const branches = (result.data?.branches ?? "").split("\n").filter((b) => b.trim() !== "");
+    const q = branchQuestion(branches, result.data?.defaultBranch ?? "");
+    if (!q.ask) return "";
+    return new Promise((resolve) => {
+      let answered = false;
+      new ResultModal(
+        this.app,
+        "Which branch should this vault follow?",
+        [`The repository has ${branches.length} branches. The one marked (default) is what the remote itself points at.`],
+        {
+          actions: branches.map((b) => ({
+            label: b === q.branch ? `${b} (default)` : b,
+            cta: b === q.branch,
+            onClick: () => {
+              answered = true;
+              resolve(b);
+            }
+          })),
+          onDismiss: () => {
+            if (!answered) resolve(null);
+          }
+        }
+      ).open();
+    });
+  }
+  /** Create the repository on `main`, the vault's files staged and nothing committed. */
+  async runInitDirect() {
+    const result = await this.runOperation("init-repo", {
+      branch: "main",
+      initialCommit: false,
+      stageExisting: true,
+      protectedPaths: this.effectiveProtectedPaths()
+    });
+    if (!result) return;
+    if (!result.ok) return this.renderMutationError("Native Git: create failed", result);
+    this.absorbStatusData(result.data ?? {});
+    const staged = this.lastStatus?.status.staged.length ?? 0;
     new ResultModal(
       this.app,
-      "One paste in Termux",
+      "Repository created",
       [
-        "Copy the install command and paste it into Termux. It installs the runner, finds this vault, shows the repository folder and the vault folder, and asks you to confirm them.",
-        cloneUrl ? "It then clones the remote right there \u2014 answer the username and password prompt if one appears \u2014 and comes back to you with everything paired." : "When it finishes, come back here: the pairing is imported by itself, and Set up repository offers Create or Clone."
+        `Branch: ${result.data?.branch ?? "main"}`,
+        result.data?.stagedExisting === "true" ? `${staged} file${staged === 1 ? "" : "s"} the vault already held ${staged === 1 ? "is" : "are"} staged, not committed. Sync commits them when you choose.` : "Nothing is committed yet.",
+        "Next: add a remote, then sync."
       ],
       {
         actions: [
-          {
-            label: "Copy command & open Termux",
-            cta: true,
-            keepOpen: true,
-            onClick: () => this.copyCommandAndOpenTermux()
-          }
+          { label: "Add a remote", cta: true, keepOpen: true, onClick: () => this.promptSetRemote() },
+          ...this.hideOutsideAction()
         ]
       }
     ).open();
+  }
+  /** The first-run window: Clone or Create, where the repository is, one action. */
+  openSetupWizard() {
+    new SetupWizardModal(this.app, {
+      vaultName: this.app.vault.getName(),
+      configDir: this.app.vault.configDir,
+      paired: this.deviceSettings.authToken !== "",
+      onDone: (choice, route) => void this.runSetupChoice(choice, route),
+      onAdvanced: () => void this.cmdSetupRepositoryAdvanced()
+    }).open();
   }
   /**
    * Hide, on this device, everything at the repository's top level that does
@@ -8663,7 +9076,7 @@ var NativeGitBridgePlugin = class extends import_obsidian16.Plugin {
    */
   async cmdHideOutsideVault() {
     if (this.rootOffset.kind !== "vault-in-repo") {
-      new import_obsidian16.Notice("This vault is not a folder inside a larger repository, so there is nothing outside it to hide.");
+      new import_obsidian17.Notice("This vault is not a folder inside a larger repository, so there is nothing outside it to hide.");
       return;
     }
     const top = this.rootOffset.offset.split("/")[0] ?? this.rootOffset.offset;
@@ -8816,10 +9229,18 @@ var NativeGitBridgePlugin = class extends import_obsidian16.Plugin {
    * action each, decided from what this vault actually is right now.
    */
   async cmdSetupRepository() {
-    if (!import_obsidian16.Platform.isAndroidApp) {
-      new import_obsidian16.Notice("Native Git Bridge works on Android only (it delegates git to Termux).");
+    if (!import_obsidian17.Platform.isAndroidApp) {
+      new import_obsidian17.Notice("Native Git Bridge works on Android only (it delegates git to Termux).");
       return;
     }
+    if (this.deviceSettings.authToken === "" || !await this.vaultHasRepository()) {
+      this.openSetupWizard();
+      return;
+    }
+    await this.cmdSetupRepositoryAdvanced();
+  }
+  /** The window with every route on it; what Set up was before the wizard. */
+  async cmdSetupRepositoryAdvanced() {
     const s = this.deviceSettings;
     const hasRepo = await this.vaultHasRepository();
     const paired = s.authToken !== "";
@@ -8885,8 +9306,8 @@ var NativeGitBridgePlugin = class extends import_obsidian16.Plugin {
    * a runner, and the guided setup is the only place that can fix that.
    */
   async setupPrecondition() {
-    if (!import_obsidian16.Platform.isAndroidApp) {
-      new import_obsidian16.Notice("Native Git Bridge works on Android only (it delegates git to Termux).");
+    if (!import_obsidian17.Platform.isAndroidApp) {
+      new import_obsidian17.Notice("Native Git Bridge works on Android only (it delegates git to Termux).");
       return false;
     }
     if (this.deviceSettings.authToken === "") {
@@ -9187,25 +9608,60 @@ var NativeGitBridgePlugin = class extends import_obsidian16.Plugin {
     }
     new ResultModal(this.app, "Repository content taken over", lines.filter((l) => l !== "")).open();
   }
-  async runClone(url, replaceExisting = false, filter) {
-    const args = { url };
+  async runClone(url, replaceExisting = false, filter, branch = "") {
+    const args = { url, stageExisting: true, protectedPaths: this.effectiveProtectedPaths() };
     if (replaceExisting) args.replaceExisting = true;
     if (filter !== void 0) args.filter = filter;
+    if (branch !== "") args.branch = branch;
     const route = cloneRoute({
       url,
       replaceExisting,
       credsConfigured: this.lastStatus?.credsConfigured ?? null
     });
     if (route === "termux") return this.runCloneViaTermux(args);
+    await this.sendClone(args);
+  }
+  /** One clone round trip and its three answers: done, needs the terminal, or unfinished from before. */
+  async sendClone(args) {
     const result = await this.runOperation("clone-into-vault", args);
     if (!result) return;
     if (!result.ok) {
+      if (result.error?.code === "CLONE_UNFINISHED") return this.offerCloneResume(args, result);
       if (needsTermuxCredentials(result.error?.stderr, result.error?.stdout)) {
         return this.offerCloneViaTermux(args, result);
       }
       return this.renderMutationError("Native Git: clone failed", result);
     }
     this.reportCloneOutcome(result);
+  }
+  /**
+   * A previous download may have been interrupted. Reuse what Git can recover
+   * without promising a resumable transfer.
+   */
+  offerCloneResume(args, result) {
+    const kb = parseInt(result.data?.unfinishedKb ?? "0", 10);
+    const have = Number.isFinite(kb) && kb > 0 ? `${formatSize(kb)} already downloaded` : "a download already started";
+    new ResultModal(
+      this.app,
+      "An earlier download was interrupted",
+      [
+        `There is ${have} for ${redactRemoteUrl(String(args.url))}.`,
+        "Continue keeps what arrived complete and downloads the rest. Start over discards it and downloads everything again."
+      ],
+      {
+        actions: [
+          {
+            label: "Continue the download",
+            cta: true,
+            onClick: () => void this.sendClone({ ...args, resume: true, fresh: void 0 })
+          },
+          {
+            label: "Start over",
+            onClick: () => void this.sendClone({ ...args, fresh: true, resume: void 0 })
+          }
+        ]
+      }
+    ).open();
   }
   /**
    * The manual route: the DOWNLOAD half is a plain `git clone` command the
@@ -9252,13 +9708,13 @@ var NativeGitBridgePlugin = class extends import_obsidian16.Plugin {
       depth: typeof args.depth === "number" ? args.depth : void 0
     });
     if (cmd === null) {
-      new import_obsidian16.Notice(
+      new import_obsidian17.Notice(
         "Set the repository path in settings first \u2014 the clone command addresses the vault by its absolute path in Termux."
       );
       return;
     }
     void navigator.clipboard.writeText(cmd);
-    new import_obsidian16.Notice("Clone command copied - long-press in Termux to paste, then Enter.");
+    new import_obsidian17.Notice("Clone command copied - long-press in Termux to paste, then Enter.");
     new ResultModal(
       this.app,
       "Clone in Termux, then continue here",
@@ -9294,15 +9750,7 @@ var NativeGitBridgePlugin = class extends import_obsidian16.Plugin {
    * as an ordinary failure whose message says what to do.
    */
   async finishManualClone(args) {
-    const result = await this.runOperation("clone-into-vault", args);
-    if (!result) return;
-    if (!result.ok) {
-      if (needsTermuxCredentials(result.error?.stderr, result.error?.stdout)) {
-        return this.offerCloneViaTermux(args, result);
-      }
-      return this.renderMutationError("Native Git: clone failed", result);
-    }
-    this.reportCloneOutcome(result);
+    await this.sendClone(args);
   }
   /**
    * A companion-route clone failed because git wanted credentials it had no
@@ -9346,7 +9794,14 @@ var NativeGitBridgePlugin = class extends import_obsidian16.Plugin {
         ...collisions.slice(0, 10),
         collisions.length > 10 ? `\u2026and ${collisions.length - 10} more` : "",
         "",
-        "Open each one to see the difference, then commit to keep yours or discard to take the repository's version. Files that exist only here were left alone and are simply untracked."
+        result.data?.stagedExisting === "true" ? "Open each one to see the difference, then keep yours (they are staged) or discard to take the repository's version." : "Open each one to see the difference, then commit to keep yours or discard to take the repository's version. Files that exist only here were left alone and are simply untracked."
+      );
+    }
+    if (result.data?.stagedExisting === "true") {
+      const staged = this.lastStatus?.status.staged.length ?? 0;
+      lines.push(
+        "",
+        staged > 0 ? `What this vault already held is staged, not committed: ${staged} file${staged === 1 ? "" : "s"}. Sync commits ${staged === 1 ? "it" : "them"} when you choose.` : "This vault held nothing of its own; there is nothing to commit."
       );
     }
     if (result.data?.previousGit) {
@@ -9465,7 +9920,7 @@ var NativeGitBridgePlugin = class extends import_obsidian16.Plugin {
     this.store.reset();
     this.deviceSettings = this.store.read();
     this.refreshStatusBarIdle();
-    new import_obsidian16.Notice("Native Git Bridge: device-local settings reset.");
+    new import_obsidian17.Notice("Native Git Bridge: device-local settings reset.");
   }
   refreshStatusBarIdle() {
     if (!this.statusBar) return;
@@ -9554,11 +10009,11 @@ var NativeGitBridgePlugin = class extends import_obsidian16.Plugin {
   async runOperation(action, args = {}, fromRepairJob = false) {
     const s = this.deviceSettings;
     if (this.repairJobStep !== null && !fromRepairJob) {
-      new import_obsidian16.Notice(`A repair is running (${this.repairJobStep}). Wait for it to finish.`);
+      new import_obsidian17.Notice(`A repair is running (${this.repairJobStep}). Wait for it to finish.`);
       return null;
     }
-    if (!import_obsidian16.Platform.isAndroidApp) {
-      new import_obsidian16.Notice(
+    if (!import_obsidian17.Platform.isAndroidApp) {
+      new import_obsidian17.Notice(
         "Native Git Bridge works on Android only (it delegates git to Termux). On desktop, use git directly or the obsidian-git plugin."
       );
       return null;
@@ -9609,11 +10064,11 @@ var NativeGitBridgePlugin = class extends import_obsidian16.Plugin {
     );
     const mutating = MUTATING_ACTIONS.has(action);
     if (mutating && !this.lock.tryAcquire(req.id, action)) {
-      new import_obsidian16.Notice(`Another operation is running (${this.lock.active?.action}). Try again later.`);
+      new import_obsidian17.Notice(`Another operation is running (${this.lock.active?.action}). Try again later.`);
       return null;
     }
     if (!mutating && this.lock.active && MUTATING_ACTIONS.has(this.lock.active.action)) {
-      new import_obsidian16.Notice(`A ${this.lock.active.action} operation is running; try again when it finishes.`);
+      new import_obsidian17.Notice(`A ${this.lock.active.action} operation is running; try again when it finishes.`);
       return null;
     }
     const cancel = new CancelToken();
@@ -9682,7 +10137,7 @@ var NativeGitBridgePlugin = class extends import_obsidian16.Plugin {
         if (mutating) this.statusStale = true;
         this.lastVerdict = `${action} cancelled`;
         this.log.add("warn", action, `Request ${req.id} cancelled by user.`);
-        new import_obsidian16.Notice(`Native Git: ${action} cancelled.`);
+        new import_obsidian17.Notice(`Native Git: ${action} cancelled.`);
         return null;
       }
       const result = waited.result;
@@ -9917,8 +10372,8 @@ var NativeGitBridgePlugin = class extends import_obsidian16.Plugin {
    * user the APK download link.
    */
   async openCompanionSetup() {
-    if (!import_obsidian16.Platform.isAndroidApp) {
-      new import_obsidian16.Notice("The companion app exists only on Android.");
+    if (!import_obsidian17.Platform.isAndroidApp) {
+      new import_obsidian17.Notice("The companion app exists only on Android.");
       return;
     }
     this.log.add("info", "companion", "Opening companion setup checklist.");
@@ -9944,7 +10399,7 @@ var NativeGitBridgePlugin = class extends import_obsidian16.Plugin {
             keepOpen: true,
             onClick: () => {
               void navigator.clipboard.writeText(COMPANION_RELEASES_URL);
-              new import_obsidian16.Notice("Release link copied - open it in Chrome or Firefox and download the APK there.");
+              new import_obsidian17.Notice("Release link copied - open it in Chrome or Firefox and download the APK there.");
             }
           },
           {
@@ -9993,7 +10448,7 @@ var NativeGitBridgePlugin = class extends import_obsidian16.Plugin {
   async cmdVerifySparseSafety() {
     const protectedPaths = this.effectiveProtectedPaths();
     if (protectedPaths.length === 0) {
-      new import_obsidian16.Notice("No protected sparse paths configured (see settings).");
+      new import_obsidian17.Notice("No protected sparse paths configured (see settings).");
       return;
     }
     const result = await this.runOperation("verify-sparse-safety", { protectedPaths });
@@ -10247,7 +10702,7 @@ var NativeGitBridgePlugin = class extends import_obsidian16.Plugin {
         return;
       }
       this.absorbStatusData(result.data ?? {});
-      new import_obsidian16.Notice(exclude ? `Hidden via sparse checkout: ${path}` : `Materialized again: ${path}`);
+      new import_obsidian17.Notice(exclude ? `Hidden via sparse checkout: ${path}` : `Materialized again: ${path}`);
     };
     if (exclude && !skipConfirm) {
       new ConfirmModal(
@@ -10287,7 +10742,7 @@ var NativeGitBridgePlugin = class extends import_obsidian16.Plugin {
       return;
     }
     this.absorbExcludeList(result.data?.excludeList);
-    new import_obsidian16.Notice(add ? `Added to .git/info/exclude: /${path}` : `Removed from exclude: ${path}`);
+    new import_obsidian17.Notice(add ? `Added to .git/info/exclude: /${path}` : `Removed from exclude: ${path}`);
     if (standalone && add) this.warnIfRuleTargetsTracked([path]);
     if (standalone) await this.refreshAfterRuleChange(result.data);
   }
@@ -10327,7 +10782,7 @@ var NativeGitBridgePlugin = class extends import_obsidian16.Plugin {
       this.offerUntrack(tracked[0], explanation);
       return;
     }
-    new import_obsidian16.Notice(explanation);
+    new import_obsidian17.Notice(explanation);
   }
   /** The untrack confirmation, shared by the notice-upgrade and the menu entry. */
   offerUntrack(path, lead) {
@@ -10362,9 +10817,9 @@ var NativeGitBridgePlugin = class extends import_obsidian16.Plugin {
       return;
     }
     this.absorbStatusData(result.data ?? {});
-    new import_obsidian16.Notice(`No longer tracked (still on disk): ${path}. Commit the staged deletion to finish.`);
+    new import_obsidian17.Notice(`No longer tracked (still on disk): ${path}. Commit the staged deletion to finish.`);
     if (!this.isGitignored(path) && !this.isExcluded(path)) {
-      new import_obsidian16.Notice(`No ignore rule covers ${path} yet: the next sync or commit will track it again unless one is added.`);
+      new import_obsidian17.Notice(`No ignore rule covers ${path} yet: the next sync or commit will track it again unless one is added.`);
     }
   }
   /** Scan object storage and confirm the estimated savings before pruning and repacking. Interrupted downloads can leave large temporary files. */
@@ -10490,7 +10945,7 @@ var NativeGitBridgePlugin = class extends import_obsidian16.Plugin {
     const fp = await this.ensureFootprintState();
     if (fp === null) return;
     if (fp.shallow) {
-      new import_obsidian16.Notice("History is already shallow on this device; the toggle now shows it.");
+      new import_obsidian17.Notice("History is already shallow on this device; the toggle now shows it.");
       return;
     }
     const depth = this.deviceSettings.shallowDepth;
@@ -10507,14 +10962,14 @@ var NativeGitBridgePlugin = class extends import_obsidian16.Plugin {
       "repo-shallow",
       { depth },
       true,
-      () => new import_obsidian16.Notice(`History limited to the newest ${depth} commits on this device. Run Clean up repository storage to free the space.`)
+      () => new import_obsidian17.Notice(`History limited to the newest ${depth} commits on this device. Run Clean up repository storage to free the space.`)
     );
   }
   async cmdUnshallow() {
     const fp = await this.ensureFootprintState();
     if (fp === null) return;
     if (!fp.shallow) {
-      new import_obsidian16.Notice("The full history is already on this device; the toggle now shows it.");
+      new import_obsidian17.Notice("The full history is already on this device; the toggle now shows it.");
       return;
     }
     await this.footprintChange(
@@ -10525,7 +10980,7 @@ var NativeGitBridgePlugin = class extends import_obsidian16.Plugin {
       "repo-unshallow",
       {},
       false,
-      () => new import_obsidian16.Notice("Full history restored on this device.")
+      () => new import_obsidian17.Notice("Full history restored on this device.")
     );
   }
   /**
@@ -10557,14 +11012,14 @@ var NativeGitBridgePlugin = class extends import_obsidian16.Plugin {
       "repo-shallow",
       { depth },
       false,
-      () => new import_obsidian16.Notice(`Re-requested the newest ${depth} commits. Run the repair again to see what is left.`)
+      () => new import_obsidian17.Notice(`Re-requested the newest ${depth} commits. Run the repair again to see what is left.`)
     );
   }
   async cmdPartialEnable() {
     const fp = await this.ensureFootprintState();
     if (fp === null) return;
     if (fp.partial) {
-      new import_obsidian16.Notice("Partial clone is already enabled on this device; the toggle now shows it.");
+      new import_obsidian17.Notice("Partial clone is already enabled on this device; the toggle now shows it.");
       return;
     }
     await this.footprintChange(
@@ -10580,14 +11035,14 @@ var NativeGitBridgePlugin = class extends import_obsidian16.Plugin {
       "repo-partial-enable",
       {},
       true,
-      () => new import_obsidian16.Notice("Partial clone enabled on this device. Run Clean up repository storage to shed already-downloaded content.")
+      () => new import_obsidian17.Notice("Partial clone enabled on this device. Run Clean up repository storage to shed already-downloaded content.")
     );
   }
   async cmdPartialDisable() {
     const fp = await this.ensureFootprintState();
     if (fp === null) return;
     if (!fp.partial) {
-      new import_obsidian16.Notice("Partial clone is already off on this device; the toggle now shows it.");
+      new import_obsidian17.Notice("Partial clone is already off on this device; the toggle now shows it.");
       return;
     }
     await this.footprintChange(
@@ -10600,7 +11055,7 @@ var NativeGitBridgePlugin = class extends import_obsidian16.Plugin {
       "repo-partial-disable",
       {},
       false,
-      () => new import_obsidian16.Notice("Partial clone disabled; all content is local again.")
+      () => new import_obsidian17.Notice("Partial clone disabled; all content is local again.")
     );
   }
   /**
@@ -10694,7 +11149,7 @@ var NativeGitBridgePlugin = class extends import_obsidian16.Plugin {
   async gitignoreAdd(entry2, standalone = true) {
     const pattern = entry2.trim();
     if (pattern === "" || hasControlChars(pattern)) {
-      new import_obsidian16.Notice("Invalid .gitignore entry.");
+      new import_obsidian17.Notice("Invalid .gitignore entry.");
       return;
     }
     if (!this.gitignoreAvailable()) return this.gitignoreNeedsNewerRunner();
@@ -10702,7 +11157,7 @@ var NativeGitBridgePlugin = class extends import_obsidian16.Plugin {
     if (!result) return;
     if (!result.ok) return this.renderMutationError("Native Git: .gitignore change failed", result);
     this.absorbGitignoreList(result.data?.gitignoreList);
-    new import_obsidian16.Notice(`Added to .gitignore: ${pattern}`);
+    new import_obsidian17.Notice(`Added to .gitignore: ${pattern}`);
     if (standalone) {
       this.warnIfRuleTargetsTracked([pattern.replace(/^\//, "").replace(/\/$/, "")]);
       await this.refreshAfterRuleChange(result.data);
@@ -10716,7 +11171,7 @@ var NativeGitBridgePlugin = class extends import_obsidian16.Plugin {
     if (!result) return;
     if (!result.ok) return this.renderMutationError("Native Git: .gitignore change failed", result);
     this.absorbGitignoreList(result.data?.gitignoreList);
-    new import_obsidian16.Notice(`Removed from .gitignore: ${pattern}`);
+    new import_obsidian17.Notice(`Removed from .gitignore: ${pattern}`);
     if (standalone) await this.refreshAfterRuleChange(result.data);
   }
   isSparseExcluded(path) {
@@ -10897,7 +11352,7 @@ var NativeGitBridgePlugin = class extends import_obsidian16.Plugin {
         "Plugin version": this.manifest.version,
         "Runner version": this.lastRunnerVersion > 0 ? String(this.lastRunnerVersion) : "(unknown)",
         "Runner minimum": String(RUNNER_MIN_VERSION),
-        Platform: import_obsidian16.Platform.isAndroidApp ? "Android app" : import_obsidian16.Platform.isMobile ? "mobile" : "desktop",
+        Platform: import_obsidian17.Platform.isAndroidApp ? "Android app" : import_obsidian17.Platform.isMobile ? "mobile" : "desktop",
         "Obsidian requires": this.manifest.minAppVersion,
         "Profile for this vault": s.profileId || "(none yet)",
         "Repository root": describeRootOffset(this.rootOffset) || "the vault root",
@@ -10973,11 +11428,11 @@ var NativeGitBridgePlugin = class extends import_obsidian16.Plugin {
     try {
       await this.app.vault.adapter.write(notePath, ["```", text, "```", ""].join("\n"));
     } catch (e) {
-      new import_obsidian16.Notice(`Could not write ${notePath}: ${String(e)}`);
+      new import_obsidian17.Notice(`Could not write ${notePath}: ${String(e)}`);
       return;
     }
     this.openVaultFile(notePath);
-    new import_obsidian16.Notice(
+    new import_obsidian17.Notice(
       excluded ? `Saved as ${notePath}. ${LOG_NOTE_GLOB} is excluded from git on this device, so it is not a change.` : `Saved as ${notePath} \u2014 git was not told to ignore it, so it shows as untracked.`
     );
     this.offerFileMenu(notePath);
@@ -11002,8 +11457,8 @@ var NativeGitBridgePlugin = class extends import_obsidian16.Plugin {
    */
   offerFileMenu(path) {
     const file = this.app.vault.getAbstractFileByPath(path);
-    if (!(file instanceof import_obsidian17.TFile)) return;
-    const menu = new import_obsidian16.Menu();
+    if (!(file instanceof import_obsidian18.TFile)) return;
+    const menu = new import_obsidian17.Menu();
     this.app.workspace.trigger("file-menu", menu, file, "more-options");
     const win = this.app.workspace.containerEl.win;
     menu.showAtPosition({ x: Math.round(win.innerWidth / 2), y: 96 });
@@ -11217,7 +11672,7 @@ var NativeGitBridgePlugin = class extends import_obsidian16.Plugin {
             onClick: () => {
               this.deviceSettings = this.store.write({ derivedProtectedPaths: remaining });
               this.log.add("info", "sparse", `Protection released for: ${missing.join(", ")}.`);
-              new import_obsidian16.Notice(`No longer protected: ${missing.join(", ")}.`);
+              new import_obsidian17.Notice(`No longer protected: ${missing.join(", ")}.`);
               this.pushStatusToView();
             }
           }
@@ -11407,7 +11862,7 @@ ${err?.stderr ?? ""}`, err?.stdout);
       liveProcesses: procs
     });
     if (plan.kind === "no-lock") {
-      new import_obsidian16.Notice("No lock file is there \u2014 it may have been released already.");
+      new import_obsidian17.Notice("No lock file is there \u2014 it may have been released already.");
       return;
     }
     if (plan.kind === "corpse") {
@@ -11415,7 +11870,7 @@ ${err?.stderr ?? ""}`, err?.stdout);
       if (!result) return;
       if (!result.ok) return this.renderMutationError("Native Git: unlock failed", result);
       this.absorbStatusData(result.data ?? {});
-      new import_obsidian16.Notice(
+      new import_obsidian17.Notice(
         result.data?.lockRemoved === "true" ? "Stale lock removed \u2014 nothing was holding it, so nothing was stopped. Run the operation again." : "No lock file was there \u2014 it may have been released already. Run the operation again."
       );
       return;
@@ -11469,7 +11924,7 @@ ${procs.join("\n")}`
         if (!result.ok) return this.renderMutationError("Native Git: unlock failed", result);
         this.absorbStatusData(result.data ?? {});
         const killed = (result.data?.killedProcesses ?? "").split("\n").filter((s) => s.trim() !== "").length;
-        new import_obsidian16.Notice(
+        new import_obsidian17.Notice(
           result.data?.lockRemoved === "true" ? `Stale lock removed${killed > 0 ? ` (${killed} process${killed === 1 ? "" : "es"} stopped)` : ""}. Run the operation again.` : "No lock file was there \u2014 it may have been released already. Run the operation again."
         );
       }
@@ -11483,14 +11938,14 @@ ${procs.join("\n")}`
    */
   openTermuxCommandModal(opts) {
     if (opts.command === null) {
-      new import_obsidian16.Notice(
+      new import_obsidian17.Notice(
         "Set the repository path in settings first \u2014 the command addresses the vault by its absolute path in Termux."
       );
       return;
     }
     const cmd = opts.command;
     void navigator.clipboard.writeText(cmd);
-    new import_obsidian16.Notice("Command copied - long-press in Termux to paste, then Enter.");
+    new import_obsidian17.Notice("Command copied - long-press in Termux to paste, then Enter.");
     new ResultModal(this.app, opts.title, opts.body, {
       collapsed: { label: "The copied command", text: cmd },
       actions: [
@@ -11710,7 +12165,7 @@ ${procs.join("\n")}`
         if (!result) return;
         if (!result.ok) return this.renderMutationError("Native Git: identity removal failed", result);
         this.absorbStatusData(result.data ?? {});
-        new import_obsidian16.Notice("Global git identity removed.");
+        new import_obsidian17.Notice("Global git identity removed.");
       }
     ).open();
   }
@@ -11733,14 +12188,14 @@ ${procs.join("\n")}`
         if (!result) return;
         if (!result.ok) return this.renderMutationError("Native Git: credential reset failed", result);
         this.absorbStatusData(result.data ?? {});
-        new import_obsidian16.Notice("This repository's own credential file now answers first.");
+        new import_obsidian17.Notice("This repository's own credential file now answers first.");
       }
     ).open();
   }
   openVaultFile(path) {
     const f = this.app.vault.getAbstractFileByPath(path);
-    if (f instanceof import_obsidian17.TFile) void this.app.workspace.getLeaf(false).openFile(f);
-    else new import_obsidian16.Notice(`Cannot open ${path} (not found in vault).`);
+    if (f instanceof import_obsidian18.TFile) void this.app.workspace.getLeaf(false).openFile(f);
+    else new import_obsidian17.Notice(`Cannot open ${path} (not found in vault).`);
   }
   async cmdFetch() {
     const result = await this.runOperation("fetch");
@@ -11961,7 +12416,7 @@ ${procs.join("\n")}`
       writeFile: (p, content) => this.writeRepoTextFile(p, content),
       stagePatch: (patch) => this.applyHunkPatch(patch, "index", false)
     });
-    new import_obsidian16.Notice(describeRestore(outcome, commitish.replace(/\^+$/, "").slice(0, 8)));
+    new import_obsidian17.Notice(describeRestore(outcome, commitish.replace(/\^+$/, "").slice(0, 8)));
     if (outcome.kind === "restored") void this.cmdStatus(true);
   }
   async cmdRepairObjects(skipConfirm = false) {
@@ -12243,7 +12698,7 @@ ${(d.fsckMissing ?? "").trim()}` : "still missing: nothing"
    */
   async runRepairJob() {
     if (this.repairJobStep !== null) {
-      new import_obsidian16.Notice("A repair is already running.");
+      new import_obsidian17.Notice("A repair is already running.");
       return;
     }
     try {
@@ -12468,7 +12923,7 @@ ${(d.fsckMissing ?? "").trim()}` : "still missing: nothing"
   /** The palette command bypasses the daily reminder limit. */
   cmdRescueCleanup() {
     if (this.lastRescueBranches.length === 0) {
-      new import_obsidian16.Notice("No ngb-rescue backup branch is known. Run Status once if one should be here.");
+      new import_obsidian17.Notice("No ngb-rescue backup branch is known. Run Status once if one should be here.");
       return;
     }
     this.showRescueCleanup(this.lastRescueBranches);
@@ -12677,12 +13132,12 @@ ${(d.fsckMissing ?? "").trim()}` : "still missing: nothing"
   activeFilePath() {
     const f = this.app.workspace.getActiveFile();
     if (!f) {
-      new import_obsidian16.Notice("No active file.");
+      new import_obsidian17.Notice("No active file.");
       return null;
     }
     const inRepo = this.repoPathOf(f.path);
     if (inRepo === null) {
-      new import_obsidian16.Notice(`${f.path} is in the vault but outside the repository, so git knows nothing about it.`);
+      new import_obsidian17.Notice(`${f.path} is in the vault but outside the repository, so git knows nothing about it.`);
       return null;
     }
     return inRepo;
@@ -12934,7 +13389,7 @@ ${(d.fsckMissing ?? "").trim()}` : "still missing: nothing"
   openRepoFile(repoPath) {
     const p = this.vaultPathOf(repoPath);
     if (p === null) {
-      new import_obsidian16.Notice(this.outsideVaultMessage(repoPath));
+      new import_obsidian17.Notice(this.outsideVaultMessage(repoPath));
       return;
     }
     this.openVaultFile(p);
@@ -12971,7 +13426,7 @@ ${(d.fsckMissing ?? "").trim()}` : "still missing: nothing"
       await this.app.workspace.revealLeaf(leaf);
       return;
     }
-    const menu = new import_obsidian16.Menu();
+    const menu = new import_obsidian17.Menu();
     this.buildGitMenu(menu, path);
     menu.showAtPosition(pos);
   }
@@ -13015,7 +13470,7 @@ ${(d.fsckMissing ?? "").trim()}` : "still missing: nothing"
   openWithDefaultApp(path) {
     const anyApp = this.app;
     if (typeof anyApp.openWithDefaultApp === "function") anyApp.openWithDefaultApp(path);
-    else new import_obsidian16.Notice("Opening with the default app is not available in this Obsidian version.");
+    else new import_obsidian17.Notice("Opening with the default app is not available in this Obsidian version.");
   }
   /**
    * Unified diff text for the diff pane. A root commit has no parent: when
@@ -13148,8 +13603,8 @@ ${(d.fsckMissing ?? "").trim()}` : "still missing: nothing"
    */
   openSetupGuide(reason) {
     const s = this.deviceSettings;
-    if (!import_obsidian16.Platform.isAndroidApp) {
-      new import_obsidian16.Notice("Native Git Bridge works on Android only (it delegates git to Termux).");
+    if (!import_obsidian17.Platform.isAndroidApp) {
+      new import_obsidian17.Notice("Native Git Bridge works on Android only (it delegates git to Termux).");
       return;
     }
     const lines = [
@@ -13182,7 +13637,7 @@ ${(d.fsckMissing ?? "").trim()}` : "still missing: nothing"
         keepOpen: true,
         onClick: () => {
           void navigator.clipboard.writeText(COMPANION_RELEASES_URL);
-          new import_obsidian16.Notice("Release link copied - open it in Chrome or Firefox and download the APK there.");
+          new import_obsidian17.Notice("Release link copied - open it in Chrome or Firefox and download the APK there.");
         }
       },
       {
@@ -13223,7 +13678,7 @@ ${(d.fsckMissing ?? "").trim()}` : "still missing: nothing"
         keepOpen: true,
         onClick: () => {
           void this.updateDeviceSettings({ enabledOnThisDevice: true, termuxIntegrationEnabled: true }).then(
-            () => new import_obsidian16.Notice("Enabled. Now do steps 1-3 if you have not yet.")
+            () => new import_obsidian17.Notice("Enabled. Now do steps 1-3 if you have not yet.")
           );
         }
       });
@@ -13325,7 +13780,7 @@ ${(d.fsckMissing ?? "").trim()}` : "still missing: nothing"
             keepOpen: true,
             onClick: () => {
               void navigator.clipboard.writeText(url);
-              new import_obsidian16.Notice("Release link copied - open it in Chrome or Firefox.");
+              new import_obsidian17.Notice("Release link copied - open it in Chrome or Firefox.");
             }
           }
         ]
@@ -13347,7 +13802,7 @@ ${(d.fsckMissing ?? "").trim()}` : "still missing: nothing"
   copyMatchingApkLink() {
     const url = releaseTagUrl(this.manifest.version);
     void navigator.clipboard.writeText(url);
-    new import_obsidian16.Notice("Release link copied - open it in Chrome or Firefox and install the APK from that page.");
+    new import_obsidian17.Notice("Release link copied - open it in Chrome or Firefox and install the APK from that page.");
   }
   /**
    * Derive the vault path from the repository layout. Return null without an
@@ -13380,7 +13835,12 @@ ${(d.fsckMissing ?? "").trim()}` : "still missing: nothing"
   }
   /** The one-line Termux install command (same one settings shows). */
   installCommand() {
-    return bootstrapCommand(this.manifest.version, this.vaultPathOnDevice() ?? "", this.repoPathOnDevice() ?? void 0);
+    return bootstrapCommand(
+      this.manifest.version,
+      this.vaultPathOnDevice() ?? "",
+      this.repoPathOnDevice() ?? void 0,
+      this.app.vault.getName()
+    );
   }
   /**
    * The same install taken from the copy inside this vault instead of from a
@@ -13396,11 +13856,11 @@ ${(d.fsckMissing ?? "").trim()}` : "still missing: nothing"
   copyLocalCommandAndOpenTermux() {
     const cmd = this.installCommandLocal();
     if (cmd === null) {
-      new import_obsidian16.Notice("Set the repository path in settings first \u2014 Termux needs the vault's absolute path.");
+      new import_obsidian17.Notice("Set the repository path in settings first \u2014 Termux needs the vault's absolute path.");
       return;
     }
     void navigator.clipboard.writeText(cmd);
-    new import_obsidian16.Notice("Offline install command copied - long-press in Termux to paste, then Enter.");
+    new import_obsidian17.Notice("Offline install command copied - long-press in Termux to paste, then Enter.");
     this.openTermux();
   }
   /** Open the latest release page (companion APK + plugin files live there). */
@@ -13410,7 +13870,7 @@ ${(d.fsckMissing ?? "").trim()}` : "still missing: nothing"
   /** Copy the install command, then bring Termux to the front (via the companion). */
   copyCommandAndOpenTermux() {
     void navigator.clipboard.writeText(this.installCommand());
-    new import_obsidian16.Notice("Install command copied - long-press in Termux to paste, then Enter.");
+    new import_obsidian17.Notice("Install command copied - long-press in Termux to paste, then Enter.");
     this.openTermux();
   }
   async cmdSelfCheck(timedOut = false) {
@@ -13433,7 +13893,7 @@ ${(d.fsckMissing ?? "").trim()}` : "still missing: nothing"
     for (const a of this.versionAdvice()) lines.push("", a.text);
     this.log.add(report.ok ? "info" : "warn", "self-check", report.verdict);
     const actions = [];
-    if (import_obsidian16.Platform.isAndroidApp && (!report.ok || outdated || this.versionAdvice().length > 0)) {
+    if (import_obsidian17.Platform.isAndroidApp && (!report.ok || outdated || this.versionAdvice().length > 0)) {
       actions.push({
         label: "Copy command & open Termux",
         cta: true,
@@ -13464,7 +13924,7 @@ ${(d.fsckMissing ?? "").trim()}` : "still missing: nothing"
           keepOpen: true,
           onClick: () => {
             void navigator.clipboard.writeText(COMPANION_RELEASES_URL);
-            new import_obsidian16.Notice("Release link copied - open it in Chrome or Firefox and download the APK there.");
+            new import_obsidian17.Notice("Release link copied - open it in Chrome or Firefox and download the APK there.");
           }
         });
       } else if (this.companionOutdated()) {
@@ -13582,7 +14042,7 @@ ${(d.fsckMissing ?? "").trim()}` : "still missing: nothing"
    * paths it will touch before doing anything.
    */
   buildGroupMenu(menu, group) {
-    if (!import_obsidian16.Platform.isAndroidApp) return;
+    if (!import_obsidian17.Platform.isAndroidApp) return;
     if (!this.deviceSettings.enabledOnThisDevice) return;
     this.addMenuEntries(menu, { kind: "group", group, count: this.groupPaths(group).length });
   }
@@ -13842,7 +14302,7 @@ ${(d.fsckMissing ?? "").trim()}` : "still missing: nothing"
     const report = { pluginSide: {}, problems: [] };
     const s = this.deviceSettings;
     report.pluginSide["Plugin version"] = this.manifest.version;
-    report.pluginSide["Platform"] = import_obsidian16.Platform.isAndroidApp ? "Android app" : import_obsidian16.Platform.isMobile ? "mobile" : "desktop";
+    report.pluginSide["Platform"] = import_obsidian17.Platform.isAndroidApp ? "Android app" : import_obsidian17.Platform.isMobile ? "mobile" : "desktop";
     report.pluginSide["Enabled on this device"] = String(s.enabledOnThisDevice);
     report.pluginSide["Termux integration"] = String(s.termuxIntegrationEnabled);
     report.pluginSide["Pairing token set"] = s.authToken ? "yes" : "no";
@@ -13854,7 +14314,7 @@ ${(d.fsckMissing ?? "").trim()}` : "still missing: nothing"
     report.pluginSide["Device-local storage"] = this.store.isVolatile ? "VOLATILE (in-memory fallback)" : "persistent";
     report.pluginSide["Pending requests"] = String(await this.client.pendingRequestCount());
     report.pluginSide["Active operation"] = this.lock.active ? `${this.lock.active.action} (${this.lock.active.id})` : "none";
-    if (!import_obsidian16.Platform.isAndroidApp)
+    if (!import_obsidian17.Platform.isAndroidApp)
       report.problems.push(
         "Not an Android device: the bridge (companion app + Termux) exists only on Android, so all operations are disabled here."
       );
@@ -13864,7 +14324,7 @@ ${(d.fsckMissing ?? "").trim()}` : "still missing: nothing"
       report.problems.push(
         "No protected sparse paths (neither manual nor derived from sparse exclusions). Fine for full checkouts; risky if this repo uses sparse checkout."
       );
-    if (import_obsidian16.Platform.isAndroidApp) {
+    if (import_obsidian17.Platform.isAndroidApp) {
       if (this.isObsidianGitActiveOnDevice()) {
         report.problems.push(
           "obsidian-git is ACTIVE on this device (not device-disabled): incompatible with a native sparse-checkout index. Use its 'Disable on this device' toggle."
@@ -13893,7 +14353,7 @@ ${(d.fsckMissing ?? "").trim()}` : "still missing: nothing"
   }
   async cmdCancel() {
     if (!this.activeCancel) {
-      new import_obsidian16.Notice("No operation is currently awaiting a result.");
+      new import_obsidian17.Notice("No operation is currently awaiting a result.");
       return;
     }
     this.activeCancel.cancel();

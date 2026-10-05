@@ -166,6 +166,8 @@ import {
 } from "./constants";
 import { TFile, TFolder, type TAbstractFile } from "obsidian";
 import { OperationLogModal } from "./ui/OperationLogModal";
+import { SetupWizardModal } from "./ui/SetupWizard";
+import { branchQuestion, intentFor, type SetupChoice, type SetupIntent, type SetupRoute } from "./ops/setupPlan";
 import { buildLogBundle, logBundleName, LOG_NOTE_GLOB } from "./ops/logBundle";
 import { lastProgressLine, progressForBundle } from "./ops/progressStream";
 import {
@@ -1550,10 +1552,10 @@ export default class NativeGitBridgePlugin extends Plugin {
    * about location — the other arrangement, a repository ABOVE the vault, is
    * the installer's alone, where the user types both paths at a terminal.
    */
-  async cmdPairThisVault(opts: { repoInVault?: string } = {}): Promise<void> {
+  async cmdPairThisVault(opts: { repoInVault?: string; quiet?: boolean } = {}): Promise<boolean> {
     if (!Platform.isAndroidApp) {
       new Notice("Native Git Bridge works on Android only (it delegates git to Termux).");
-      return;
+      return false;
     }
     const adapter = this.app.vault.adapter;
     const root = new RuntimePaths(this.app.vault.configDir).root;
@@ -1564,7 +1566,7 @@ export default class NativeGitBridgePlugin extends Plugin {
       const choice = this.checkRepoFolderChoice(opts.repoInVault);
       if (!choice.ok) {
         new ResultModal(this.app, "That folder cannot be the repository", [choice.reason], { isError: true }).open();
-        return;
+        return false;
       }
       repoInVault = choice.offset;
     }
@@ -1584,7 +1586,7 @@ export default class NativeGitBridgePlugin extends Plugin {
       new ResultModal(this.app, "Pairing failed", [`The repository folder could not be prepared: ${String(e)}`], {
         isError: true,
       }).open();
-      return;
+      return false;
     }
     try {
       await this.client.ensureRuntimeDirs();
@@ -1605,7 +1607,7 @@ export default class NativeGitBridgePlugin extends Plugin {
       new ResultModal(this.app, "Pairing failed", [`The pairing request could not be written: ${String(e)}`], {
         isError: true,
       }).open();
-      return;
+      return false;
     }
     this.log.add("info", "pairing", "Pairing request written; asking Termux to pick it up.");
     // A synthetic id: there is no request file, the runner is simply woken up.
@@ -1623,11 +1625,13 @@ export default class NativeGitBridgePlugin extends Plugin {
           } catch {
             /* best effort */
           }
-          new ResultModal(this.app, "This vault is paired", [
-            `Profile: ${this.deviceSettings.profileId || "(unnamed)"}`,
-            "Termux answered with a token of its own for this vault. Other vaults keep their own profiles and tokens.",
-          ]).open();
-          return;
+          if (!opts.quiet) {
+            new ResultModal(this.app, "This vault is paired", [
+              `Profile: ${this.deviceSettings.profileId || "(unnamed)"}`,
+              "Termux answered with a token of its own for this vault. Other vaults keep their own profiles and tokens.",
+            ]).open();
+          }
+          return true;
         }
       }
       if (Date.now() >= deadline) break;
@@ -1651,6 +1655,7 @@ export default class NativeGitBridgePlugin extends Plugin {
         ],
       }
     ).open();
+    return false;
   }
 
   /**
@@ -1954,53 +1959,165 @@ export default class NativeGitBridgePlugin extends Plugin {
    * carries a password, because the validator refuses one.
    */
   private async writeSetupIntent(repoAbove: number, cloneUrl = "", hideOutside = false): Promise<void> {
+    await this.writeIntentFile({
+      createdAt: new Date().toISOString(),
+      vault: this.app.vault.getName(),
+      repoAbove,
+      ...(cloneUrl ? { cloneUrl } : {}),
+      ...(hideOutside ? { hideOutside: true } : {}),
+    });
+  }
+
+  /** Write the intent in the selected vault before showing the installer command. */
+  private async writeIntentFile(intent: SetupIntent): Promise<boolean> {
     const root = new RuntimePaths(this.app.vault.configDir).root;
-    this.setupIntentAbove = repoAbove;
+    this.setupIntentAbove = intent.repoAbove;
     try {
       await this.client.ensureRuntimeDirs();
-      await this.app.vault.adapter.write(
-        `${root}/${SETUP_FILE}`,
-        JSON.stringify(
-          {
-            createdAt: new Date().toISOString(),
-            vault: this.app.vault.getName(),
-            repoAbove,
-            ...(cloneUrl ? { cloneUrl } : {}),
-            ...(hideOutside ? { hideOutside: true } : {}),
-          },
-          null,
-          2
-        )
-      );
+      await this.app.vault.adapter.write(`${root}/${SETUP_FILE}`, JSON.stringify(intent, null, 2));
     } catch (e) {
       new ResultModal(this.app, "Could not prepare the pairing", [String(e)], { isError: true }).open();
+      return false;
+    }
+    const what = intent.cloneUrl
+      ? `clone ${redactRemoteUrl(intent.cloneUrl)}${intent.branch ? ` (${intent.branch})` : ""}`
+      : intent.create
+        ? "create a repository"
+        : "pair only";
+    const where =
+      intent.repoAbove > 0
+        ? `the repository is ${intent.repoAbove} folder(s) above this vault`
+        : intent.repoInVault
+          ? `the repository is ${intent.repoInVault}/ inside this vault`
+          : "the vault is the repository";
+    this.log.add("info", "pairing", `Setup intent written: ${where}, ${what}${intent.hideOutside ? ", hide the rest" : ""}; the installer will do it.`);
+    const lines = [
+      "Copy the install command and paste it into Termux. It installs or updates the runner, finds this vault, shows the repository folder and the vault folder, and asks you to confirm them.",
+      intent.cloneUrl
+        ? "It then clones the remote right there: answer the username and password prompt if one appears, and pick a branch if the repository has several. What this vault already holds is kept and staged, not committed."
+        : intent.create
+          ? "It then creates the repository. What this vault already holds is staged, not committed; your first sync commits it."
+          : "When it finishes, come back here: the pairing is imported by itself, and Set up offers Clone or Create.",
+    ];
+    const actions: ResultModalAction[] = [
+      {
+        label: "Copy command & open Termux",
+        cta: true,
+        keepOpen: true,
+        onClick: () => this.copyCommandAndOpenTermux(),
+      },
+    ];
+    if (this.installCommandLocal() !== null) {
+      actions.push({
+        label: "Copy offline command",
+        keepOpen: true,
+        onClick: () => this.copyLocalCommandAndOpenTermux(),
+      });
+    }
+    new ResultModal(this.app, "One paste in Termux", lines, { actions }).open();
+    return true;
+  }
+
+  /**
+   * The paste route saves the setup intent for Termux. Direct setup can pair the
+   * vault immediately.
+   */
+  async runSetupChoice(choice: SetupChoice, route: SetupRoute): Promise<void> {
+    if (route === "paste") {
+      await this.writeIntentFile(intentFor(choice, this.app.vault.getName(), new Date()));
       return;
     }
-    this.log.add(
-      "info",
-      "pairing",
-      `Setup intent written: the repository is ${repoAbove} folder(s) above this vault${cloneUrl ? `, clone ${redactRemoteUrl(cloneUrl)}` : ""}${hideOutside ? ", hide the rest" : ""}; the installer will do it.`
-    );
+    if (this.deviceSettings.authToken === "") {
+      const paired = await this.cmdPairThisVault({
+        ...(choice.layout === "inside" ? { repoInVault: choice.inside } : {}),
+        quiet: true,
+      });
+      if (!paired) return;
+    }
+    if (choice.mode === "create") {
+      await this.runInitDirect();
+      return;
+    }
+    const branch = await this.chooseBranch(choice.url);
+    if (branch === null) return;
+    await this.runClone(choice.url, false, choice.lightweight ? "blob:none" : undefined, branch);
+  }
+
+  /**
+   * Ask only when several branches are available. An omitted branch follows the
+   * remote default. Null means cancellation.
+   */
+  private async chooseBranch(url: string): Promise<string | null> {
+    const needs = ACTION_MIN_RUNNER.get("remote-branches") ?? 0;
+    if (this.lastRunnerVersion > 0 && this.lastRunnerVersion < needs) return "";
+    const result = await this.runOperation("remote-branches", { url });
+    if (!result?.ok) return "";
+    const branches = (result.data?.branches ?? "").split("\n").filter((b) => b.trim() !== "");
+    const q = branchQuestion(branches, result.data?.defaultBranch ?? "");
+    if (!q.ask) return "";
+    return new Promise<string | null>((resolve) => {
+      let answered = false;
+      new ResultModal(
+        this.app,
+        "Which branch should this vault follow?",
+        [`The repository has ${branches.length} branches. The one marked (default) is what the remote itself points at.`],
+        {
+          actions: branches.map((b) => ({
+            label: b === q.branch ? `${b} (default)` : b,
+            cta: b === q.branch,
+            onClick: () => {
+              answered = true;
+              resolve(b);
+            },
+          })),
+          onDismiss: () => {
+            if (!answered) resolve(null);
+          },
+        }
+      ).open();
+    });
+  }
+
+  /** Create the repository on `main`, the vault's files staged and nothing committed. */
+  private async runInitDirect(): Promise<void> {
+    const result = await this.runOperation("init-repo", {
+      branch: "main",
+      initialCommit: false,
+      stageExisting: true,
+      protectedPaths: this.effectiveProtectedPaths(),
+    });
+    if (!result) return;
+    if (!result.ok) return this.renderMutationError("Native Git: create failed", result);
+    this.absorbStatusData(result.data ?? {});
+    const staged = this.lastStatus?.status.staged.length ?? 0;
     new ResultModal(
       this.app,
-      "One paste in Termux",
+      "Repository created",
       [
-        "Copy the install command and paste it into Termux. It installs the runner, finds this vault, shows the repository folder and the vault folder, and asks you to confirm them.",
-        cloneUrl
-          ? "It then clones the remote right there — answer the username and password prompt if one appears — and comes back to you with everything paired."
-          : "When it finishes, come back here: the pairing is imported by itself, and Set up repository offers Create or Clone.",
+        `Branch: ${result.data?.branch ?? "main"}`,
+        result.data?.stagedExisting === "true"
+          ? `${staged} file${staged === 1 ? "" : "s"} the vault already held ${staged === 1 ? "is" : "are"} staged, not committed. Sync commits them when you choose.`
+          : "Nothing is committed yet.",
+        "Next: add a remote, then sync.",
       ],
       {
         actions: [
-          {
-            label: "Copy command & open Termux",
-            cta: true,
-            keepOpen: true,
-            onClick: () => this.copyCommandAndOpenTermux(),
-          },
+          { label: "Add a remote", cta: true, keepOpen: true, onClick: () => this.promptSetRemote() },
+          ...this.hideOutsideAction(),
         ],
       }
     ).open();
+  }
+
+  /** The first-run window: Clone or Create, where the repository is, one action. */
+  openSetupWizard(): void {
+    new SetupWizardModal(this.app, {
+      vaultName: this.app.vault.getName(),
+      configDir: this.app.vault.configDir,
+      paired: this.deviceSettings.authToken !== "",
+      onDone: (choice, route) => void this.runSetupChoice(choice, route),
+      onAdvanced: () => void this.cmdSetupRepositoryAdvanced(),
+    }).open();
   }
 
   /**
@@ -2191,6 +2308,18 @@ export default class NativeGitBridgePlugin extends Plugin {
       new Notice("Native Git Bridge works on Android only (it delegates git to Termux).");
       return;
     }
+    // Nothing here yet: the wizard. A repository that exists is managed
+    // through the window below (remote, re-clone, hiding), which the wizard
+    // also reaches as Advanced.
+    if (this.deviceSettings.authToken === "" || !(await this.vaultHasRepository())) {
+      this.openSetupWizard();
+      return;
+    }
+    await this.cmdSetupRepositoryAdvanced();
+  }
+
+  /** The window with every route on it; what Set up was before the wizard. */
+  async cmdSetupRepositoryAdvanced(): Promise<void> {
     const s = this.deviceSettings;
     const hasRepo = await this.vaultHasRepository();
     const paired = s.authToken !== "";
@@ -2594,10 +2723,14 @@ export default class NativeGitBridgePlugin extends Plugin {
     new ResultModal(this.app, "Repository content taken over", lines.filter((l) => l !== "")).open();
   }
 
-  private async runClone(url: string, replaceExisting = false, filter?: string): Promise<void> {
-    const args: Record<string, unknown> = { url };
+  private async runClone(url: string, replaceExisting = false, filter?: string, branch = ""): Promise<void> {
+    // What the vault already holds is staged by the clone, never committed; protected paths stay out as for every
+    // staging the bridge does. A runner older than v18 ignores the field and
+    // leaves those files as unstaged changes, which the result window says.
+    const args: Record<string, unknown> = { url, stageExisting: true, protectedPaths: this.effectiveProtectedPaths() };
     if (replaceExisting) args.replaceExisting = true;
     if (filter !== undefined) args.filter = filter;
+    if (branch !== "") args.branch = branch;
     // Credentials only ever exist in Termux, so a clone that is KNOWN to have
     // nothing saved (a fresh https clone; a re-clone whose status reports no
     // helper) is handed to the terminal up front instead of failing the round
@@ -2610,15 +2743,51 @@ export default class NativeGitBridgePlugin extends Plugin {
       credsConfigured: this.lastStatus?.credsConfigured ?? null,
     });
     if (route === "termux") return this.runCloneViaTermux(args);
+    await this.sendClone(args);
+  }
+
+  /** One clone round trip and its three answers: done, needs the terminal, or unfinished from before. */
+  private async sendClone(args: Record<string, unknown>): Promise<void> {
     const result = await this.runOperation("clone-into-vault", args);
     if (!result) return;
     if (!result.ok) {
+      if (result.error?.code === "CLONE_UNFINISHED") return this.offerCloneResume(args, result);
       if (needsTermuxCredentials(result.error?.stderr, result.error?.stdout)) {
         return this.offerCloneViaTermux(args, result);
       }
       return this.renderMutationError("Native Git: clone failed", result);
     }
     this.reportCloneOutcome(result);
+  }
+
+  /**
+   * A previous download may have been interrupted. Reuse what Git can recover
+   * without promising a resumable transfer.
+   */
+  private offerCloneResume(args: Record<string, unknown>, result: BridgeResult): void {
+    const kb = parseInt(result.data?.unfinishedKb ?? "0", 10);
+    const have = Number.isFinite(kb) && kb > 0 ? `${formatSize(kb)} already downloaded` : "a download already started";
+    new ResultModal(
+      this.app,
+      "An earlier download was interrupted",
+      [
+        `There is ${have} for ${redactRemoteUrl(String(args.url))}.`,
+        "Continue keeps what arrived complete and downloads the rest. Start over discards it and downloads everything again.",
+      ],
+      {
+        actions: [
+          {
+            label: "Continue the download",
+            cta: true,
+            onClick: () => void this.sendClone({ ...args, resume: true, fresh: undefined }),
+          },
+          {
+            label: "Start over",
+            onClick: () => void this.sendClone({ ...args, fresh: true, resume: undefined }),
+          },
+        ],
+      }
+    ).open();
   }
 
   /**
@@ -2709,15 +2878,7 @@ export default class NativeGitBridgePlugin extends Plugin {
    * as an ordinary failure whose message says what to do.
    */
   private async finishManualClone(args: Record<string, unknown>): Promise<void> {
-    const result = await this.runOperation("clone-into-vault", args);
-    if (!result) return;
-    if (!result.ok) {
-      if (needsTermuxCredentials(result.error?.stderr, result.error?.stdout)) {
-        return this.offerCloneViaTermux(args, result);
-      }
-      return this.renderMutationError("Native Git: clone failed", result);
-    }
-    this.reportCloneOutcome(result);
+    await this.sendClone(args);
   }
 
   /**
@@ -2763,7 +2924,18 @@ export default class NativeGitBridgePlugin extends Plugin {
         ...collisions.slice(0, 10),
         collisions.length > 10 ? `…and ${collisions.length - 10} more` : "",
         "",
-        "Open each one to see the difference, then commit to keep yours or discard to take the repository's version. Files that exist only here were left alone and are simply untracked."
+        result.data?.stagedExisting === "true"
+          ? "Open each one to see the difference, then keep yours (they are staged) or discard to take the repository's version."
+          : "Open each one to see the difference, then commit to keep yours or discard to take the repository's version. Files that exist only here were left alone and are simply untracked."
+      );
+    }
+    if (result.data?.stagedExisting === "true") {
+      const staged = this.lastStatus?.status.staged.length ?? 0;
+      lines.push(
+        "",
+        staged > 0
+          ? `What this vault already held is staged, not committed: ${staged} file${staged === 1 ? "" : "s"}. Sync commits ${staged === 1 ? "it" : "them"} when you choose.`
+          : "This vault held nothing of its own; there is nothing to commit."
       );
     }
     if (result.data?.previousGit) {
@@ -7609,7 +7781,12 @@ export default class NativeGitBridgePlugin extends Plugin {
 
   /** The one-line Termux install command (same one settings shows). */
   installCommand(): string {
-    return bootstrapCommand(this.manifest.version, this.vaultPathOnDevice() ?? "", this.repoPathOnDevice() ?? undefined);
+    return bootstrapCommand(
+      this.manifest.version,
+      this.vaultPathOnDevice() ?? "",
+      this.repoPathOnDevice() ?? undefined,
+      this.app.vault.getName()
+    );
   }
 
   /**

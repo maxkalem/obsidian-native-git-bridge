@@ -112,6 +112,11 @@ export type BridgeAction =
   | "hide-outside-vault"
   | "gitignore-remove"
   /**
+   * The remote's branches and its default, before anything is cloned (v18),
+   * so the plugin can ask which one to follow. Answers in the bootstrap state.
+   */
+  | "remote-branches"
+  /**
    * Read-only triage for the unified repair (v16): the stale-lock facts (the
    * lock's existence and age, live processes with their names), the set-aside
    * previous repositories, and the ordinary status fields, in one round trip.
@@ -168,6 +173,7 @@ export const ACTION_MIN_RUNNER: ReadonlyMap<BridgeAction, number> = new Map([
   ["gitignore-add", 18],
   ["gitignore-remove", 18],
   ["hide-outside-vault", 18],
+  ["remote-branches", 18],
 ]);
 
 /** Actions that may modify repository state; serialized behind the operation lock. */
@@ -261,7 +267,12 @@ export type KnownBridgeErrorCode =
   /** The profile's repository is gone or is no longer a work tree (runner v10+). */
   | "REPO_MISSING"
   /** Refusing to initialise or clone over a repository that already exists (v11). */
-  | "REPO_EXISTS";
+  | "REPO_EXISTS"
+  /**
+   * A download for this remote was started and did not finish (v18). The
+   * plugin offers to continue it (`args.resume`) or start over (`args.fresh`).
+   */
+  | "CLONE_UNFINISHED";
 
 /**
  * `(string & {})` keeps the literals visible to autocompletion while still
