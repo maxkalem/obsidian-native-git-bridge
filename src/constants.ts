@@ -198,6 +198,13 @@ export const PAIRING_FILE = "pairing.json";
 export const CLAIM_FILE = "claim.json";
 
 /**
+ * The runner's answer to a claim it will not honour: `{code, message}`, its
+ * own words, no secret. Without it a refusal looked exactly like a runner
+ * that never ran.
+ */
+export const PAIRING_REFUSED_FILE = "pairing-refused.json";
+
+/**
  * Written by this vault when the user says the repository is a folder ABOVE
  * it, read by the INSTALLER (never the runner) on the run the user starts by
  * pasting the install command. A claim may only point downward (ADR-003, T13);

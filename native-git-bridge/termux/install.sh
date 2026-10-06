@@ -1141,7 +1141,15 @@ if [ -n "$INTENT_CLONE" ] || [ "$INTENT_CREATE" = "true" ] || [ "$INTENT_HIDE" =
   fi
   if [ -n "$QUEUED_HIDE_ID" ]; then
     if jq -e '.ok == true' "$RUNTIME_DIR/results/$QUEUED_HIDE_ID.json" >/dev/null 2>&1; then
-      say "-- Hidden outside the vault on this device: $(jq -r '.data.sparseHiddenOutside // ""' "$RUNTIME_DIR/results/$QUEUED_HIDE_ID.json" | tr '\n' ' ')"
+      # `hiddenOutside` is what this run hid through the sparse rules and
+      # `excludedOutside` what it excluded locally; both are empty when an
+      # earlier run already did the work.
+      HIDDEN_NOW="$(jq -r '[.data.hiddenOutside // "", .data.excludedOutside // ""] | join("\n")' "$RUNTIME_DIR/results/$QUEUED_HIDE_ID.json" | tr '\n' ' ' | sed 's/  */ /g; s/^ //; s/ $//')"
+      if [ -n "$HIDDEN_NOW" ]; then
+        say "-- Hidden outside the vault on this device: $HIDDEN_NOW"
+      else
+        say "-- Nothing outside the vault needed hiding on this device."
+      fi
     else
       saybad "-- Hiding the folders outside the vault did not finish: $(jq -r '.error.message // "no result"' "$RUNTIME_DIR/results/$QUEUED_HIDE_ID.json" 2>/dev/null || echo 'no result'). The plugin offers it again under Set up repository."
     fi

@@ -1242,6 +1242,15 @@ printf '{"createdAt":"%s"}\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
 BEFORE_N="$(ls "$BCONF"/profiles/*.conf | wc -l)"
 brun >/dev/null
 check '[ "$(ls "$BCONF"/profiles/*.conf | wc -l)" = "$BEFORE_N" ]' "a plain claim still needs a repository (only bootstrap claims may pair without one)"
+# Report a refused claim so the plugin can distinguish rejection from a timeout.
+NA_RT="$BOOT/NotAsked/.obsidian/plugins/native-git-bridge/runtime"
+check 'jq -e ".code == \"NOT_A_REPOSITORY\" and (.message | length > 0)" "$NA_RT/pairing-refused.json" >/dev/null' "the refused claim is answered with a code and a sentence"
+check '[ ! -f "$NA_RT/claim.json" ]' "…and the refused claim is consumed, not refused again on every run"
+check '[ ! -f "$NA_RT/pairing.json" ]' "…and no pairing file is written for it"
+# The installer's "Hidden outside the vault" line reads the fields the runner
+# writes. It read a field that does not exist, so the line was always empty.
+check '! grep -q "sparseHiddenOutside" "$SCRIPT_DIR/native-git-bridge/termux/install.sh"' "the installer no longer reads a result field the runner never writes"
+check 'grep -q "obj_from_fields hiddenOutside " "$SCRIPT_DIR/native-git-bridge/termux/native-git-bridge-runner.sh" && grep -q "\.data\.hiddenOutside" "$SCRIPT_DIR/native-git-bridge/termux/install.sh"' "…it reads hiddenOutside, the field hide-outside-vault answers with"
 
 echo "# phase 7: remote-branches lists the remote before anything is cloned"
 # Bootstrap state (no repository yet): the question has to be answerable

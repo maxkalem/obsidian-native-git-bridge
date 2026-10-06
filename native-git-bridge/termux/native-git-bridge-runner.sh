@@ -741,10 +741,13 @@ compute_root_offset() {
   fi
 }
 
+# Trust the selected path for this check only. Shared storage ownership can
+# otherwise hide an existing clone.
 dir_is_own_worktree() { # $1 dir
   [ -d "$1" ] || return 1
   local top
-  top="$(GIT_CEILING_DIRECTORIES="$(dirname "$1")" git -C "$1" rev-parse --show-toplevel 2>/dev/null || true)"
+  top="$(GIT_CEILING_DIRECTORIES="$(dirname "$1")" GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="$1" \
+    git -C "$1" rev-parse --show-toplevel 2>/dev/null || true)"
   [ -n "$top" ] || return 1
   [ "$(realpath "$top" 2>/dev/null)" = "$(realpath "$1" 2>/dev/null)" ]
 }
@@ -794,21 +797,18 @@ relocate_profiles() { # $1..$n = marker files
   done
 }
 
-# A vault that has no profile yet asks for one by writing runtime/claim.json.
-# The token is generated HERE, in Termux: nothing a claim file contains is
-# trusted, so a stray file can at most cause an empty profile for a repository
-# the user already opened as a vault on this device.
-#
-# The one thing a claim may say about the repository's location (ADR-003) is
-# `repoInVault`, a relative offset BELOW the vault: the repository is then
-# `<vault>/<offset>` rather than the vault itself. Relative and downward only,
-# so a claim can never name a directory the user did not open as a vault; the
-# other arrangement — the repository ABOVE the vault — is reachable from the
-# installer alone, where the user types both paths at a terminal (threat
-# model T13). The offset is validated in shape, resolved, and checked to stay
-# under the vault, because a segment can be a symlink; and the directory has
-# to exist already — the plugin creates it inside its own vault before asking,
-# so adoption itself creates nothing.
+# Generate the token in Termux. A claim may select an existing directory below
+# the vault only after resolving symlinks. Only the installer can pair an
+# ancestor (T13). Return a local refusal reason in pairing.json so the plugin
+# can stop waiting.
+refuse_claim() { # $1 claim file, $2 code, $3 message
+  local runtime; runtime="$(dirname "$1")"
+  printf '{"code":"%s","message":"%s","createdAt":"%s"}\n' "$2" "$3" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    > "$runtime/pairing-refused.json.tmp" 2>/dev/null &&
+    mv "$runtime/pairing-refused.json.tmp" "$runtime/pairing-refused.json" 2>/dev/null || true
+  rm -f "$1" 2>/dev/null || true
+}
+
 adopt_claims() { # $1..$n = marker files
   local cf vault created age now id token runtime repo offset canon_v canon_r cfg
   for cf in "$@"; do
@@ -838,6 +838,7 @@ adopt_claims() { # $1..$n = marker files
       repo="$vault/$offset"
       if [ ! -d "$repo" ]; then
         log "CLAIM $vault names a repository folder that does not exist ($offset); not pairing it"
+        refuse_claim "$cf" NO_FOLDER "The folder chosen for the repository does not exist in this vault."
         continue
       fi
       canon_v="$(canon_dir "$vault")"
@@ -873,10 +874,12 @@ adopt_claims() { # $1..$n = marker files
     if ! dir_is_own_worktree "$repo"; then
       if [ "$(jq -r '.bootstrap // false' "$cf" 2>/dev/null || echo false)" != "true" ]; then
         log "CLAIM $repo is not a git repository of its own; not pairing it"
+        refuse_claim "$cf" NOT_A_REPOSITORY "The folder has a .git, but git does not accept it as a repository of its own."
         continue
       fi
       if [ ! -d "$repo" ] || [ ! -w "$repo" ]; then
         log "CLAIM $repo is not a writable directory; not pairing it"
+        refuse_claim "$cf" NOT_WRITABLE "Termux cannot write to the folder chosen for the repository."
         continue
       fi
       log "CLAIM $repo has no repository yet; pairing it for bootstrap"

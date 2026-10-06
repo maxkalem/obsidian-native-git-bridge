@@ -65,6 +65,12 @@ export class NativeGitBridgeSettingTab extends PluginSettingTab {
       case "device":
         await this.plugin.updateDeviceSettings(this.deviceWrite(field, value));
         if (field === "enabledOnThisDevice") this.update();
+        // A number outside its range is stored as the nearest allowed value;
+        // the field has to show what was stored, not what was typed.
+        if (typeof value === "number" || NUMERIC_DEVICE_FIELDS.has(field)) {
+          const stored = this.plugin.deviceSettings[field as keyof DeviceLocalSettings];
+          if (typeof stored === "number" && stored !== Number(value)) this.update();
+        }
         if (field === "statusRefreshSeconds") this.plugin.restartStatusPoll();
         return;
       case "shared":
@@ -124,7 +130,10 @@ export class NativeGitBridgeSettingTab extends PluginSettingTab {
    * below are the ones the operations can live with.
    */
   private deviceWrite(field: string, value: unknown): Partial<DeviceLocalSettings> {
-    const d = DEFAULT_DEVICE_SETTINGS;
+    // What an emptied or unreadable number field falls back to is the value
+    // already stored, not the default: clearing a field to retype it must not
+    // write anything, least of all a different number.
+    const d = { ...DEFAULT_DEVICE_SETTINGS, ...this.plugin.deviceSettings };
     switch (field) {
       case "authToken":
       case "repoPathHint":
@@ -874,7 +883,7 @@ export class NativeGitBridgeSettingTab extends PluginSettingTab {
       {
         name: "Shallow depth",
         desc: "How many newest commits stay when shallow history is enabled. Takes effect on the next enable.",
-        control: { type: "number", key: "device.shallowDepth", min: 1, max: 100000, step: 1, placeholder: "100" },
+        control: { type: "number", key: "device.shallowDepth", step: 1, placeholder: "100" },
       },
       {
         name: "Partial clone (blob:none)",
@@ -916,7 +925,7 @@ export class NativeGitBridgeSettingTab extends PluginSettingTab {
       {
         name: "Minimum interval between automatic syncs (minutes)",
         desc: "A debounce between any two automatic syncs (periodic, on open, on close). Lower it to let them run closer together.",
-        control: { type: "number", key: "device.minAutoSyncIntervalMinutes", min: 1, step: 1 },
+        control: { type: "number", key: "device.minAutoSyncIntervalMinutes", step: 1 },
       },
       {
         name: "Only sync on Wi-Fi (best effort)",
@@ -948,7 +957,9 @@ export class NativeGitBridgeSettingTab extends PluginSettingTab {
           "and cloning has its own much larger budget: those wait for a network, not for git. " +
           "Giving up does not stop the runner — it finishes what it started, and a result that lands " +
           "later is picked up — so a short value buys nothing but alarming windows.",
-        control: { type: "number", key: "device.opTimeoutSeconds", min: 10, max: 3600, step: 1 },
+        // Let deviceWrite validate the number so an invalid entry gets feedback
+        // instead of silently retaining the old value.
+        control: { type: "number", key: "device.opTimeoutSeconds", step: 1 },
       },
       {
         name: "Companion intent URI template",
@@ -993,6 +1004,18 @@ function splitKey(key: string): [string, string] {
 }
 
 /** An integer within [min, max], or the fallback when the input is not a number. */
+/** Device fields whose control is a number and whose stored value is clamped. */
+const NUMERIC_DEVICE_FIELDS = new Set([
+  "opTimeoutSeconds",
+  "statusRefreshSeconds",
+  "shallowDepth",
+  "recentCommitMessagesMax",
+  "periodicSyncMinutes",
+  "minAutoSyncIntervalMinutes",
+  "rowsPerGroup",
+  "diffLimitKb",
+]);
+
 function clampInt(value: unknown, min: number, max: number, fallback: number): number {
   const n = typeof value === "number" ? value : parseInt(String(value ?? ""), 10);
   if (!Number.isFinite(n)) return fallback;

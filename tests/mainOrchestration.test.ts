@@ -3770,3 +3770,124 @@ describe("runner version advice", () => {
     expect(await adviceFor(0)).toEqual([]);
   });
 });
+
+/** Settings, pairing and exclusions may change while the plugin is running. Check that subsequent actions use current values without requiring a restart. */
+describe("what changes while the plugin runs takes effect without a restart", () => {
+  const TOKEN = "f0e1d2c3b4a5968778695a4b3c2d1e0f";
+
+  it("a new periodic interval restarts the timer, and 0 stops it", async () => {
+    const h = await loadPlugin();
+    await enableBridge(h);
+    // A new installation starts with a timer already: the default is on.
+    await h.plugin.updateDeviceSettings({ periodicSyncMinutes: 0 });
+    expect((h.plugin as Any).periodicSyncId).toBeNull();
+    await h.plugin.updateDeviceSettings({ periodicSyncMinutes: 15 });
+    const first = (h.plugin as Any).periodicSyncId;
+    expect(first).not.toBeNull();
+    await h.plugin.updateDeviceSettings({ periodicSyncMinutes: 30 });
+    expect((h.plugin as Any).periodicSyncId).not.toBe(first);
+    // An unrelated setting leaves the running timer alone.
+    const second = (h.plugin as Any).periodicSyncId;
+    await h.plugin.updateDeviceSettings({ rowsPerGroup: 20 });
+    expect((h.plugin as Any).periodicSyncId).toBe(second);
+    await h.plugin.updateDeviceSettings({ periodicSyncMinutes: 0 });
+    expect((h.plugin as Any).periodicSyncId).toBeNull();
+    h.plugin.onunload?.();
+  });
+
+  it("sync-on-close follows the setting at the moment Obsidian leaves the screen", async () => {
+    const h = await loadPlugin();
+    await enableBridge(h);
+    h.runner.onTrigger = null;
+    h.app.fireVault("modify", { path: "Notes/a.md" });
+    (h.plugin as Any).onLeavingForeground("blur");
+    await new Promise((r) => setTimeout(r, 0));
+    expect(requestFiles(h.adapter)).toHaveLength(0);
+    await h.plugin.updateDeviceSettings({ autoSyncOnClose: true });
+    (h.plugin as Any).onLeavingForeground("blur");
+    await new Promise((r) => setTimeout(r, 0));
+    expect(requestFiles(h.adapter)).toHaveLength(1);
+  });
+
+  it("an unpaired vault imports the installer's pairing file when Obsidian comes back", async () => {
+    const h = await loadPlugin();
+    h.app.workspace.fireLayoutReady();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(h.plugin.deviceSettings.authToken).toBe("");
+    const pairingPath = `${paths.root}/pairing.json`;
+    h.adapter.files.set(pairingPath, JSON.stringify({ token: TOKEN, repoPath: "/storage/emulated/0/NGB", vaultInRepo: "docs" }));
+    await (h.plugin as Any).onReturnToForeground();
+    expect(h.plugin.deviceSettings.authToken).toBe(TOKEN);
+    expect(h.plugin.deviceSettings.vaultInRepo).toBe("docs");
+    expect(h.adapter.files.has(pairingPath)).toBe(false);
+  });
+
+  it("a PAIRED vault does not look for a pairing file on return: replacing a token is asked at start only", async () => {
+    const h = await loadPlugin();
+    await enableBridge(h);
+    const before = h.plugin.deviceSettings.authToken;
+    const pairingPath = `${paths.root}/pairing.json`;
+    h.adapter.files.set(pairingPath, JSON.stringify({ token: TOKEN }));
+    await (h.plugin as Any).onReturnToForeground();
+    expect(h.plugin.deviceSettings.authToken).toBe(before);
+    expect(h.adapter.files.has(pairingPath)).toBe(true);
+  });
+
+  it("a status that changes an ignore list tells the settings tab, and one that does not stays quiet", async () => {
+    const h = await loadPlugin();
+    await enableBridge(h);
+    h.useFastClient();
+    answerWith(h, (req: Any) => JSON.parse(okStatusResult(req.id, RUNNER_MIN_VERSION, { excludeList: "/ngb-log-*.md\n" })));
+    const tab = (h.plugin as Any).settingTab;
+    const before = tab.__updates;
+    await h.plugin.cmdStatus(true);
+    expect(h.plugin.currentExcludeLines()).toEqual(["/ngb-log-*.md"]);
+    expect(tab.__updates).toBe(before + 1);
+    await h.plugin.cmdStatus(true);
+    expect(tab.__updates).toBe(before + 1);
+  });
+
+  it("shows the runner's refusal of a pairing request instead of waiting for an answer that will not come", async () => {
+    const h = await loadPlugin();
+    __setPlatformAndroid(true);
+    h.plugin.pairingPollMs = 1;
+    h.plugin.pairingWaitMs = 200;
+    const refused = `${paths.root}/pairing-refused.json`;
+    h.runner.onTrigger = () => {
+      h.adapter.files.set(
+        refused,
+        JSON.stringify({ code: "NOT_A_REPOSITORY", message: "The folder has a .git, but git does not accept it as a repository of its own." })
+      );
+    };
+    const ok = await h.plugin.cmdPairThisVault();
+    expect(ok).toBe(false);
+    expect(__modalTitles).toContain("Termux did not pair this vault");
+    expect(__modalTitles).not.toContain("No answer from Termux yet");
+    expect(h.adapter.files.has(refused)).toBe(false);
+  });
+
+  it("a refusal left from an earlier attempt is not taken for the answer to a new one", async () => {
+    const h = await loadPlugin();
+    __setPlatformAndroid(true);
+    h.plugin.pairingPollMs = 1;
+    h.plugin.pairingWaitMs = 10;
+    h.adapter.files.set(`${paths.root}/pairing-refused.json`, JSON.stringify({ code: "NO_FOLDER", message: "old" }));
+    h.runner.onTrigger = null;
+    await h.plugin.cmdPairThisVault();
+    expect(__modalTitles).not.toContain("Termux did not pair this vault");
+    expect(__modalTitles).toContain("No answer from Termux yet");
+  });
+
+  it("a number below its range is stored as the nearest allowed one and the tab is told; an emptied field writes nothing new", async () => {
+    const h = await loadPlugin();
+    const tab = new NativeGitBridgeSettingTab(h.app, h.plugin) as Any;
+    const before = tab.__updates;
+    await tab.setControlValue("device.opTimeoutSeconds", 5);
+    expect(h.plugin.deviceSettings.opTimeoutSeconds).toBe(10);
+    expect(tab.__updates).toBe(before + 1);
+    await tab.setControlValue("device.opTimeoutSeconds", "");
+    expect(h.plugin.deviceSettings.opTimeoutSeconds).toBe(10);
+    await tab.setControlValue("device.opTimeoutSeconds", 120);
+    expect(h.plugin.deviceSettings.opTimeoutSeconds).toBe(120);
+  });
+});

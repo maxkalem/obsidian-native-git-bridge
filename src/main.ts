@@ -151,6 +151,7 @@ import {
   LONG_OPERATION_SECONDS,
   COMPANION_SETUP_URI,
   CLAIM_FILE,
+  PAIRING_REFUSED_FILE,
   SETUP_FILE,
   PAIRING_FILE,
   PAIRING_WAIT_MS,
@@ -377,6 +378,7 @@ export default class NativeGitBridgePlugin extends Plugin {
   client!: BridgeClient;
   lock!: OperationLock;
   statusBar: StatusBarController | null = null;
+  private settingTab: NativeGitBridgeSettingTab | null = null;
   /**
    * The file explorer's signs: a lookup table rebuilt from every status, and
    * the controller that paints it onto rows it does not own. The table is
@@ -727,7 +729,8 @@ export default class NativeGitBridgePlugin extends Plugin {
     // other theme's values written into their style attribute until told.
     this.registerEvent(this.app.workspace.on("css-change", () => this.refreshDiffPanes()));
 
-    this.addSettingTab(new NativeGitBridgeSettingTab(this.app, this));
+    this.settingTab = new NativeGitBridgeSettingTab(this.app, this);
+    this.addSettingTab(this.settingTab);
     this.registerCommands();
     this.registerFileMenu();
     this.explorerSigns.attach(this);
@@ -1169,26 +1172,48 @@ export default class NativeGitBridgePlugin extends Plugin {
     await this.cmdStatus(true);
   }
 
+  private periodicSyncId: number | null = null;
+
+  /** Restart the periodic timer when its setting changes. */
+  restartPeriodicSync(): void {
+    if (this.periodicSyncId !== null) {
+      window.clearInterval(this.periodicSyncId);
+      this.periodicSyncId = null;
+    }
+    const minutes = Math.floor(this.deviceSettings.periodicSyncMinutes);
+    if (!Number.isFinite(minutes) || minutes <= 0) return;
+    this.periodicSyncId = window.setInterval(() => {
+      void this.maybeAutoSync("periodic");
+    }, minutes * 60_000);
+    this.registerInterval(this.periodicSyncId);
+  }
+
   private registerAutomaticActions(): void {
     this.restartStatusPoll();
-    const s = this.deviceSettings;
-    if (s.periodicSyncMinutes > 0) {
-      this.registerInterval(
-        window.setInterval(() => {
-          void this.maybeAutoSync("periodic");
-        }, s.periodicSyncMinutes * 60_000)
-      );
-    }
-    if (s.autoSyncOnClose) {
-      // Trigger sync on blur while Android still allows a foreground launch. Use
-      // visibilitychange as a fallback and suppress duplicate requests within the
-      // minimum interval.
-      this.registerDomEvent(window, "blur", () => void this.queueSyncAndForget("blur"));
-      const onHide = () => {
-        if (document.visibilityState === "hidden") void this.queueSyncAndForget("hide");
-      };
-      this.registerDomEvent(document, "visibilitychange", onHide);
-    }
+    this.restartPeriodicSync();
+    // Trigger sync on blur while Android still allows a foreground launch. Use
+    // visibilitychange as a fallback and suppress duplicate requests within the minimum
+    // interval.
+    this.registerDomEvent(window, "blur", () => this.onLeavingForeground("blur"));
+    this.registerDomEvent(document, "visibilitychange", () => {
+      if (document.visibilityState === "hidden") this.onLeavingForeground("hide");
+      else void this.onReturnToForeground();
+    });
+  }
+
+  /** Obsidian is losing the screen: sync-on-close, if the user has it on. */
+  private onLeavingForeground(moment: "blur" | "hide"): void {
+    if (!this.deviceSettings.autoSyncOnClose) return;
+    void this.queueSyncAndForget(moment);
+  }
+
+  /**
+   * On return from Termux, check for a completed install without repeating
+   * startup prompts.
+   */
+  private async onReturnToForeground(): Promise<void> {
+    if (this.deviceSettings.authToken !== "") return;
+    await this.tryImportPairing();
   }
 
   private async maybeAutoSync(reason: string): Promise<void> {
@@ -1561,6 +1586,7 @@ export default class NativeGitBridgePlugin extends Plugin {
     const root = new RuntimePaths(this.app.vault.configDir).root;
     const claimPath = `${root}/${CLAIM_FILE}`;
     const pairingPath = `${root}/${PAIRING_FILE}`;
+    const refusedPath = `${root}/${PAIRING_REFUSED_FILE}`;
     let repoInVault = "";
     if (opts.repoInVault !== undefined) {
       const choice = this.checkRepoFolderChoice(opts.repoInVault);
@@ -1590,6 +1616,8 @@ export default class NativeGitBridgePlugin extends Plugin {
     }
     try {
       await this.client.ensureRuntimeDirs();
+      // An answer to an earlier attempt is not an answer to this one.
+      if (await adapter.exists(refusedPath)) await adapter.remove(refusedPath);
       await adapter.write(
         claimPath,
         JSON.stringify(
@@ -1634,6 +1662,20 @@ export default class NativeGitBridgePlugin extends Plugin {
           return true;
         }
       }
+      const refusal = await this.readPairingRefusal(refusedPath);
+      if (refusal !== null) {
+        this.log.add("warn", "pairing", `Termux refused to pair this vault: ${refusal}`);
+        new ResultModal(
+          this.app,
+          "Termux did not pair this vault",
+          [
+            refusal,
+            "Nothing was changed. Set up repository offers the ways out: create a repository here, clone one, or choose another folder.",
+          ],
+          { isError: true }
+        ).open();
+        return false;
+      }
       if (Date.now() >= deadline) break;
     }
     new ResultModal(
@@ -1656,6 +1698,30 @@ export default class NativeGitBridgePlugin extends Plugin {
       }
     ).open();
     return false;
+  }
+
+  /**
+   * Distinguish an unanswered pairing request from a refusal that omitted the
+   * reason.
+   */
+  private async readPairingRefusal(path: string): Promise<string | null> {
+    const adapter = this.app.vault.adapter;
+    try {
+      if (!(await adapter.exists(path))) return null;
+      const raw = await adapter.read(path);
+      await adapter.remove(path);
+      let message = "";
+      try {
+        const parsed: unknown = JSON.parse(raw);
+        const m = (parsed as { message?: unknown } | null)?.message;
+        if (typeof m === "string" && m.length <= 300) message = m.trim();
+      } catch {
+        /* an unreadable refusal is still a refusal */
+      }
+      return message !== "" ? message : "Termux refused the request and gave no reason.";
+    } catch {
+      return null;
+    }
   }
 
   /**
@@ -3068,13 +3134,18 @@ export default class NativeGitBridgePlugin extends Plugin {
   // -------------------------------------------------------------- settings
 
   async updateDeviceSettings(patch: Partial<DeviceLocalSettings>): Promise<void> {
+    const periodicBefore = this.deviceSettings.periodicSyncMinutes;
     this.deviceSettings = this.store.write(patch);
+    if (this.deviceSettings.periodicSyncMinutes !== periodicBefore) this.restartPeriodicSync();
     this.refreshStatusBarIdle();
   }
 
   async resetDeviceSettings(): Promise<void> {
     this.store.reset();
     this.deviceSettings = this.store.read();
+    // The timers were set from the values that are gone now.
+    this.restartStatusPoll();
+    this.restartPeriodicSync();
     this.refreshStatusBarIdle();
     new Notice("Native Git Bridge: device-local settings reset.");
   }
@@ -4527,6 +4598,11 @@ export default class NativeGitBridgePlugin extends Plugin {
     return this.excludeLines;
   }
 
+  /** The two ignore lists as one comparable value. */
+  private ruleListsStamp(): string {
+    return JSON.stringify([this.gitignoreLines, this.excludeLines]);
+  }
+
   private absorbExcludeList(raw: string | undefined): void {
     if (raw === undefined) return;
     this.excludeLines = parseIgnoreEntries(raw);
@@ -5129,9 +5205,13 @@ export default class NativeGitBridgePlugin extends Plugin {
     // synchronously whether a path is ignored, so the cache has to be there
     // before it is asked — and a startup round trip to warm a cache would
     // cost the user ten seconds of Termux for nothing.
+    const rulesBefore = this.ruleListsStamp();
     this.absorbGitignoreList(d.gitignoreList);
     // Use the exclude file returned with status to avoid another Termux request.
     this.absorbExcludeList(d.excludeList);
+    // Refresh ignore settings with the new rules so their count agrees with the
+    // displayed list.
+    if (this.ruleListsStamp() !== rulesBefore) this.settingTab?.update();
     if (d.branchInfo) this.repoMissingReported = false;
     if (typeof d.rescueBranches === "string") this.offerRescueCleanup(d.rescueBranches);
     if (!d.branchInfo) return;

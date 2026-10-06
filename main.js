@@ -1,6 +1,6 @@
 /*
 Obsidian Native Git Bridge - bundled output.
-Build: 261126.1544759
+Build: 261130.1207829
 */
 "use strict";
 var __defProp = Object.defineProperty;
@@ -36,7 +36,7 @@ var import_obsidian17 = require("obsidian");
 // src/constants.ts
 var PLUGIN_ID = "native-git-bridge";
 var PROTOCOL_VERSION = 1;
-var BUILD_STAMP = true ? "261126.1544759" : "dev";
+var BUILD_STAMP = true ? "261130.1207829" : "dev";
 var RUNNER_MIN_VERSION = 12;
 var RUNNER_SHIPPED_VERSION = 18;
 var COMPANION_MIN_VERSION = "0.4.1";
@@ -114,6 +114,7 @@ function bootstrapCommandLocal(vaultPath, configDir, repoPath) {
 }
 var PAIRING_FILE = "pairing.json";
 var CLAIM_FILE = "claim.json";
+var PAIRING_REFUSED_FILE = "pairing-refused.json";
 var SETUP_FILE = "setup.json";
 var PROFILE_MARKER_FILE = "profile.json";
 var PAIRING_WAIT_MS = 2e4;
@@ -1563,6 +1564,10 @@ var NativeGitBridgeSettingTab = class extends import_obsidian4.PluginSettingTab 
       case "device":
         await this.plugin.updateDeviceSettings(this.deviceWrite(field, value));
         if (field === "enabledOnThisDevice") this.update();
+        if (typeof value === "number" || NUMERIC_DEVICE_FIELDS.has(field)) {
+          const stored = this.plugin.deviceSettings[field];
+          if (typeof stored === "number" && stored !== Number(value)) this.update();
+        }
         if (field === "statusRefreshSeconds") this.plugin.restartStatusPoll();
         return;
       case "shared":
@@ -1614,7 +1619,7 @@ var NativeGitBridgeSettingTab = class extends import_obsidian4.PluginSettingTab 
    * below are the ones the operations can live with.
    */
   deviceWrite(field, value) {
-    const d = DEFAULT_DEVICE_SETTINGS;
+    const d = { ...DEFAULT_DEVICE_SETTINGS, ...this.plugin.deviceSettings };
     switch (field) {
       case "authToken":
       case "repoPathHint":
@@ -2213,7 +2218,7 @@ var NativeGitBridgeSettingTab = class extends import_obsidian4.PluginSettingTab 
       {
         name: "Shallow depth",
         desc: "How many newest commits stay when shallow history is enabled. Takes effect on the next enable.",
-        control: { type: "number", key: "device.shallowDepth", min: 1, max: 1e5, step: 1, placeholder: "100" }
+        control: { type: "number", key: "device.shallowDepth", step: 1, placeholder: "100" }
       },
       {
         name: "Partial clone (blob:none)",
@@ -2246,7 +2251,7 @@ var NativeGitBridgeSettingTab = class extends import_obsidian4.PluginSettingTab 
       {
         name: "Minimum interval between automatic syncs (minutes)",
         desc: "A debounce between any two automatic syncs (periodic, on open, on close). Lower it to let them run closer together.",
-        control: { type: "number", key: "device.minAutoSyncIntervalMinutes", min: 1, step: 1 }
+        control: { type: "number", key: "device.minAutoSyncIntervalMinutes", step: 1 }
       },
       {
         name: "Only sync on Wi-Fi (best effort)",
@@ -2269,7 +2274,9 @@ var NativeGitBridgeSettingTab = class extends import_obsidian4.PluginSettingTab 
       {
         name: "Operation timeout (seconds)",
         desc: `How long to wait for the runner before giving up. Default ${DEFAULT_DEVICE_SETTINGS.opTimeoutSeconds}. Fetch, pull, push and sync never get less than ${MIN_NETWORK_TIMEOUT_SECONDS}s whatever is set here, and cloning has its own much larger budget: those wait for a network, not for git. Giving up does not stop the runner \u2014 it finishes what it started, and a result that lands later is picked up \u2014 so a short value buys nothing but alarming windows.`,
-        control: { type: "number", key: "device.opTimeoutSeconds", min: 10, max: 3600, step: 1 }
+        // Let deviceWrite validate the number so an invalid entry gets feedback
+        // instead of silently retaining the old value.
+        control: { type: "number", key: "device.opTimeoutSeconds", step: 1 }
       },
       {
         name: "Companion intent URI template",
@@ -2307,6 +2314,16 @@ function splitKey(key) {
   const i = key.indexOf(".");
   return i < 0 ? [key, ""] : [key.slice(0, i), key.slice(i + 1)];
 }
+var NUMERIC_DEVICE_FIELDS = /* @__PURE__ */ new Set([
+  "opTimeoutSeconds",
+  "statusRefreshSeconds",
+  "shallowDepth",
+  "recentCommitMessagesMax",
+  "periodicSyncMinutes",
+  "minAutoSyncIntervalMinutes",
+  "rowsPerGroup",
+  "diffLimitKb"
+]);
 function clampInt(value, min, max, fallback) {
   const n = typeof value === "number" ? value : parseInt(String(value ?? ""), 10);
   if (!Number.isFinite(n)) return fallback;
@@ -7548,6 +7565,7 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
     super(...arguments);
     this.sharedPrefs = { ...DEFAULT_SHARED_PREFS };
     this.statusBar = null;
+    this.settingTab = null;
     /**
      * The file explorer's signs: a lookup table rebuilt from every status, and
      * the controller that paints it onto rows it does not own. The table is
@@ -7626,6 +7644,7 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
     /** The confirmed half of the explorer table, for the predictions to check against. */
     this.confirmedSignTable = /* @__PURE__ */ new Map();
     this.statusPollId = null;
+    this.periodicSyncId = null;
     /**
      * Ask Termux to pair THIS vault, without re-running the installer.
      *
@@ -7907,7 +7926,8 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
       })
     );
     this.registerEvent(this.app.workspace.on("css-change", () => this.refreshDiffPanes()));
-    this.addSettingTab(new NativeGitBridgeSettingTab(this.app, this));
+    this.settingTab = new NativeGitBridgeSettingTab(this.app, this);
+    this.addSettingTab(this.settingTab);
     this.registerCommands();
     this.registerFileMenu();
     this.explorerSigns.attach(this);
@@ -8269,23 +8289,40 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
     if (this.app.workspace.getLeavesOfType(NGB_STATUS_VIEW).length === 0) return;
     await this.cmdStatus(true);
   }
+  /** Restart the periodic timer when its setting changes. */
+  restartPeriodicSync() {
+    if (this.periodicSyncId !== null) {
+      window.clearInterval(this.periodicSyncId);
+      this.periodicSyncId = null;
+    }
+    const minutes = Math.floor(this.deviceSettings.periodicSyncMinutes);
+    if (!Number.isFinite(minutes) || minutes <= 0) return;
+    this.periodicSyncId = window.setInterval(() => {
+      void this.maybeAutoSync("periodic");
+    }, minutes * 6e4);
+    this.registerInterval(this.periodicSyncId);
+  }
   registerAutomaticActions() {
     this.restartStatusPoll();
-    const s = this.deviceSettings;
-    if (s.periodicSyncMinutes > 0) {
-      this.registerInterval(
-        window.setInterval(() => {
-          void this.maybeAutoSync("periodic");
-        }, s.periodicSyncMinutes * 6e4)
-      );
-    }
-    if (s.autoSyncOnClose) {
-      this.registerDomEvent(window, "blur", () => void this.queueSyncAndForget("blur"));
-      const onHide = () => {
-        if (document.visibilityState === "hidden") void this.queueSyncAndForget("hide");
-      };
-      this.registerDomEvent(document, "visibilitychange", onHide);
-    }
+    this.restartPeriodicSync();
+    this.registerDomEvent(window, "blur", () => this.onLeavingForeground("blur"));
+    this.registerDomEvent(document, "visibilitychange", () => {
+      if (document.visibilityState === "hidden") this.onLeavingForeground("hide");
+      else void this.onReturnToForeground();
+    });
+  }
+  /** Obsidian is losing the screen: sync-on-close, if the user has it on. */
+  onLeavingForeground(moment) {
+    if (!this.deviceSettings.autoSyncOnClose) return;
+    void this.queueSyncAndForget(moment);
+  }
+  /**
+   * On return from Termux, check for a completed install without repeating
+   * startup prompts.
+   */
+  async onReturnToForeground() {
+    if (this.deviceSettings.authToken !== "") return;
+    await this.tryImportPairing();
   }
   async maybeAutoSync(reason) {
     const s = this.deviceSettings;
@@ -8585,6 +8622,7 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
     const root = new RuntimePaths(this.app.vault.configDir).root;
     const claimPath = `${root}/${CLAIM_FILE}`;
     const pairingPath = `${root}/${PAIRING_FILE}`;
+    const refusedPath = `${root}/${PAIRING_REFUSED_FILE}`;
     let repoInVault = "";
     if (opts.repoInVault !== void 0) {
       const choice = this.checkRepoFolderChoice(opts.repoInVault);
@@ -8607,6 +8645,7 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
     }
     try {
       await this.client.ensureRuntimeDirs();
+      if (await adapter.exists(refusedPath)) await adapter.remove(refusedPath);
       await adapter.write(
         claimPath,
         JSON.stringify(
@@ -8648,6 +8687,20 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
           return true;
         }
       }
+      const refusal = await this.readPairingRefusal(refusedPath);
+      if (refusal !== null) {
+        this.log.add("warn", "pairing", `Termux refused to pair this vault: ${refusal}`);
+        new ResultModal(
+          this.app,
+          "Termux did not pair this vault",
+          [
+            refusal,
+            "Nothing was changed. Set up repository offers the ways out: create a repository here, clone one, or choose another folder."
+          ],
+          { isError: true }
+        ).open();
+        return false;
+      }
       if (Date.now() >= deadline) break;
     }
     new ResultModal(
@@ -8670,6 +8723,28 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
       }
     ).open();
     return false;
+  }
+  /**
+   * Distinguish an unanswered pairing request from a refusal that omitted the
+   * reason.
+   */
+  async readPairingRefusal(path) {
+    const adapter = this.app.vault.adapter;
+    try {
+      if (!await adapter.exists(path)) return null;
+      const raw = await adapter.read(path);
+      await adapter.remove(path);
+      let message = "";
+      try {
+        const parsed = JSON.parse(raw);
+        const m = parsed?.message;
+        if (typeof m === "string" && m.length <= 300) message = m.trim();
+      } catch {
+      }
+      return message !== "" ? message : "Termux refused the request and gave no reason.";
+    } catch {
+      return null;
+    }
   }
   /**
    * Repositories set aside by a re-clone, read from the manifests the runner
@@ -9913,12 +9988,16 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
   }
   // -------------------------------------------------------------- settings
   async updateDeviceSettings(patch) {
+    const periodicBefore = this.deviceSettings.periodicSyncMinutes;
     this.deviceSettings = this.store.write(patch);
+    if (this.deviceSettings.periodicSyncMinutes !== periodicBefore) this.restartPeriodicSync();
     this.refreshStatusBarIdle();
   }
   async resetDeviceSettings() {
     this.store.reset();
     this.deviceSettings = this.store.read();
+    this.restartStatusPoll();
+    this.restartPeriodicSync();
     this.refreshStatusBarIdle();
     new import_obsidian17.Notice("Native Git Bridge: device-local settings reset.");
   }
@@ -11077,6 +11156,10 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
     this.absorbExcludeList(result.data?.excludeList);
     return this.excludeLines;
   }
+  /** The two ignore lists as one comparable value. */
+  ruleListsStamp() {
+    return JSON.stringify([this.gitignoreLines, this.excludeLines]);
+  }
   absorbExcludeList(raw) {
     if (raw === void 0) return;
     this.excludeLines = parseIgnoreEntries(raw);
@@ -11581,8 +11664,10 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
         );
       }
     }
+    const rulesBefore = this.ruleListsStamp();
     this.absorbGitignoreList(d.gitignoreList);
     this.absorbExcludeList(d.excludeList);
+    if (this.ruleListsStamp() !== rulesBefore) this.settingTab?.update();
     if (d.branchInfo) this.repoMissingReported = false;
     if (typeof d.rescueBranches === "string") this.offerRescueCleanup(d.rescueBranches);
     if (!d.branchInfo) return;
