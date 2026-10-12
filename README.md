@@ -7,7 +7,7 @@
 
 ## Description
 
-> **Android only.** This plugin needs Termux and a small companion app; it cannot work on desktop, where it loads, explains itself and disables every operation. On desktop use plain Git or [obsidian-git](https://github.com/Vinzent03/obsidian-git). Its natural habitat is a vault shared between a desktop (any Git tooling) and an Android device (this bridge).
+> **Built for Android.** There the plugin needs Termux and a small companion app. On macOS a first desktop mode exists: the plugin starts the git that is already installed, uses a login that is already on the computer, and so far shows the repository's state and fetches (see [limitations](docs/limitations.md)). On Windows and Linux it loads, explains itself and disables every operation. For everything else on a desktop use plain Git or [obsidian-git](https://github.com/Vinzent03/obsidian-git). Its natural habitat is a vault shared between a desktop (any Git tooling) and an Android device (this bridge).
 
 Native Git for Obsidian on **Android**, executed by the real `git` binary inside **Termux**, with first-class **sparse checkout** support. No isomorphic-git, no HTTP server, no open ports, nothing running in the background.
 

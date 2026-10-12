@@ -19,7 +19,7 @@ import {
 } from "./DeviceLocalSettingsStore";
 import { ConfirmModal } from "../ui/modals";
 import { entryPromptModal, promptNewTemplate, TemplateManagerModal } from "../ui/gitModals";
-import { MIN_NETWORK_TIMEOUT_SECONDS, RUNNER_MIN_VERSION } from "../constants";
+import { DESKTOP_GIT_PATH_KEY, MIN_NETWORK_TIMEOUT_SECONDS, RUNNER_MIN_VERSION } from "../constants";
 import { DEFAULT_COLORS, type NgbColorSet } from "../ui/colors";
 import { formatSize } from "../git/previousRepos";
 import { DEFAULT_COMMIT_DATE_FORMAT } from "../git/commitMessage";
@@ -170,10 +170,58 @@ export class NativeGitBridgeSettingTab extends PluginSettingTab {
 
   // ------------------------------------------------------------ definitions
 
+  /** Limit desktop settings to operations the local backend supports. */
+  private desktopItems(): SettingDefinitionItem[] {
+    return [
+      block("This computer", (el) => {
+        el.createEl("p", {
+          cls: "ngb-settings-note",
+          text:
+            "On this computer the plugin starts the git that is already installed and uses a login that already " +
+            "exists. It stores no password and no token. So far it shows the repository's state and fetches; " +
+            "commit, sync and the rest work on Android only.",
+        });
+        const found = el.createEl("p", { cls: "ngb-settings-note", text: "Looking for git…" });
+        const desktop = this.plugin.desktop;
+        const show = async (): Promise<void> => {
+          if (desktop === null) return;
+          const facts = await desktop.discover();
+          const lines = [
+            facts.git ? `Git: ${facts.git.path} (version ${facts.git.version})` : "Git: not found.",
+            facts.repoDir ? `Repository: ${facts.repoDir}` : "Repository: this vault is not inside one.",
+            facts.loginTried === null
+              ? "Login: not asked yet. The first fetch finds out."
+              : facts.login
+                ? `Login: ${facts.login.label}.`
+                : "Login: none of the logins on this computer was accepted. Sign in once with Git Credential " +
+                  "Manager or GitHub CLI (gh auth login), then press Look again.",
+          ];
+          found.empty();
+          for (const line of lines) found.createDiv({ text: line });
+        };
+        void show();
+
+        const row = el.createDiv({ cls: "ngb-settings-note" });
+        row.createEl("label", { text: "Path to git, if it was not found: " });
+        const input = row.createEl("input", { type: "text" });
+        input.placeholder = "/opt/homebrew/bin/git";
+        input.value = this.plugin.store.getValue(DESKTOP_GIT_PATH_KEY) ?? "";
+        const again = row.createEl("button", { text: "Look again" });
+        again.addEventListener("click", () => {
+          this.plugin.store.setValue(DESKTOP_GIT_PATH_KEY, input.value.trim());
+          desktop?.forget();
+          found.setText("Looking for git…");
+          void show();
+        });
+      }),
+    ];
+  }
+
   getSettingDefinitions(): SettingDefinitionItem[] {
     // The bridge (companion app + Termux RUN_COMMAND) exists only on Android.
     // Elsewhere: explain, and show no settings at all — every one of them is
     // device-local, so configuring them on desktop could never do anything.
+    if (this.plugin.bridgeKind === "direct") return this.desktopItems();
     if (!Platform.isAndroidApp) {
       return [
         block("Android only", (el) => {

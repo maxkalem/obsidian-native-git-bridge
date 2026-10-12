@@ -275,3 +275,9 @@ export const RUNNER_OUTDATED_HINT =
   "The Termux runner script is outdated. Updating the plugin does not update it — " +
   "re-run the install command in Termux (Settings -> Native Git Bridge -> " +
   "Copy command & open Termux, or the 'Set up Termux' button in the companion app).";
+
+/**
+ * Device-local key: the path to git this computer's user chose, when the
+ * places the plugin looks in by itself are not where it is. Desktop only.
+ */
+export const DESKTOP_GIT_PATH_KEY = "desktop-git-path";

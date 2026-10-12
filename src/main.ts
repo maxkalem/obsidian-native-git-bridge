@@ -2,12 +2,14 @@ import { Menu, Notice, Plugin, Platform, type WorkspaceLeaf } from "obsidian";
 import {
   BUILD_STAMP,
   DEFAULT_TIMEOUT_SECONDS,
+  DESKTOP_GIT_PATH_KEY,
   EMPTY_TREE_HASH,
   SPARSE_SAFETY_WARNING,
   STORAGE_PREFIX,
 } from "./constants";
 import type {
   BridgeAction,
+  BridgeRequest,
   BridgeResult,
   GitStatusSummary,
   OperationMarker,
@@ -23,7 +25,14 @@ import { NativeGitBridgeSettingTab } from "./settings/SettingsTab";
 import { BridgeClient, CancelToken, type RuntimeFS } from "./bridge/BridgeClient";
 import { RuntimePaths } from "./bridge/runtimePaths";
 import { createRequest, isValidProfileId, randomSuffix } from "./bridge/protocol";
-import { CompanionIntentTransport, type TriggerTransport } from "./bridge/transport";
+import {
+  bridgeKindFor,
+  CompanionIntentTransport,
+  DirectGitTransport,
+  type BridgeKind,
+  type TriggerTransport,
+} from "./bridge/transport";
+import { DesktopBridge } from "./desktop/desktopBridge";
 import {
   groupUntrackedChildren,
   parseLastCommit,
@@ -526,6 +535,7 @@ export default class NativeGitBridgePlugin extends Plugin {
     registerIcons();
     const paths = new RuntimePaths(this.app.vault.configDir);
     this.client = new BridgeClient(this.makeRuntimeFS(), paths);
+    this.setUpBridgeKind();
     this.lock = new OperationLock((marker) => this.persistMarker(marker));
 
     if (this.sharedPrefs.showStatusBar) {
@@ -3261,30 +3271,35 @@ export default class NativeGitBridgePlugin extends Plugin {
       new Notice(`A repair is running (${this.repairJobStep}). Wait for it to finish.`);
       return null;
     }
-    if (!Platform.isAndroidApp) {
-      // The whole transport (companion app -> Termux RUN_COMMAND) exists only
-      // on Android; anywhere else a request could only ever time out.
+    if (this.bridgeKind === "none") {
+      // No transport exists here: not the companion app and Termux, and not a
+      // git this plugin has been checked against. A request could only ever
+      // time out.
       new Notice(
-        "Native Git Bridge works on Android only (it delegates git to Termux). " +
-          "On desktop, use git directly or the obsidian-git plugin."
+        "Native Git Bridge works on Android, and on macOS for the repository's state and fetch. " +
+          "On this computer, use git directly or the obsidian-git plugin."
       );
       return null;
     }
-    // Not configured yet: show the actionable setup guide instead of a dead-end
-    // notice. A fresh install has no token, and the old message ("run the
-    // installer, then paste the token") never mentioned that the companion app
-    // and Termux come first.
-    if (!s.enabledOnThisDevice) {
-      this.openSetupGuide("Native Git Bridge is not enabled on this device yet.");
-      return null;
-    }
-    if (!s.termuxIntegrationEnabled) {
-      this.openSetupGuide("Termux integration is switched off on this device.");
-      return null;
-    }
-    if (!s.authToken) {
-      this.openSetupGuide("This device is not paired with a Termux runner yet.");
-      return null;
+    // Pairing, the token and the Termux switch belong to the companion
+    // transport. A desktop starts git itself and has none of the three.
+    if (this.bridgeKind === "companion") {
+      // Not configured yet: show the actionable setup guide instead of a dead-end
+      // notice. A fresh install has no token, and the old message ("run the
+      // installer, then paste the token") never mentioned that the companion app
+      // and Termux come first.
+      if (!s.enabledOnThisDevice) {
+        this.openSetupGuide("Native Git Bridge is not enabled on this device yet.");
+        return null;
+      }
+      if (!s.termuxIntegrationEnabled) {
+        this.openSetupGuide("Termux integration is switched off on this device.");
+        return null;
+      }
+      if (!s.authToken) {
+        this.openSetupGuide("This device is not paired with a Termux runner yet.");
+        return null;
+      }
     }
     // Actions introduced with a newer runner would come back as a bare
     // BAD_REQUEST ("action not allowed") from an old one, which reads like a
@@ -3615,7 +3630,48 @@ export default class NativeGitBridgePlugin extends Plugin {
     ).open();
   }
 
+  /** Derive the transport once. An unsupported platform has no fallback. */
+  get bridgeKind(): BridgeKind {
+    const kind = bridgeKindFor({
+      isAndroidApp: Platform.isAndroidApp,
+      isDesktopApp: Platform.isDesktopApp,
+      isMacOS: Platform.isMacOS,
+    });
+    if (kind !== "direct") return kind;
+    return this.desktop !== null ? "direct" : "none";
+  }
+
+  /** Present only on a desktop the plugin can start git on. */
+  desktop: DesktopBridge | null = null;
+
+  private setUpBridgeKind(): void {
+    if (!Platform.isDesktopApp || !Platform.isMacOS) return;
+    // The desktop adapter knows the vault's folder on disk; the mobile one
+    // has no such method, and this branch is never reached there.
+    const adapter = this.app.vault.adapter as { getBasePath?: () => string };
+    const vaultDir = typeof adapter.getBasePath === "function" ? adapter.getBasePath() : "";
+    const desktop = new DesktopBridge("darwin", vaultDir, () => this.store.getValue(DESKTOP_GIT_PATH_KEY) ?? "");
+    if (vaultDir !== "" && desktop.available) this.desktop = desktop;
+  }
+
   private makeTransport(): TriggerTransport {
+    const desktop = this.desktop;
+    if (this.bridgeKind === "direct" && desktop !== null) {
+      return new DirectGitTransport<BridgeRequest, BridgeResult>(
+        this.makeRuntimeFS(),
+        new RuntimePaths(this.app.vault.configDir),
+        (req) => desktop.run(req),
+        (req, code, message) => ({
+          protocolVersion: req.protocolVersion,
+          id: req.id,
+          action: req.action,
+          ok: false,
+          exitCode: 1,
+          data: {},
+          error: { code, message },
+        })
+      );
+    }
     return new CompanionIntentTransport(this.deviceSettings.companionUriTemplate, (uri) =>
       this.openExternalUri(uri)
     );
@@ -8437,10 +8493,22 @@ export default class NativeGitBridgePlugin extends Plugin {
     report.pluginSide["Pending requests"] = String(await this.client.pendingRequestCount());
     report.pluginSide["Active operation"] = this.lock.active ? `${this.lock.active.action} (${this.lock.active.id})` : "none";
 
-    if (!Platform.isAndroidApp)
+    if (this.bridgeKind === "none")
       report.problems.push(
-        "Not an Android device: the bridge (companion app + Termux) exists only on Android, so all operations are disabled here."
+        "No way to reach git from here: the bridge exists on Android (companion app + Termux) and on macOS (git started directly), so all operations are disabled on this device."
       );
+    if (this.bridgeKind === "direct" && this.desktop !== null) {
+      const facts = await this.desktop.discover();
+      report.pluginSide["Git"] = facts.git ? `${facts.git.path} (${facts.git.version})` : "(not found)";
+      report.pluginSide["Repository folder"] = facts.repoDir || "(the vault is not inside a repository)";
+      report.pluginSide["Login"] =
+        facts.loginTried === null
+          ? "(not asked yet; the first fetch asks)"
+          : facts.login
+            ? facts.login.label
+            : `none accepted (tried: ${facts.loginTried.join(", ")})`;
+      if (!facts.git) report.problems.push("No git was found on this computer.");
+    }
     if (this.store.isVolatile) report.problems.push("Device-local storage is unavailable; settings will not persist.");
     if (!s.authToken) report.problems.push("No pairing token configured.");
     if (this.effectiveProtectedPaths().length === 0)

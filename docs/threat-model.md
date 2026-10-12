@@ -40,3 +40,17 @@
 - Per-profile credential isolation beyond what git offers: the installer configures `credential.helper`/`core.sshCommand` **locally** per repository, but a pre-existing global helper still applies to repositories without a local one.
 - Defending against a compromised Termux installation or a rooted-device attacker.
 - Protecting vault confidentiality from apps holding `MANAGE_EXTERNAL_STORAGE`.
+
+## macOS: git started by the plugin
+
+Everything above is about Android, where the plugin provably cannot start a process and a companion app does it instead. On a Mac the plugin can start one, and does: this section is the separate argument for that mode. It does not change the Android one.
+
+What runs. One program, the git that is already on the computer, found by trying a fixed list of locations (`src/desktop/gitLocator.ts`) or a path the user typed into the settings. It is started with `execFile` and an argument array. No shell is involved, so a file name cannot become a command. Each request starts git, waits for it and ends; nothing stays running between requests and nothing listens on a port.
+
+What is answered. A request is refused unless its action is on a short list in `src/desktop/directBackend.ts` (today: ping, status, fetch). Nothing on that list changes the working tree or the index.
+
+Logins. The plugin stores no password and no token and never reads one. To find a login that already works it runs `git ls-remote` once per installed credential helper, with every prompt switched off, and looks at the exit code only. The helper gives the secret to git; git prints branch names. `git credential fill`, which would print the secret to the caller, is not used anywhere. The helper that worked is passed to later commands with `-c credential.helper=...` for that one command; no configuration file is written. The sign-in of a Git client such as Fork or GitHub Desktop is not used: those are private to the client.
+
+What is read from git's configuration. Three keys by name for the sparse and partial-clone state, and the names and scopes of `user.name`, `user.email` and `credential.helper` (never their values). The remote URL is shown with any user or token part removed, and git's error output goes through the same redaction as on Android before it is shown or logged.
+
+What a hostile vault could do with this. The repository's own `.git/config` can name programs git will run (a credential helper, an ssh command, a filter). That is true of every tool that runs git in a folder, including a terminal; the plugin adds no new way in, and it does not make it worse by running anything the configuration does not already name, apart from the helper it found among the programs installed on the computer.

@@ -1,6 +1,6 @@
 /*
 Obsidian Native Git Bridge - bundled output.
-Build: 261130.1207829
+Build: 261208.1800723
 */
 "use strict";
 var __defProp = Object.defineProperty;
@@ -36,7 +36,7 @@ var import_obsidian17 = require("obsidian");
 // src/constants.ts
 var PLUGIN_ID = "native-git-bridge";
 var PROTOCOL_VERSION = 1;
-var BUILD_STAMP = true ? "261130.1207829" : "dev";
+var BUILD_STAMP = true ? "261208.1800723" : "dev";
 var RUNNER_MIN_VERSION = 12;
 var RUNNER_SHIPPED_VERSION = 18;
 var COMPANION_MIN_VERSION = "0.4.1";
@@ -129,6 +129,7 @@ var TERMUX_SITE_URL = "https://termux.dev";
 var TERMUX_FDROID_URL = "https://f-droid.org/packages/com.termux/";
 var COMPANION_GET_TERMUX_URI = "nativegitbridge://get-termux";
 var RUNNER_OUTDATED_HINT = "The Termux runner script is outdated. Updating the plugin does not update it \u2014 re-run the install command in Termux (Settings -> Native Git Bridge -> Copy command & open Termux, or the 'Set up Termux' button in the companion app).";
+var DESKTOP_GIT_PATH_KEY = "desktop-git-path";
 
 // src/types.ts
 var ACTION_MIN_RUNNER = /* @__PURE__ */ new Map([
@@ -403,14 +404,14 @@ function freshDefaults() {
   return { ...DEFAULT_DEVICE_SETTINGS, protectedPaths: [...DEFAULT_DEVICE_SETTINGS.protectedPaths] };
 }
 function pickKnown(obj) {
-  const out = {};
+  const out2 = {};
   for (const k of Object.keys(DEFAULT_DEVICE_SETTINGS)) {
     const defVal = DEFAULT_DEVICE_SETTINGS[k];
     if (k in obj && typeof obj[k] === typeof defVal && Array.isArray(obj[k]) === Array.isArray(defVal)) {
-      out[k] = obj[k];
+      out2[k] = obj[k];
     }
   }
-  return out;
+  return out2;
 }
 
 // src/settings/SettingsTab.ts
@@ -446,13 +447,13 @@ function validateRepoRelativePath(input) {
   return { ok: true, normalized: p };
 }
 function validateProtectedPaths(inputs) {
-  const out = [];
+  const out2 = [];
   for (const raw of inputs) {
     const r = validateRepoRelativePath(raw);
     if (!r.ok) return { ok: false, reason: r.reason, offending: raw };
-    if (!out.includes(r.normalized)) out.push(r.normalized);
+    if (!out2.includes(r.normalized)) out2.push(r.normalized);
   }
-  return { ok: true, normalized: out };
+  return { ok: true, normalized: out2 };
 }
 function isValidRequestId(s) {
   return /^r-[0-9A-Za-z.TZ:-]{1,64}$/.test(s) && !s.includes("..");
@@ -599,33 +600,33 @@ function parseStatusPorcelainV2(text) {
 }
 function groupUntrackedChildren(childrenText, untracked) {
   const dirs = untracked.filter((u) => u.endsWith("/"));
-  const out = {};
-  if (dirs.length === 0) return out;
+  const out2 = {};
+  if (dirs.length === 0) return out2;
   for (const rawLine of childrenText.split("\n")) {
     const line = rawLine.replace(/\r$/, "");
     if (line === "") continue;
     const dir = dirs.find((d) => line.startsWith(d));
     if (dir === void 0) continue;
     if (line === dir) continue;
-    (out[dir] ??= []).push(line);
+    (out2[dir] ??= []).push(line);
   }
-  return out;
+  return out2;
 }
 function pushEntry(s, e) {
   if (e.index !== ".") s.staged.push(e);
   if (e.worktree !== ".") s.unstaged.push(e);
 }
 function splitN(line, sep, n) {
-  const out = [];
+  const out2 = [];
   let rest = line;
   for (let k = 0; k < n; k++) {
     const idx = rest.indexOf(sep);
     if (idx < 0) break;
-    out.push(rest.slice(0, idx));
+    out2.push(rest.slice(0, idx));
     rest = rest.slice(idx + 1);
   }
-  out.push(rest);
-  return out;
+  out2.push(rest);
+  return out2;
 }
 function parseStatusPorcelainV1(text) {
   const entries = [];
@@ -681,7 +682,7 @@ function countSkipWorktree(text) {
   return n;
 }
 function sparseExclusionPaths(patterns) {
-  const out = [];
+  const out2 = [];
   for (const raw of patterns) {
     let p = raw.trim();
     if (!p.startsWith("!")) continue;
@@ -689,9 +690,9 @@ function sparseExclusionPaths(patterns) {
     if (p.startsWith("/")) p = p.slice(1);
     p = p.replace(/\/+$/, "");
     if (p === "" || /[*?[\]]/.test(p)) continue;
-    if (!out.includes(p)) out.push(p);
+    if (!out2.includes(p)) out2.push(p);
   }
-  return out;
+  return out2;
 }
 function parseSparseState(fields) {
   const enabled = fields.sparseEnabled.trim() === "true";
@@ -1415,14 +1416,14 @@ function conflictColorVars(set) {
 var HEX = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/;
 function sanitizeColorSet(raw, mode) {
   const base = DEFAULT_COLORS[mode];
-  const out = { ...base };
-  if (typeof raw !== "object" || raw === null) return out;
+  const out2 = { ...base };
+  if (typeof raw !== "object" || raw === null) return out2;
   const r = raw;
   for (const k of Object.keys(base)) {
     const v = r[k];
-    if (typeof v === "string" && HEX.test(v)) out[k] = v;
+    if (typeof v === "string" && HEX.test(v)) out2[k] = v;
   }
-  return out;
+  return out2;
 }
 
 // src/git/previousRepos.ts
@@ -1503,23 +1504,23 @@ function ignoreRuleCovers(entries, path) {
   return false;
 }
 function globToRegExp(glob) {
-  let out = "";
+  let out2 = "";
   for (let i = 0; i < glob.length; i++) {
     const ch = glob.charAt(i);
     if (ch === "*") {
       if (glob[i + 1] === "*") {
-        out += ".*";
+        out2 += ".*";
         i++;
       } else {
-        out += "[^/]*";
+        out2 += "[^/]*";
       }
     } else if (ch === "?") {
-      out += "[^/]";
+      out2 += "[^/]";
     } else {
-      out += ch.replace(/[.+^${}()|[\]\\]/g, "\\$&");
+      out2 += ch.replace(/[.+^${}()|[\]\\]/g, "\\$&");
     }
   }
-  return out;
+  return out2;
 }
 function trackedPathsAmong(status, paths) {
   const tracked = /* @__PURE__ */ new Set();
@@ -1653,7 +1654,45 @@ var NativeGitBridgeSettingTab = class extends import_obsidian4.PluginSettingTab 
     return { [field]: value };
   }
   // ------------------------------------------------------------ definitions
+  /** Limit desktop settings to operations the local backend supports. */
+  desktopItems() {
+    return [
+      block("This computer", (el) => {
+        el.createEl("p", {
+          cls: "ngb-settings-note",
+          text: "On this computer the plugin starts the git that is already installed and uses a login that already exists. It stores no password and no token. So far it shows the repository's state and fetches; commit, sync and the rest work on Android only."
+        });
+        const found = el.createEl("p", { cls: "ngb-settings-note", text: "Looking for git\u2026" });
+        const desktop = this.plugin.desktop;
+        const show = async () => {
+          if (desktop === null) return;
+          const facts = await desktop.discover();
+          const lines = [
+            facts.git ? `Git: ${facts.git.path} (version ${facts.git.version})` : "Git: not found.",
+            facts.repoDir ? `Repository: ${facts.repoDir}` : "Repository: this vault is not inside one.",
+            facts.loginTried === null ? "Login: not asked yet. The first fetch finds out." : facts.login ? `Login: ${facts.login.label}.` : "Login: none of the logins on this computer was accepted. Sign in once with Git Credential Manager or GitHub CLI (gh auth login), then press Look again."
+          ];
+          found.empty();
+          for (const line of lines) found.createDiv({ text: line });
+        };
+        void show();
+        const row = el.createDiv({ cls: "ngb-settings-note" });
+        row.createEl("label", { text: "Path to git, if it was not found: " });
+        const input = row.createEl("input", { type: "text" });
+        input.placeholder = "/opt/homebrew/bin/git";
+        input.value = this.plugin.store.getValue(DESKTOP_GIT_PATH_KEY) ?? "";
+        const again = row.createEl("button", { text: "Look again" });
+        again.addEventListener("click", () => {
+          this.plugin.store.setValue(DESKTOP_GIT_PATH_KEY, input.value.trim());
+          desktop?.forget();
+          found.setText("Looking for git\u2026");
+          void show();
+        });
+      })
+    ];
+  }
   getSettingDefinitions() {
+    if (this.plugin.bridgeKind === "direct") return this.desktopItems();
     if (!import_obsidian4.Platform.isAndroidApp) {
       return [
         block("Android only", (el) => {
@@ -2531,15 +2570,15 @@ var BridgeClient = class {
   /** Collect results present on disk whose ids we did not consume (crash recovery). */
   async listOrphanResults() {
     if (!await this.fs.exists(this.paths.resultsDir)) return [];
-    const out = [];
+    const out2 = [];
     for (const f of await this.fs.listFiles(this.paths.resultsDir)) {
       try {
         const r = parseResult(await this.fs.read(f));
-        if (r) out.push(r);
+        if (r) out2.push(r);
       } catch {
       }
     }
-    return out;
+    return out2;
   }
 };
 function basename(p) {
@@ -2602,6 +2641,11 @@ var RuntimePaths = class {
 };
 
 // src/bridge/transport.ts
+function bridgeKindFor(p) {
+  if (p.isAndroidApp) return "companion";
+  if (p.isDesktopApp && p.isMacOS) return "direct";
+  return "none";
+}
 var CompanionIntentTransport = class {
   constructor(uriTemplate, openUri) {
     this.uriTemplate = uriTemplate;
@@ -2613,6 +2657,673 @@ var CompanionIntentTransport = class {
     if (options?.quiet) uri += (uri.includes("?") ? "&" : "?") + "quiet=1";
     this.openUri(uri);
     return { kind: "intent" };
+  }
+};
+var DirectGitTransport = class {
+  constructor(files, paths, run, refuse) {
+    this.files = files;
+    this.paths = paths;
+    this.run = run;
+    this.refuse = refuse;
+  }
+  trigger(requestId) {
+    void this.process(requestId);
+    return { kind: "direct" };
+  }
+  /** Exposed for tests; `trigger` is the entry point. */
+  async process(requestId) {
+    const reqFile = this.paths.requestFile(requestId);
+    let req;
+    try {
+      req = JSON.parse(await this.files.read(reqFile));
+    } catch {
+      return;
+    }
+    if (typeof req !== "object" || req === null || req.id !== requestId) return;
+    let result;
+    try {
+      if (await this.files.exists(this.paths.cancelFile(requestId))) {
+        result = this.refuse(req, "CANCELLED", "The request was cancelled before it started.");
+      } else {
+        result = await this.run(req);
+      }
+    } catch (e) {
+      result = this.refuse(req, "RUNNER_INTERNAL", e instanceof Error ? e.message : String(e));
+    }
+    await this.files.write(this.paths.resultFile(requestId), JSON.stringify(result, null, 2));
+    try {
+      await this.files.remove(reqFile);
+    } catch {
+    }
+  }
+};
+
+// src/git/remoteUrl.ts
+var MAX_REMOTE_URL_LENGTH = 512;
+var REASONS = {
+  empty: "Enter the repository URL.",
+  "too-long": `The URL is longer than ${MAX_REMOTE_URL_LENGTH} characters.`,
+  "option-like": "A URL may not start with '-': git would read it as an option, not an address.",
+  "not-printable-ascii": "The URL contains a space or a character that is not plain ASCII. Copy it again from your git host.",
+  credentials: "This URL carries credentials before the '@'. Use the clean https://host/\u2026 form: credentials stay in Termux (asked for once and saved there), and this plugin never handles one. A token pasted as the username is still a token \u2014 a real vault lost its working setup to exactly that shape.",
+  "unsupported-scheme": "Use https://host/owner/repo.git, ssh://host/path, git@host:owner/repo.git, or file:///absolute/path for a local copy. Plain http and git:// are not accepted."
+};
+var PRINTABLE_ASCII = /^[!-~]+$/;
+var CREDENTIALS = /^[A-Za-z][A-Za-z0-9+.-]*:\/\/[^/@]*:[^/@]*@/;
+var HTTPS_USERINFO = /^https:\/\/[^/@]+@/i;
+var SCP_LIKE = /^[A-Za-z0-9._-]+@[A-Za-z0-9._-]+:[^ ]+$/;
+function validateRemoteUrl(raw) {
+  const url = raw.trim();
+  const fail2 = (problem) => ({
+    ok: false,
+    url,
+    problem,
+    reason: REASONS[problem]
+  });
+  if (url === "") return fail2("empty");
+  if (url.length > MAX_REMOTE_URL_LENGTH) return fail2("too-long");
+  if (url.startsWith("-")) return fail2("option-like");
+  if (!PRINTABLE_ASCII.test(url)) return fail2("not-printable-ascii");
+  if (CREDENTIALS.test(url)) return fail2("credentials");
+  if (HTTPS_USERINFO.test(url)) return fail2("credentials");
+  if (url.startsWith("https://") || url.startsWith("ssh://") || url.startsWith("file:///")) {
+    return { ok: true, url };
+  }
+  if (SCP_LIKE.test(url)) return { ok: true, url };
+  return fail2("unsupported-scheme");
+}
+function redactRemoteUrl(url) {
+  return url.replace(/^([A-Za-z][A-Za-z0-9+.-]*:\/\/)[^/@]+@/, "$1***@");
+}
+function remoteFileUrl(remote, path, commit) {
+  if (!/^[0-9a-f]{7,40}$/i.test(commit)) return null;
+  let host = "";
+  let repo = "";
+  const https = /^https:\/\/(?:[^/@]+@)?([A-Za-z0-9._-]+)\/(.+)$/.exec(remote.trim());
+  const scp = /^[A-Za-z0-9._-]+@([A-Za-z0-9._-]+):(.+)$/.exec(remote.trim());
+  if (https) {
+    host = https[1].toLowerCase();
+    repo = https[2];
+  } else if (scp) {
+    host = scp[1].toLowerCase();
+    repo = scp[2];
+  } else {
+    return null;
+  }
+  repo = repo.replace(/\.git$/, "").replace(/\/+$/, "");
+  if (!/^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/.test(repo)) return null;
+  const encPath = path.split("/").map(encodeURIComponent).join("/");
+  if (host === "github.com") return `https://github.com/${repo}/blob/${commit}/${encPath}`;
+  if (host === "gitlab.com") return `https://gitlab.com/${repo}/-/blob/${commit}/${encPath}`;
+  return null;
+}
+function isValidBranchName(name) {
+  if (name === "" || name.length > 100) return false;
+  if (!/^[A-Za-z0-9][A-Za-z0-9._/-]*$/.test(name)) return false;
+  if (name.includes("..") || name.includes("//")) return false;
+  if (name.endsWith(".lock") || name.endsWith("/")) return false;
+  return true;
+}
+
+// src/ops/OperationLog.ts
+var _OperationLog = class _OperationLog {
+  constructor(store) {
+    this.store = store;
+    this.entries = [];
+    const raw = store.getValue(_OperationLog.KEY);
+    if (raw) {
+      try {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          this.entries = parsed.slice(-LOG_MAX_ENTRIES);
+        }
+      } catch {
+      }
+    }
+  }
+  add(level, action, message, detail) {
+    this.entries.push({
+      ts: (/* @__PURE__ */ new Date()).toISOString(),
+      level,
+      action,
+      message: redact(message),
+      detail: detail !== void 0 ? redact(truncate(detail, 8 * 1024)) : void 0
+    });
+    if (this.entries.length > LOG_MAX_ENTRIES) {
+      this.entries = this.entries.slice(-LOG_MAX_ENTRIES);
+    }
+    this.persist();
+  }
+  list() {
+    return this.entries;
+  }
+  clear() {
+    this.entries = [];
+    this.persist();
+  }
+  persist() {
+    this.store.setValue(_OperationLog.KEY, JSON.stringify(this.entries));
+  }
+};
+_OperationLog.KEY = "oplog";
+var OperationLog = _OperationLog;
+function redact(s) {
+  return s.replace(
+    /(\w+:\/\/)([^/\s@]+)@/g,
+    (m, scheme, userinfo) => userinfo === "git" ? m : `${scheme}***@`
+  ).replace(/\b(gh[pousr]_|github_pat_|glpat-)[A-Za-z0-9_-]{8,}/g, "$1***").replace(/\b(Bearer|token)\s+[A-Za-z0-9._-]{8,}/gi, "$1 ***");
+}
+function truncate(s, max) {
+  return s.length > max ? s.slice(0, max) + `
+\u2026 (${s.length - max} more bytes truncated)` : s;
+}
+
+// src/desktop/gitExec.ts
+var MAX_OUTPUT_BYTES = 256 * 1024 * 1024;
+function nodeRequire() {
+  const g = globalThis;
+  return typeof g.require === "function" ? g.require : null;
+}
+function nodeExec() {
+  const req = nodeRequire();
+  if (req === null) return null;
+  let cp;
+  let inherited;
+  try {
+    cp = req("child_process");
+    inherited = req("process").env;
+  } catch {
+    return null;
+  }
+  return (file, args, opts = {}) => new Promise((resolve) => {
+    cp.execFile(
+      file,
+      args,
+      {
+        cwd: opts.cwd,
+        env: { ...inherited, ...opts.env ?? {} },
+        timeout: opts.timeoutMs ?? 0,
+        maxBuffer: MAX_OUTPUT_BYTES,
+        windowsHide: true,
+        encoding: "utf8"
+      },
+      (error, stdout, stderr) => {
+        if (error === null) {
+          resolve({ code: 0, stdout, stderr });
+          return;
+        }
+        const code = typeof error.code === "number" ? error.code : -1;
+        resolve({ code, stdout: stdout ?? "", stderr: stderr !== "" ? stderr : error.message });
+      }
+    );
+  });
+}
+function stripTrailingNewlines(s) {
+  return s.replace(/[\r\n]+$/, "");
+}
+
+// src/desktop/loginProbe.ts
+var CONFIGURED_LOGIN = {
+  id: "configured",
+  label: "git's own configuration",
+  helper: null
+};
+async function loginCandidates(os, exists, home = "") {
+  const out2 = [CONFIGURED_LOGIN];
+  const plain = (p) => /^[A-Za-z0-9_./:\\-]+$/.test(p);
+  const firstExisting = async (paths) => {
+    for (const p of paths) {
+      if (p !== "" && plain(p) && await exists(p)) return p;
+    }
+    return null;
+  };
+  if (os === "darwin") {
+    out2.push({ id: "osxkeychain", label: "the macOS keychain", helper: "osxkeychain" });
+  }
+  if (os === "win32") {
+    out2.push({ id: "manager", label: "Git Credential Manager", helper: "manager" });
+  } else {
+    const gcm = await firstExisting([
+      "/usr/local/share/gcm-core/git-credential-manager",
+      "/opt/homebrew/bin/git-credential-manager",
+      "/usr/local/bin/git-credential-manager",
+      "/usr/bin/git-credential-manager"
+    ]);
+    if (gcm !== null) out2.push({ id: "manager", label: "Git Credential Manager", helper: gcm });
+  }
+  if (os === "linux") {
+    out2.push({ id: "libsecret", label: "the desktop keyring", helper: "libsecret" });
+  }
+  const gh = await firstExisting(
+    os === "win32" ? [] : ["/opt/homebrew/bin/gh", "/usr/local/bin/gh", "/usr/bin/gh", home !== "" ? `${home}/.local/bin/gh` : ""]
+  );
+  if (gh !== null) out2.push({ id: "gh", label: "GitHub CLI", helper: `!${gh} auth git-credential` });
+  return out2;
+}
+function helperArgs(source) {
+  if (source === null || source.helper === null) return [];
+  return ["-c", "credential.helper=", "-c", `credential.helper=${source.helper}`];
+}
+function silentEnv(forProbe) {
+  const env = {
+    GIT_TERMINAL_PROMPT: "0",
+    GIT_ASKPASS: "",
+    SSH_ASKPASS: ""
+  };
+  if (forProbe) env["GCM_INTERACTIVE"] = "never";
+  return env;
+}
+var PROBE_TIMEOUT_MS = 2e4;
+async function probeLogin(exec, gitPath, repoDir, candidates, remote = "origin") {
+  const tried = [];
+  for (const source of candidates) {
+    tried.push(source.id);
+    const res = await exec(gitPath, [...helperArgs(source), "ls-remote", "--heads", remote], {
+      cwd: repoDir,
+      env: silentEnv(true),
+      timeoutMs: PROBE_TIMEOUT_MS
+    });
+    if (res.code === 0) return { source, tried };
+  }
+  return { source: null, tried };
+}
+
+// src/desktop/directBackend.ts
+var DIRECT_ACTIONS = /* @__PURE__ */ new Set(["ping", "status", "fetch"]);
+var ActionError = class extends Error {
+  constructor(info, exitCode = 1) {
+    super(info.message);
+    this.info = info;
+    this.exitCode = exitCode;
+  }
+};
+function fail(code, message, res) {
+  return new ActionError(
+    {
+      code,
+      message,
+      stdout: res ? redact(stripTrailingNewlines(res.stdout)) : "",
+      stderr: res ? redact(stripTrailingNewlines(res.stderr)) : ""
+    },
+    res && res.code > 0 ? res.code : 1
+  );
+}
+async function runDirect(req, deps) {
+  const startedAt = deps.now().toISOString();
+  const base = {
+    protocolVersion: PROTOCOL_VERSION,
+    id: req.id,
+    action: req.action,
+    startedAt,
+    // The plugin compares this with the version each action first appeared
+    // in. Answering with the version this build was written against keeps
+    // that gate out of the way: there is no older desktop backend to meet.
+    runnerVersion: RUNNER_SHIPPED_VERSION
+  };
+  try {
+    const data = await dispatch(req, deps);
+    return { ...base, ok: true, exitCode: 0, finishedAt: deps.now().toISOString(), data, error: null };
+  } catch (e) {
+    const err = e instanceof ActionError ? e : new ActionError({
+      code: "RUNNER_INTERNAL",
+      message: `Unexpected failure: ${redact(e instanceof Error ? e.message : String(e))}`
+    });
+    return {
+      ...base,
+      ok: false,
+      exitCode: err.exitCode,
+      finishedAt: deps.now().toISOString(),
+      data: {},
+      error: err.info
+    };
+  }
+}
+async function dispatch(req, deps) {
+  if (!DIRECT_ACTIONS.has(req.action)) {
+    throw fail(
+      "UNSUPPORTED",
+      `'${req.action}' is not available on this computer yet. It works on Android; on a desktop this plugin can so far show the repository's state and fetch.`
+    );
+  }
+  if (req.action === "ping") {
+    return { pong: "pong", runnerVersion: String(RUNNER_SHIPPED_VERSION), profileId: "" };
+  }
+  if (deps.repoDir === "") {
+    throw fail("REPO_MISSING", "This vault is not inside a Git repository.");
+  }
+  if (req.action === "fetch") {
+    const res = await gitNet(deps, ["fetch", "--prune"], req.timeoutSeconds);
+    if (res.code !== 0) throw fail("GIT_FAILED", "git fetch failed.", res);
+    const fields = await collectStatusFields(deps);
+    return { ...fields, fetchOutput: redact(stripTrailingNewlines(res.stdout)) };
+  }
+  return collectStatusFields(deps);
+}
+function git(deps, args) {
+  return deps.exec(deps.gitPath, ["-c", "core.quotePath=false", "-c", "core.pager=cat", ...args], {
+    cwd: deps.repoDir,
+    env: silentEnv(false)
+  });
+}
+async function gitNet(deps, args, timeoutSeconds) {
+  const login = await deps.login();
+  return deps.exec(
+    deps.gitPath,
+    ["-c", "core.quotePath=false", "-c", "core.pager=cat", ...helperArgs(login), ...args],
+    { cwd: deps.repoDir, env: silentEnv(false), timeoutMs: Math.max(1, timeoutSeconds) * 1e3 }
+  );
+}
+async function out(deps, args) {
+  const res = await git(deps, args);
+  return res.code === 0 ? stripTrailingNewlines(res.stdout) : "";
+}
+function splitNul(s) {
+  return s.split("\0").filter((x) => x !== "");
+}
+async function collectStatusFields(deps) {
+  const branchInfo = stripTrailingNewlines((await git(deps, ["status", "--porcelain=v2", "--branch"])).stdout);
+  const gitPaths = (await out(deps, [
+    "rev-parse",
+    "--git-path",
+    "MERGE_HEAD",
+    "--git-path",
+    "MERGE_MSG",
+    "--git-path",
+    "rebase-merge",
+    "--git-path",
+    "rebase-apply",
+    "--git-path",
+    "shallow",
+    "--git-path",
+    "info/exclude"
+  ])).split(/\r?\n/);
+  const gp = (i) => {
+    const p = gitPaths[i] ?? "";
+    return p === "" ? "" : deps.resolve(deps.repoDir, p);
+  };
+  const [mergeHead, mergeMsgPath, rebaseMerge, rebaseApply, shallowPath, excludePath] = [0, 1, 2, 3, 4, 5].map(gp);
+  let mergeInProgress = false;
+  let mergeMsg = "";
+  if (mergeHead !== "" && await deps.kindOf(mergeHead) !== "none") {
+    mergeInProgress = true;
+    mergeMsg = stripTrailingNewlines(await deps.readText(mergeMsgPath) ?? "");
+  }
+  const rebaseInProgress = rebaseMerge !== "" && await deps.kindOf(rebaseMerge) === "dir" || rebaseApply !== "" && await deps.kindOf(rebaseApply) === "dir";
+  let sparseEnabled = "";
+  let sparseCone = "";
+  let partialFilter = "";
+  const cfg = await out(deps, [
+    "config",
+    "--get-regexp",
+    "^(core\\.sparsecheckout|core\\.sparsecheckoutcone|remote\\.origin\\.partialclonefilter)$"
+  ]);
+  for (const line of cfg.split(/\r?\n/)) {
+    const sp = line.indexOf(" ");
+    const key = (sp < 0 ? line : line.slice(0, sp)).toLowerCase();
+    const val = sp < 0 ? "" : line.slice(sp + 1);
+    if (key === "core.sparsecheckout") sparseEnabled = val;
+    else if (key === "core.sparsecheckoutcone") sparseCone = val;
+    else if (key === "remote.origin.partialclonefilter") partialFilter = val;
+  }
+  const sparseList = await out(deps, ["sparse-checkout", "list"]);
+  const tagged = await out(deps, ["ls-files", "-v"]);
+  let skipWorktreeCount = 0;
+  for (const line of tagged.split("\n")) if (line.startsWith("S ")) skipWorktreeCount++;
+  const lastCommit = await out(deps, ["log", "-1", "--format=%H%x09%cI%x09%s"]);
+  const remoteUrl = redactRemoteUrl(await out(deps, ["remote", "get-url", "origin"]));
+  const nameScopes = [];
+  const emailScopes = [];
+  const helperScopes = [];
+  let hostHelper = false;
+  const scoped = await out(deps, ["config", "--list", "--show-scope", "--name-only"]);
+  for (const line of scoped.split(/\r?\n/)) {
+    const tab = line.indexOf("	");
+    if (tab < 0) continue;
+    const scope = line.slice(0, tab);
+    const key = line.slice(tab + 1).toLowerCase();
+    if (key === "user.name") nameScopes.push(scope);
+    else if (key === "user.email") emailScopes.push(scope);
+    else if (key === "credential.helper") helperScopes.push(scope);
+    else if (/^credential\..+\.helper$/.test(key)) hostHelper = true;
+  }
+  const known = deps.loginKnown();
+  const credsConfigured = known ?? (helperScopes.length > 0 || hostHelper);
+  const dirs = splitNul(
+    (await git(deps, ["ls-files", "--others", "--exclude-standard", "--directory", "--no-empty-directory", "-z"])).stdout
+  ).filter((d) => d.endsWith("/"));
+  let untrackedChildren = "";
+  if (dirs.length > 0) {
+    untrackedChildren = splitNul(
+      (await git(deps, ["ls-files", "--others", "--exclude-standard", "-z", "--", ...dirs])).stdout
+    ).join("\n");
+  }
+  const gitignoreList = stripTrailingNewlines(await deps.readText(deps.resolve(deps.repoDir, ".gitignore")) ?? "");
+  const excludeList = excludePath === "" ? "" : stripTrailingNewlines(await deps.readText(excludePath) ?? "");
+  const shallow = shallowPath !== "" && await deps.kindOf(shallowPath) === "file";
+  const rescueBranches = await out(deps, ["for-each-ref", "--format=%(refname:short)", "refs/heads/ngb-rescue-*"]);
+  return {
+    branchInfo,
+    vaultInRepo: deps.vaultInRepo,
+    // A repository kept in a folder below the vault is an Android pairing
+    // arrangement. On a desktop the repository is found by walking up from
+    // the vault, so it is never below it.
+    repoInVault: "",
+    gitignoreList,
+    excludeList,
+    shallow: String(shallow),
+    partialFilter,
+    credsConfigured: String(credsConfigured),
+    sparseEnabled,
+    sparseCone,
+    sparseList,
+    skipWorktreeCount: String(skipWorktreeCount),
+    lastCommit,
+    remoteUrl,
+    rescueBranches,
+    untrackedChildren,
+    mergeInProgress: String(mergeInProgress),
+    mergeMsg,
+    rebaseInProgress: String(rebaseInProgress),
+    userNameScopes: nameScopes.join("\n"),
+    userEmailScopes: emailScopes.join("\n"),
+    credHelperScopes: helperScopes.join("\n")
+  };
+}
+
+// src/desktop/gitLocator.ts
+var APPLE_GIT_STUB = "/usr/bin/git";
+function joinPath(os, dir, name) {
+  const sep = os === "win32" ? "\\" : "/";
+  return dir.endsWith(sep) || dir.endsWith("/") ? dir + name : dir + sep + name;
+}
+function gitCandidates(os, env = {}, override = "") {
+  const out2 = [];
+  const add = (p) => {
+    if (p !== void 0 && p !== "" && !out2.includes(p)) out2.push(p);
+  };
+  add(override.trim());
+  const exe = os === "win32" ? "git.exe" : "git";
+  for (const dir of (env.path ?? "").split(os === "win32" ? ";" : ":")) {
+    if (dir.trim() !== "") add(joinPath(os, dir.trim(), exe));
+  }
+  if (os === "darwin") {
+    add("/opt/homebrew/bin/git");
+    add("/usr/local/bin/git");
+    add("/opt/local/bin/git");
+    add(APPLE_GIT_STUB);
+    add("/Library/Developer/CommandLineTools/usr/bin/git");
+    add("/Applications/Xcode.app/Contents/Developer/usr/bin/git");
+    for (const apps of ["/Applications", env.home ? `${env.home}/Applications` : ""]) {
+      if (apps === "") continue;
+      add(`${apps}/Fork.app/Contents/Resources/git-instance/bin/git`);
+      add(`${apps}/GitHub Desktop.app/Contents/Resources/app/git/bin/git`);
+      add(`${apps}/Sourcetree.app/Contents/Resources/git_local/bin/git`);
+    }
+  } else if (os === "linux") {
+    add("/usr/bin/git");
+    add("/usr/local/bin/git");
+    add("/bin/git");
+    if (env.home) add(`${env.home}/.local/bin/git`);
+  } else {
+    for (const pf of [env.programFiles, env.programFilesX86]) {
+      if (pf) add(`${pf}\\Git\\cmd\\git.exe`);
+    }
+    if (env.localAppData) add(`${env.localAppData}\\Programs\\Git\\cmd\\git.exe`);
+  }
+  return out2;
+}
+var VERSION_TIMEOUT_MS = 8e3;
+async function locateGit(exec, os, candidates) {
+  let appleToolsKnown = null;
+  for (const candidate of candidates) {
+    if (os === "darwin" && candidate === APPLE_GIT_STUB) {
+      if (appleToolsKnown === null) {
+        const tools = await exec("/usr/bin/xcode-select", ["-p"], { timeoutMs: VERSION_TIMEOUT_MS });
+        appleToolsKnown = tools.code === 0;
+      }
+      if (!appleToolsKnown) continue;
+    }
+    const res = await exec(candidate, ["--version"], { timeoutMs: VERSION_TIMEOUT_MS });
+    if (res.code !== 0) continue;
+    const m = /^git version (\S+)/.exec(res.stdout.trim());
+    if (m) return { path: candidate, version: m[1] };
+  }
+  return null;
+}
+
+// src/desktop/desktopBridge.ts
+var DesktopBridge = class {
+  constructor(os, vaultDir, gitOverride, exec = nodeExec()) {
+    this.os = os;
+    this.vaultDir = vaultDir;
+    this.gitOverride = gitOverride;
+    this.exec = exec;
+    this.facts = null;
+    this.finding = null;
+    this.probing = null;
+  }
+  /** False where no process can be started at all (no Node in this app). */
+  get available() {
+    return this.exec !== null && nodeRequire() !== null;
+  }
+  forget() {
+    this.facts = null;
+    this.finding = null;
+    this.probing = null;
+  }
+  /** What has been found so far, without looking for anything. */
+  known() {
+    return this.facts;
+  }
+  async discover() {
+    if (this.facts !== null) return this.facts;
+    this.finding ??= this.find();
+    try {
+      this.facts = await this.finding;
+    } finally {
+      this.finding = null;
+    }
+    return this.facts;
+  }
+  env() {
+    const req = nodeRequire();
+    let env = {};
+    try {
+      if (req) env = req("process").env;
+    } catch {
+    }
+    return {
+      path: env["PATH"] ?? env["Path"],
+      home: env["HOME"] ?? env["USERPROFILE"],
+      localAppData: env["LOCALAPPDATA"],
+      programFiles: env["ProgramFiles"],
+      programFilesX86: env["ProgramFiles(x86)"]
+    };
+  }
+  async find() {
+    const none = { git: null, repoDir: "", vaultInRepo: "", loginTried: null, login: null };
+    if (this.exec === null) return none;
+    const git2 = await locateGit(this.exec, this.os, gitCandidates(this.os, this.env(), this.gitOverride()));
+    if (git2 === null) return none;
+    const top = await this.exec(git2.path, ["rev-parse", "--show-toplevel"], { cwd: this.vaultDir });
+    if (top.code !== 0) return { ...none, git: git2 };
+    const path = nodeRequire()("path");
+    const repoDir = path.resolve(stripTrailingNewlines(top.stdout));
+    const rel = path.relative(repoDir, path.resolve(this.vaultDir));
+    const vaultInRepo = rel === "" || rel.startsWith("..") ? "" : rel.split(path.sep).join("/");
+    return { git: git2, repoDir, vaultInRepo, loginTried: null, login: null };
+  }
+  /** The login for a network command: asked once, then remembered, including "none". */
+  async login() {
+    const facts = await this.discover();
+    if (facts.loginTried !== null) return facts.login;
+    if (this.exec === null || facts.git === null || facts.repoDir === "") return null;
+    this.probing ??= (async () => {
+      const fs = nodeRequire()("fs");
+      const exists = async (p) => {
+        try {
+          return (await fs.promises.stat(p)).isFile();
+        } catch {
+          return false;
+        }
+      };
+      const candidates = await loginCandidates(this.os, exists, this.env().home ?? "");
+      const outcome = await probeLogin(this.exec, facts.git.path, facts.repoDir, candidates);
+      facts.loginTried = outcome.tried;
+      facts.login = outcome.source;
+      return outcome.source;
+    })();
+    try {
+      return await this.probing;
+    } finally {
+      this.probing = null;
+    }
+  }
+  async run(req) {
+    const facts = await this.discover();
+    const req_ = nodeRequire();
+    if (this.exec === null || req_ === null || facts.git === null) {
+      return {
+        protocolVersion: req.protocolVersion,
+        id: req.id,
+        action: req.action,
+        ok: false,
+        exitCode: 1,
+        data: {},
+        error: {
+          code: "GIT_MISSING",
+          message: "No git was found on this computer. Install git (on a Mac: the Xcode command line tools, or Homebrew), or set the path to it in this plugin's settings."
+        }
+      };
+    }
+    const fs = req_("fs");
+    const path = req_("path");
+    const deps = {
+      exec: this.exec,
+      gitPath: facts.git.path,
+      repoDir: facts.repoDir,
+      vaultInRepo: facts.vaultInRepo,
+      login: () => this.login(),
+      loginKnown: () => facts.loginTried === null ? null : facts.login !== null,
+      readText: async (p) => {
+        try {
+          return await fs.promises.readFile(p, "utf8");
+        } catch {
+          return null;
+        }
+      },
+      kindOf: async (p) => {
+        try {
+          const st = await fs.promises.stat(p);
+          return st.isDirectory() ? "dir" : st.isFile() ? "file" : "none";
+        } catch {
+          return "none";
+        }
+      },
+      resolve: (base, p) => path.resolve(base, p),
+      now: () => /* @__PURE__ */ new Date()
+    };
+    return runDirect(req, deps);
   }
 };
 
@@ -2673,59 +3384,6 @@ var OperationLock = class {
 };
 function isMarkerStale(marker, now = Date.now(), maxAgeMs = STALE_LOCK_MS) {
   return now - marker.startedAt > maxAgeMs;
-}
-
-// src/ops/OperationLog.ts
-var _OperationLog = class _OperationLog {
-  constructor(store) {
-    this.store = store;
-    this.entries = [];
-    const raw = store.getValue(_OperationLog.KEY);
-    if (raw) {
-      try {
-        const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed)) {
-          this.entries = parsed.slice(-LOG_MAX_ENTRIES);
-        }
-      } catch {
-      }
-    }
-  }
-  add(level, action, message, detail) {
-    this.entries.push({
-      ts: (/* @__PURE__ */ new Date()).toISOString(),
-      level,
-      action,
-      message: redact(message),
-      detail: detail !== void 0 ? redact(truncate(detail, 8 * 1024)) : void 0
-    });
-    if (this.entries.length > LOG_MAX_ENTRIES) {
-      this.entries = this.entries.slice(-LOG_MAX_ENTRIES);
-    }
-    this.persist();
-  }
-  list() {
-    return this.entries;
-  }
-  clear() {
-    this.entries = [];
-    this.persist();
-  }
-  persist() {
-    this.store.setValue(_OperationLog.KEY, JSON.stringify(this.entries));
-  }
-};
-_OperationLog.KEY = "oplog";
-var OperationLog = _OperationLog;
-function redact(s) {
-  return s.replace(
-    /(\w+:\/\/)([^/\s@]+)@/g,
-    (m, scheme, userinfo) => userinfo === "git" ? m : `${scheme}***@`
-  ).replace(/\b(gh[pousr]_|github_pat_|glpat-)[A-Za-z0-9_-]{8,}/g, "$1***").replace(/\b(Bearer|token)\s+[A-Za-z0-9._-]{8,}/gi, "$1 ***");
-}
-function truncate(s, max) {
-  return s.length > max ? s.slice(0, max) + `
-\u2026 (${s.length - max} more bytes truncated)` : s;
 }
 
 // src/ui/StatusBarController.ts
@@ -2948,15 +3606,15 @@ function parsePairingFile(text) {
   if (typeof obj !== "object" || obj === null) return null;
   const r = obj;
   if (typeof r.token !== "string" || !TOKEN_RE.test(r.token)) return null;
-  const out = { token: r.token };
-  if (typeof r.repoPath === "string" && r.repoPath.length < 4096) out.repoPath = r.repoPath;
-  if (typeof r.profileId === "string" && PROFILE_RE.test(r.profileId)) out.profileId = r.profileId;
+  const out2 = { token: r.token };
+  if (typeof r.repoPath === "string" && r.repoPath.length < 4096) out2.repoPath = r.repoPath;
+  if (typeof r.profileId === "string" && PROFILE_RE.test(r.profileId)) out2.profileId = r.profileId;
   const vaultInRepo = typeof r.vaultInRepo === "string" ? normalizeOffset(r.vaultInRepo) : null;
   const repoInVault = typeof r.repoInVault === "string" ? normalizeOffset(r.repoInVault) : null;
-  if (vaultInRepo !== null && repoInVault === null) out.vaultInRepo = vaultInRepo;
-  if (repoInVault !== null && vaultInRepo === null) out.repoInVault = repoInVault;
-  if (typeof r.createdAt === "string") out.createdAt = r.createdAt;
-  return out;
+  if (vaultInRepo !== null && repoInVault === null) out2.vaultInRepo = vaultInRepo;
+  if (repoInVault !== null && vaultInRepo === null) out2.repoInVault = repoInVault;
+  if (typeof r.createdAt === "string") out2.createdAt = r.createdAt;
+  return out2;
 }
 
 // src/git/historyParsers.ts
@@ -2981,7 +3639,7 @@ function describeFileChange(e) {
 var RS = String.fromCharCode(30);
 var FS = String.fromCharCode(31);
 function parseFileLog(raw, currentPath) {
-  const out = [];
+  const out2 = [];
   let lastKnownPath = currentPath;
   for (const record of raw.split(RS)) {
     if (record.trim() === "") continue;
@@ -3036,7 +3694,7 @@ function parseFileLog(raw, currentPath) {
     }
     if (pathAtCommit === void 0) pathAtCommit = lastKnownPath;
     lastKnownPath = pathAtCommit;
-    out.push({
+    out2.push({
       hash,
       date: date ?? "",
       author: author ?? "",
@@ -3048,10 +3706,10 @@ function parseFileLog(raw, currentPath) {
       deleted
     });
   }
-  return out;
+  return out2;
 }
 function parseRepoLog(raw) {
-  const out = [];
+  const out2 = [];
   for (const record of raw.split(RS)) {
     if (record.trim() === "") continue;
     const lines = record.split("\n");
@@ -3074,7 +3732,7 @@ function parseRepoLog(raw) {
         files.push({ code: code[0], path: unquoteGitPath(parts[1]) });
       }
     }
-    out.push({
+    out2.push({
       hash,
       date: date ?? "",
       author: author ?? "",
@@ -3082,7 +3740,7 @@ function parseRepoLog(raw) {
       files
     });
   }
-  return out;
+  return out2;
 }
 function decodeBase64ToBytes(b64) {
   const bin = atob(b64.trim());
@@ -4054,37 +4712,37 @@ function noun(scope) {
 }
 function buildMenuEntries(scope, f) {
   if (scope.kind === "file-at-commit") {
-    const out2 = [
+    const out3 = [
       { action: "open-diff-at-commit", title: "Open this commit's diff", icon: "file-diff" }
     ];
     if (scope.code !== "D") {
-      out2.push({ action: "show-at-commit", title: "Show the file as of this commit", icon: "eye" });
-      out2.push({
+      out3.push({ action: "show-at-commit", title: "Show the file as of this commit", icon: "eye" });
+      out3.push({
         action: "restore-after-commit",
         title: "Restore file to state after this commit",
         icon: "rotate-ccw",
         danger: true
       });
       if (scope.code === "M" || scope.code === "T") {
-        out2.push({
+        out3.push({
           action: "restore-before-commit",
           title: "Restore file to state before this commit",
           icon: "rotate-ccw",
           danger: true
         });
       }
-      out2.push({ action: "open-history", title: "Open file history", icon: "history" });
+      out3.push({ action: "open-history", title: "Open file history", icon: "history" });
       if (f.remoteMappable === true) {
-        out2.push({ action: "copy-remote-link", title: "Copy remote link", icon: "link" });
+        out3.push({ action: "copy-remote-link", title: "Copy remote link", icon: "link" });
       }
     }
-    out2.push({ action: "copy-path", title: "Copy path (from Vault folder)", icon: "copy" });
+    out3.push({ action: "copy-path", title: "Copy path (from Vault folder)", icon: "copy" });
     if (f.absolutePathAvailable === true) {
-      out2.push({ action: "copy-path-absolute", title: "Copy path (from system root)", icon: "copy" });
+      out3.push({ action: "copy-path-absolute", title: "Copy path (from system root)", icon: "copy" });
     }
-    return out2;
+    return out3;
   }
-  const out = [];
+  const out2 = [];
   const single2 = scope.kind === "file";
   const bulk = !single2;
   const n = suffix(scope);
@@ -4092,10 +4750,10 @@ function buildMenuEntries(scope, f) {
   const empty = scope.kind !== "file" && scope.count === 0;
   if (!empty) {
     if (scope.group === "staged") {
-      out.push({ action: "unstage", title: `Git: Unstage${where}${n}`, icon: "minus-circle" });
+      out2.push({ action: "unstage", title: `Git: Unstage${where}${n}`, icon: "minus-circle" });
     } else if (scope.group === "unstaged" || scope.group === "untracked") {
-      out.push({ action: "stage", title: `Git: Stage${where}${n}`, icon: "plus-circle" });
-      out.push({
+      out2.push({ action: "stage", title: `Git: Stage${where}${n}`, icon: "plus-circle" });
+      out2.push({
         action: "discard",
         title: scope.group === "untracked" ? `Git: Delete new file${single2 ? "" : "s"}${where}${n}` : `Git: Discard changes${where}${n}`,
         // `trash` for content git never had, `undo-2` for a revert to the
@@ -4106,39 +4764,39 @@ function buildMenuEntries(scope, f) {
     }
   }
   if (scope.group === "conflicted" && !empty) {
-    out.push({ action: "resolve-local", title: `Git: Keep local version${where}${n}`, icon: "check", danger: true });
-    out.push({ action: "resolve-remote", title: `Git: Keep remote version${where}${n}`, icon: "check-check", danger: true });
+    out2.push({ action: "resolve-local", title: `Git: Keep local version${where}${n}`, icon: "check", danger: true });
+    out2.push({ action: "resolve-remote", title: `Git: Keep remote version${where}${n}`, icon: "check-check", danger: true });
     if (scope.kind === "group") {
-      out.push({ action: "abort-merge", title: "Git: Abort merge", icon: "x-circle", danger: true });
+      out2.push({ action: "abort-merge", title: "Git: Abort merge", icon: "x-circle", danger: true });
     }
   }
   if (single2) {
     if (scope.group === "conflicted") {
-      out.push({ action: "open-conflict", title: "Open conflict view", icon: "alert-triangle" });
+      out2.push({ action: "open-conflict", title: "Open conflict view", icon: "alert-triangle" });
     } else {
-      out.push({ action: "open-diff", title: "Open diff", icon: "file-diff" });
+      out2.push({ action: "open-diff", title: "Open diff", icon: "file-diff" });
     }
-    out.push({ action: "open-history", title: "Open file history", icon: "history" });
-    out.push({ action: "open-external", title: "Open in default app", icon: "external-link" });
+    out2.push({ action: "open-history", title: "Open file history", icon: "history" });
+    out2.push({ action: "open-external", title: "Open in default app", icon: "external-link" });
   }
   if (scope.kind !== "group") {
-    out.push({ action: "copy-path", title: "Copy path (from Vault folder)", icon: "copy" });
+    out2.push({ action: "copy-path", title: "Copy path (from Vault folder)", icon: "copy" });
     if (f.absolutePathAvailable === true) {
-      out.push({ action: "copy-path-absolute", title: "Copy path (from system root)", icon: "copy" });
+      out2.push({ action: "copy-path-absolute", title: "Copy path (from system root)", icon: "copy" });
     }
   }
   if (f.menuGitignore && !empty) {
     if (single2 && f.ignored) {
-      out.push({ action: "gitignore-remove", title: "Git: Remove from .gitignore", icon: "eye" });
+      out2.push({ action: "gitignore-remove", title: "Git: Remove from .gitignore", icon: "eye" });
     } else {
-      out.push({ action: "gitignore-add", title: `Git: Add to .gitignore${where}${n}`, icon: "eye-off" });
+      out2.push({ action: "gitignore-add", title: `Git: Add to .gitignore${where}${n}`, icon: "eye-off" });
     }
   }
   if (f.menuSparse && !empty) {
     if (single2 && f.sparseExcluded) {
-      out.push({ action: "sparse-remove", title: "Git: Show again (remove sparse exclusion)", icon: "eye" });
+      out2.push({ action: "sparse-remove", title: "Git: Show again (remove sparse exclusion)", icon: "eye" });
     } else {
-      out.push({
+      out2.push({
         action: "sparse-add",
         title: `Git: Hide on this device (sparse)${where}${n}`,
         icon: "eye-off",
@@ -4148,15 +4806,15 @@ function buildMenuEntries(scope, f) {
   }
   if (f.menuExclude && !empty) {
     if (single2 && f.excluded) {
-      out.push({ action: "exclude-remove", title: "Git: Remove from .git exclude", icon: "eye" });
+      out2.push({ action: "exclude-remove", title: "Git: Remove from .git exclude", icon: "eye" });
     } else {
-      out.push({ action: "exclude-add", title: `Git: Add to .git exclude${where}${n}`, icon: "eye-off" });
+      out2.push({ action: "exclude-add", title: `Git: Add to .git exclude${where}${n}`, icon: "eye-off" });
     }
   }
   if (f.untrack && single2 && (scope.group === "staged" || scope.group === "unstaged")) {
-    out.push({ action: "untrack", title: "Git: Stop tracking (keep the file)", icon: "eye-off", danger: true });
+    out2.push({ action: "untrack", title: "Git: Stop tracking (keep the file)", icon: "eye-off", danger: true });
   }
-  return out;
+  return out2;
 }
 
 // src/git/gitErrors.ts
@@ -4209,12 +4867,12 @@ function isNoise(line) {
 function summarizeGitError(stderr, stdout, limit = 6) {
   const source = [stderr ?? "", stdout ?? ""].join("\n");
   const lines = source.split(/[\r\n]+/).map((l) => l.replace(/\s+$/, "")).filter((l) => !isNoise(l));
-  const out = [];
+  const out2 = [];
   for (const l of lines) {
-    if (!out.includes(l)) out.push(l);
-    if (out.length >= limit) break;
+    if (!out2.includes(l)) out2.push(l);
+    if (out2.length >= limit) break;
   }
-  return out;
+  return out2;
 }
 
 // src/git/termuxCommands.ts
@@ -4269,13 +4927,13 @@ function cloneRoute(opts) {
 
 // src/git/hunks.ts
 function parseHunks(diff) {
-  const out = [];
+  const out2 = [];
   let cur = null;
   for (const rawLine of diff.split("\n")) {
     const line = rawLine.replace(/\r$/, "");
     if (line.startsWith("@@")) {
       cur = { header: line, before: [], after: [] };
-      out.push(cur);
+      out2.push(cur);
       continue;
     }
     if (cur === null) continue;
@@ -4288,7 +4946,7 @@ function parseHunks(diff) {
       cur.after.push(body);
     }
   }
-  return out;
+  return out2;
 }
 function restoreHunk(currentText, hunk) {
   const lines = currentText.split("\n");
@@ -4363,11 +5021,11 @@ function range(start, count) {
   return count === 1 ? `${s}` : `${s},${count}`;
 }
 function selectableLines(hunk) {
-  const out = [];
+  const out2 = [];
   hunk.lines.forEach((l, i) => {
-    if (l.kind !== "context") out.push(i);
+    if (l.kind !== "context") out2.push(i);
   });
-  return out;
+  return out2;
 }
 function selectionHasChanges(hunk, selected) {
   return hunk.lines.some((l, i) => l.kind !== "context" && selected.has(i));
@@ -4398,11 +5056,11 @@ function needsNoNewlineMarker(text) {
 async function restoreBlockInFile(path, hunk, io) {
   const current = await io.readFile(path);
   if (current === null) return { kind: "unreadable" };
-  const out = restoreHunk(current, hunk);
-  if (!out.ok) return { kind: "stale" };
-  if (!out.changed) return { kind: "unchanged" };
-  const patch = needsNoNewlineMarker(current) || needsNoNewlineMarker(out.text) ? null : buildWholeFilePatch(path, current, out.text);
-  await io.writeFile(path, out.text);
+  const out2 = restoreHunk(current, hunk);
+  if (!out2.ok) return { kind: "stale" };
+  if (!out2.changed) return { kind: "unchanged" };
+  const patch = needsNoNewlineMarker(current) || needsNoNewlineMarker(out2.text) ? null : buildWholeFilePatch(path, current, out2.text);
+  await io.writeFile(path, out2.text);
   if (patch === null) {
     return { kind: "restored", staged: false, reason: "no-newline" };
   }
@@ -4969,18 +5627,18 @@ function diffGroups(a, b) {
       lcs[i2][j2] = a[i2] === b[j2] ? lcs[i2 + 1][j2 + 1] + 1 : Math.max(lcs[i2 + 1][j2], lcs[i2][j2 + 1]);
     }
   }
-  const out = [];
+  const out2 = [];
   let shared = "";
   let removed = "";
   let added = "";
   const flushChange = () => {
     if (removed === "" && added === "") return;
-    out.push({ removed, added });
+    out2.push({ removed, added });
     removed = added = "";
   };
   const flushShared = () => {
     if (shared === "") return;
-    out.push({ removed: shared, added: shared });
+    out2.push({ removed: shared, added: shared });
     shared = "";
   };
   let i = 0;
@@ -5005,7 +5663,7 @@ function diffGroups(a, b) {
   for (; i < n; i++) removed += a[i];
   for (; j < m; j++) added += b[j];
   flushChange();
-  return out;
+  return out2;
 }
 function refinable(g) {
   if (g.removed === "" || g.added === "") return false;
@@ -5015,17 +5673,17 @@ function characters(text) {
   return Array.from(text);
 }
 function pairLineBlocks(before, after, unit = "word") {
-  const out = {
+  const out2 = {
     before: new Array(before.length).fill(null),
     after: new Array(after.length).fill(null)
   };
   for (let k = 0; k < Math.min(before.length, after.length); k++) {
     const r = inlineDiff(before[k], after[k], unit);
     if (!worthHighlighting(r.before)) continue;
-    out.before[k] = r.before;
-    out.after[k] = r.after;
+    out2.before[k] = r.before;
+    out2.after[k] = r.after;
   }
-  return out;
+  return out2;
 }
 function single(text, kind) {
   return text === "" ? [] : [{ text, kind }];
@@ -5562,11 +6220,11 @@ var DiffView = class extends import_obsidian11.ItemView {
   /** Which lines of this hunk are picked. Whole hunk when not in picking mode. */
   selectionFor(hunk, hunkIndex) {
     if (!this.picking) return new Set(selectableLines(hunk));
-    const out = /* @__PURE__ */ new Set();
+    const out2 = /* @__PURE__ */ new Set();
     for (const i of selectableLines(hunk)) {
-      if (this.picked.has(`${hunkIndex}:${i}`)) out.add(i);
+      if (this.picked.has(`${hunkIndex}:${i}`)) out2.add(i);
     }
-    return out;
+    return out2;
   }
   /** Relabel and re-enable the bars after a checkbox changed, without rebuilding the diff. */
   refreshHunkBars() {
@@ -5760,25 +6418,25 @@ function tryParseBlock(lines, start) {
   return null;
 }
 function resolveBlock(parsed, blockIndex, side) {
-  const out = [];
+  const out2 = [];
   for (const seg of parsed.segments) {
     if (seg.kind === "text") {
-      out.push(...seg.lines);
+      out2.push(...seg.lines);
     } else if (seg.index === blockIndex) {
-      out.push(...side === "ours" ? seg.ours : seg.theirs);
+      out2.push(...side === "ours" ? seg.ours : seg.theirs);
     } else {
-      out.push(`-<<<<<<< ${seg.oursLabel}`);
-      out.push(...seg.ours);
+      out2.push(`-<<<<<<< ${seg.oursLabel}`);
+      out2.push(...seg.ours);
       if (seg.base !== void 0) {
-        out.push("-||||||| (base)");
-        out.push(...seg.base);
+        out2.push("-||||||| (base)");
+        out2.push(...seg.base);
       }
-      out.push("-=======");
-      out.push(...seg.theirs);
-      out.push(`->>>>>>> ${seg.theirsLabel}`);
+      out2.push("-=======");
+      out2.push(...seg.theirs);
+      out2.push(`->>>>>>> ${seg.theirsLabel}`);
     }
   }
-  return out.join("\n");
+  return out2.join("\n");
 }
 
 // src/ui/ConflictView.ts
@@ -6510,12 +7168,12 @@ var ExplorerSignsController = class {
     row.addClass("ngb-signed");
   }
   explorerContainers() {
-    const out = [];
+    const out2 = [];
     for (const leaf of this.app.workspace.getLeavesOfType("file-explorer")) {
       const el = leaf.view.containerEl;
-      if (el) out.push(el);
+      if (el) out2.push(el);
     }
-    return out;
+    return out2;
   }
   observe(container) {
     if (this.observed.has(container) || typeof MutationObserver === "undefined") return;
@@ -6623,73 +7281,6 @@ async function safeList(fs, p) {
 function baseName(p) {
   const i = p.lastIndexOf("/");
   return i >= 0 ? p.slice(i + 1) : p;
-}
-
-// src/git/remoteUrl.ts
-var MAX_REMOTE_URL_LENGTH = 512;
-var REASONS = {
-  empty: "Enter the repository URL.",
-  "too-long": `The URL is longer than ${MAX_REMOTE_URL_LENGTH} characters.`,
-  "option-like": "A URL may not start with '-': git would read it as an option, not an address.",
-  "not-printable-ascii": "The URL contains a space or a character that is not plain ASCII. Copy it again from your git host.",
-  credentials: "This URL carries credentials before the '@'. Use the clean https://host/\u2026 form: credentials stay in Termux (asked for once and saved there), and this plugin never handles one. A token pasted as the username is still a token \u2014 a real vault lost its working setup to exactly that shape.",
-  "unsupported-scheme": "Use https://host/owner/repo.git, ssh://host/path, git@host:owner/repo.git, or file:///absolute/path for a local copy. Plain http and git:// are not accepted."
-};
-var PRINTABLE_ASCII = /^[!-~]+$/;
-var CREDENTIALS = /^[A-Za-z][A-Za-z0-9+.-]*:\/\/[^/@]*:[^/@]*@/;
-var HTTPS_USERINFO = /^https:\/\/[^/@]+@/i;
-var SCP_LIKE = /^[A-Za-z0-9._-]+@[A-Za-z0-9._-]+:[^ ]+$/;
-function validateRemoteUrl(raw) {
-  const url = raw.trim();
-  const fail = (problem) => ({
-    ok: false,
-    url,
-    problem,
-    reason: REASONS[problem]
-  });
-  if (url === "") return fail("empty");
-  if (url.length > MAX_REMOTE_URL_LENGTH) return fail("too-long");
-  if (url.startsWith("-")) return fail("option-like");
-  if (!PRINTABLE_ASCII.test(url)) return fail("not-printable-ascii");
-  if (CREDENTIALS.test(url)) return fail("credentials");
-  if (HTTPS_USERINFO.test(url)) return fail("credentials");
-  if (url.startsWith("https://") || url.startsWith("ssh://") || url.startsWith("file:///")) {
-    return { ok: true, url };
-  }
-  if (SCP_LIKE.test(url)) return { ok: true, url };
-  return fail("unsupported-scheme");
-}
-function redactRemoteUrl(url) {
-  return url.replace(/^([A-Za-z][A-Za-z0-9+.-]*:\/\/)[^/@]+@/, "$1***@");
-}
-function remoteFileUrl(remote, path, commit) {
-  if (!/^[0-9a-f]{7,40}$/i.test(commit)) return null;
-  let host = "";
-  let repo = "";
-  const https = /^https:\/\/(?:[^/@]+@)?([A-Za-z0-9._-]+)\/(.+)$/.exec(remote.trim());
-  const scp = /^[A-Za-z0-9._-]+@([A-Za-z0-9._-]+):(.+)$/.exec(remote.trim());
-  if (https) {
-    host = https[1].toLowerCase();
-    repo = https[2];
-  } else if (scp) {
-    host = scp[1].toLowerCase();
-    repo = scp[2];
-  } else {
-    return null;
-  }
-  repo = repo.replace(/\.git$/, "").replace(/\/+$/, "");
-  if (!/^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/.test(repo)) return null;
-  const encPath = path.split("/").map(encodeURIComponent).join("/");
-  if (host === "github.com") return `https://github.com/${repo}/blob/${commit}/${encPath}`;
-  if (host === "gitlab.com") return `https://gitlab.com/${repo}/-/blob/${commit}/${encPath}`;
-  return null;
-}
-function isValidBranchName(name) {
-  if (name === "" || name.length > 100) return false;
-  if (!/^[A-Za-z0-9][A-Za-z0-9._/-]*$/.test(name)) return false;
-  if (name.includes("..") || name.includes("//")) return false;
-  if (name.endsWith(".lock") || name.endsWith("/")) return false;
-  return true;
 }
 
 // src/main.ts
@@ -7069,47 +7660,47 @@ function tail(s, bytes) {
   return { text: nl >= 0 ? cut.slice(nl + 1) : cut, trimmed: true };
 }
 function buildLogBundle(parts) {
-  const out = [];
-  out.push("Native Git Bridge \u2014 operation log bundle");
-  out.push(`Collected: ${parts.now}`);
-  out.push("");
-  out.push("## Environment");
-  for (const [k, v] of Object.entries(parts.facts)) out.push(`${k}: ${redact(v)}`);
-  out.push("");
-  out.push(`## Plugin operation log (${parts.entries.length} entries, oldest first)`);
+  const out2 = [];
+  out2.push("Native Git Bridge \u2014 operation log bundle");
+  out2.push(`Collected: ${parts.now}`);
+  out2.push("");
+  out2.push("## Environment");
+  for (const [k, v] of Object.entries(parts.facts)) out2.push(`${k}: ${redact(v)}`);
+  out2.push("");
+  out2.push(`## Plugin operation log (${parts.entries.length} entries, oldest first)`);
   if (parts.entries.length === 0) {
-    out.push("(empty)");
+    out2.push("(empty)");
   } else {
     for (const e of parts.entries) {
-      out.push(`${e.ts} [${e.level}] ${e.action}: ${e.message}`);
+      out2.push(`${e.ts} [${e.level}] ${e.action}: ${e.message}`);
       if (e.detail !== void 0 && e.detail !== "") {
-        out.push(...e.detail.split("\n").map((l) => `    ${l}`));
+        out2.push(...e.detail.split("\n").map((l) => `    ${l}`));
       }
     }
   }
-  out.push("");
-  out.push("## Termux runner log (runtime/runner.log)");
+  out2.push("");
+  out2.push("## Termux runner log (runtime/runner.log)");
   if (parts.runnerLog === null) {
-    out.push("(not present \u2014 the runner has not written one to this vault yet)");
+    out2.push("(not present \u2014 the runner has not written one to this vault yet)");
   } else {
     const t = tail(parts.runnerLog, RUNNER_LOG_TAIL_BYTES);
-    if (t.trimmed) out.push(`(trimmed to the last ${RUNNER_LOG_TAIL_BYTES} bytes)`);
-    out.push(redact(t.text).trimEnd());
+    if (t.trimmed) out2.push(`(trimmed to the last ${RUNNER_LOG_TAIL_BYTES} bytes)`);
+    out2.push(redact(t.text).trimEnd());
   }
-  out.push("");
+  out2.push("");
   const streams = parts.progress ?? [];
-  out.push(`## Progress streams (${streams.length}, newest first)`);
+  out2.push(`## Progress streams (${streams.length}, newest first)`);
   if (streams.length === 0) {
-    out.push("(none \u2014 no recent operation streamed one, or the runner predates them)");
+    out2.push("(none \u2014 no recent operation streamed one, or the runner predates them)");
   } else {
     for (const s of streams) {
-      out.push("");
-      out.push(`### ${s.id}${s.action !== void 0 && s.action !== "" ? ` \u2014 ${s.action}` : ""}`);
-      out.push(s.text === "" ? "(empty)" : s.text);
+      out2.push("");
+      out2.push(`### ${s.id}${s.action !== void 0 && s.action !== "" ? ` \u2014 ${s.action}` : ""}`);
+      out2.push(s.text === "" ? "(empty)" : s.text);
     }
   }
-  out.push("");
-  return out.join("\n");
+  out2.push("");
+  return out2.join("\n");
 }
 var LOG_NOTE_GLOB = "ngb-log-*.md";
 function logBundleName(now) {
@@ -7212,32 +7803,32 @@ function segmentBytes(segment) {
   return utf8.encode(segment).length;
 }
 function checkPathLimits(paths) {
-  const out = [];
+  const out2 = [];
   for (const path of paths) {
     const segments = path.split("/");
     const name = segments[segments.length - 1] ?? "";
     const dirTooLong = segments.slice(0, -1).some((s) => segmentBytes(s) > MAX_SEGMENT_BYTES);
     if (dirTooLong || segmentBytes(name) > MAX_SEGMENT_BYTES) {
-      out.push({ path, reason: "segment-bytes", needsFolderRename: dirTooLong });
+      out2.push({ path, reason: "segment-bytes", needsFolderRename: dirTooLong });
       continue;
     }
     if (path.length > MAX_PATH_CHARS) {
       const dirLen = path.length - name.length;
-      out.push({ path, reason: "path-length", needsFolderRename: dirLen > MAX_PATH_CHARS - 12 });
+      out2.push({ path, reason: "path-length", needsFolderRename: dirLen > MAX_PATH_CHARS - 12 });
     }
   }
-  return out;
+  return out2;
 }
 function truncateToBytes(s, maxBytes) {
   let bytes = 0;
-  let out = "";
+  let out2 = "";
   for (const ch of s) {
     const b = utf8.encode(ch).length;
     if (bytes + b > maxBytes) break;
     bytes += b;
-    out += ch;
+    out2 += ch;
   }
-  return out;
+  return out2;
 }
 function proposeRename(path, taken) {
   const issue = checkPathLimits([path])[0];
@@ -7707,6 +8298,8 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
     this.companionSetupAutoOpened = false;
     /** Last runner version reported by a result (0 = never heard from). */
     this.lastRunnerVersion = 0;
+    /** Present only on a desktop the plugin can start git on. */
+    this.desktop = null;
     /** Probe window used by the missing-companion detection; tests shrink it. */
     this.companionProbeMs = 4e3;
     /** Time of the last obsidian://native-git-bridge-ack from the companion. */
@@ -7748,6 +8341,7 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
     registerIcons();
     const paths = new RuntimePaths(this.app.vault.configDir);
     this.client = new BridgeClient(this.makeRuntimeFS(), paths);
+    this.setUpBridgeKind();
     this.lock = new OperationLock((marker) => this.persistMarker(marker));
     if (this.sharedPrefs.showStatusBar) {
       this.statusBar = new StatusBarController(this.addStatusBarItem(), () => this.openStatusModal());
@@ -8753,18 +9347,18 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
    */
   async listPreviousRepos() {
     const root = new RuntimePaths(this.app.vault.configDir).root;
-    const out = [];
+    const out2 = [];
     try {
       const listing = await this.app.vault.adapter.list(root);
       for (const f of listing.files) {
         const name = f.slice(f.lastIndexOf("/") + 1);
         if (!name.startsWith(PREVIOUS_GIT_PREFIX) || !name.endsWith(".json")) continue;
         const parsed = parsePreviousRepo(await this.app.vault.adapter.read(f));
-        if (parsed) out.push(parsed);
+        if (parsed) out2.push(parsed);
       }
     } catch {
     }
-    return out.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    return out2.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
   }
   /**
    * Once a day, if a re-clone left a repository behind, say so.
@@ -10091,23 +10685,25 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
       new import_obsidian17.Notice(`A repair is running (${this.repairJobStep}). Wait for it to finish.`);
       return null;
     }
-    if (!import_obsidian17.Platform.isAndroidApp) {
+    if (this.bridgeKind === "none") {
       new import_obsidian17.Notice(
-        "Native Git Bridge works on Android only (it delegates git to Termux). On desktop, use git directly or the obsidian-git plugin."
+        "Native Git Bridge works on Android, and on macOS for the repository's state and fetch. On this computer, use git directly or the obsidian-git plugin."
       );
       return null;
     }
-    if (!s.enabledOnThisDevice) {
-      this.openSetupGuide("Native Git Bridge is not enabled on this device yet.");
-      return null;
-    }
-    if (!s.termuxIntegrationEnabled) {
-      this.openSetupGuide("Termux integration is switched off on this device.");
-      return null;
-    }
-    if (!s.authToken) {
-      this.openSetupGuide("This device is not paired with a Termux runner yet.");
-      return null;
+    if (this.bridgeKind === "companion") {
+      if (!s.enabledOnThisDevice) {
+        this.openSetupGuide("Native Git Bridge is not enabled on this device yet.");
+        return null;
+      }
+      if (!s.termuxIntegrationEnabled) {
+        this.openSetupGuide("Termux integration is switched off on this device.");
+        return null;
+      }
+      if (!s.authToken) {
+        this.openSetupGuide("This device is not paired with a Termux runner yet.");
+        return null;
+      }
     }
     const needsRunner = ACTION_MIN_RUNNER.get(action);
     if (this.lastRunnerVersion > 0 && needsRunner !== void 0 && this.lastRunnerVersion < needsRunner) {
@@ -10319,7 +10915,41 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
       { isError: true }
     ).open();
   }
+  /** Derive the transport once. An unsupported platform has no fallback. */
+  get bridgeKind() {
+    const kind = bridgeKindFor({
+      isAndroidApp: import_obsidian17.Platform.isAndroidApp,
+      isDesktopApp: import_obsidian17.Platform.isDesktopApp,
+      isMacOS: import_obsidian17.Platform.isMacOS
+    });
+    if (kind !== "direct") return kind;
+    return this.desktop !== null ? "direct" : "none";
+  }
+  setUpBridgeKind() {
+    if (!import_obsidian17.Platform.isDesktopApp || !import_obsidian17.Platform.isMacOS) return;
+    const adapter = this.app.vault.adapter;
+    const vaultDir = typeof adapter.getBasePath === "function" ? adapter.getBasePath() : "";
+    const desktop = new DesktopBridge("darwin", vaultDir, () => this.store.getValue(DESKTOP_GIT_PATH_KEY) ?? "");
+    if (vaultDir !== "" && desktop.available) this.desktop = desktop;
+  }
   makeTransport() {
+    const desktop = this.desktop;
+    if (this.bridgeKind === "direct" && desktop !== null) {
+      return new DirectGitTransport(
+        this.makeRuntimeFS(),
+        new RuntimePaths(this.app.vault.configDir),
+        (req) => desktop.run(req),
+        (req, code, message) => ({
+          protocolVersion: req.protocolVersion,
+          id: req.id,
+          action: req.action,
+          ok: false,
+          exitCode: 1,
+          data: {},
+          error: { code, message }
+        })
+      );
+    }
     return new CompanionIntentTransport(
       this.deviceSettings.companionUriTemplate,
       (uri) => this.openExternalUri(uri)
@@ -10578,16 +11208,16 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
         isFolder = false;
       }
       if (!isFolder) return [p];
-      const out = [];
+      const out2 = [];
       try {
         const listing = await adapter.list(p);
-        for (const f of listing.files) out.push(f);
-        for (const d of listing.folders) out.push(...await expand(d));
+        for (const f of listing.files) out2.push(f);
+        for (const d of listing.folders) out2.push(...await expand(d));
       } catch (e) {
         this.log.add("warn", "sparse", `Could not list ${p}: ${String(e)}`);
       }
-      out.push(p);
-      return out;
+      out2.push(p);
+      return out2;
     };
     const targets = [];
     for (const raw of paths) {
@@ -11400,16 +12030,16 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
       return [];
     }
     files.sort().reverse();
-    const out = [];
+    const out2 = [];
     for (const f of files.slice(0, limit)) {
       try {
         const raw = await adapter.read(f);
         const name = f.slice(f.lastIndexOf("/") + 1);
-        out.push({ id: name.replace(/\.txt$/, ""), text: progressForBundle(raw) });
+        out2.push({ id: name.replace(/\.txt$/, ""), text: progressForBundle(raw) });
       } catch {
       }
     }
-    return out;
+    return out2;
   }
   /** The one place the log window is built, so the share button cannot go missing from one of them. */
   openOperationLog() {
@@ -13801,24 +14431,24 @@ ${(d.fsckMissing ?? "").trim()}` : "still missing: nothing"
    * parsing the text.
    */
   versionAdvice() {
-    const out = [];
+    const out2 = [];
     const plugin = this.manifest.version;
     const companion = this.lastCompanionVersion;
     if (companion !== "") {
       if (compareVersions(companion, COMPANION_MIN_VERSION) < 0) {
-        out.push({
+        out2.push({
           part: "companion",
           kind: "below-floor",
           text: `The companion app (${companion}) is older than this plugin can work with (needs at least ${COMPANION_MIN_VERSION}). Install the newest APK from the latest release \u2014 it updates over the current one.`
         });
       } else if (compareVersions(plugin, companion) > 0) {
-        out.push({
+        out2.push({
           part: "companion",
           kind: "update-available",
           text: `A newer companion app (${plugin}) ships with this plugin; the installed one (${companion}) keeps working. Update the APK when convenient \u2014 or stay on it by installing the matching plugin (the button explains how).`
         });
       } else if (compareVersions(plugin, companion) < 0) {
-        out.push({
+        out2.push({
           part: "plugin",
           kind: "newer-half",
           text: `The companion app (${companion}) is NEWER than this plugin (${plugin}). Either update the plugin from the latest release, or install the companion APK matching ${plugin} from that release's page \u2014 every release keeps its own APK.`
@@ -13826,19 +14456,19 @@ ${(d.fsckMissing ?? "").trim()}` : "still missing: nothing"
       }
     }
     if (this.lastRunnerVersion > 0 && this.lastRunnerVersion < RUNNER_MIN_VERSION) {
-      out.push({
+      out2.push({
         part: "runner",
         kind: "below-floor",
         text: `The Termux runner (v${this.lastRunnerVersion}) is older than this plugin needs (v${RUNNER_MIN_VERSION}). Re-run the install command in Termux \u2014 updating the plugin never updates the runner.`
       });
     } else if (this.lastRunnerVersion > RUNNER_SHIPPED_VERSION) {
-      out.push({
+      out2.push({
         part: "runner",
         kind: "newer-half",
         text: `The Termux runner (v${this.lastRunnerVersion}) is NEWER than this plugin knows (it ships v${RUNNER_SHIPPED_VERSION}). Either update the plugin from the latest release, or reinstall the runner pinned to this plugin \u2014 the install command in settings does exactly that.`
       });
     }
-    return out;
+    return out2;
   }
   /**
    * Keeping an older companion may require installing a compatible plugin
@@ -14399,10 +15029,17 @@ ${(d.fsckMissing ?? "").trim()}` : "still missing: nothing"
     report.pluginSide["Device-local storage"] = this.store.isVolatile ? "VOLATILE (in-memory fallback)" : "persistent";
     report.pluginSide["Pending requests"] = String(await this.client.pendingRequestCount());
     report.pluginSide["Active operation"] = this.lock.active ? `${this.lock.active.action} (${this.lock.active.id})` : "none";
-    if (!import_obsidian17.Platform.isAndroidApp)
+    if (this.bridgeKind === "none")
       report.problems.push(
-        "Not an Android device: the bridge (companion app + Termux) exists only on Android, so all operations are disabled here."
+        "No way to reach git from here: the bridge exists on Android (companion app + Termux) and on macOS (git started directly), so all operations are disabled on this device."
       );
+    if (this.bridgeKind === "direct" && this.desktop !== null) {
+      const facts = await this.desktop.discover();
+      report.pluginSide["Git"] = facts.git ? `${facts.git.path} (${facts.git.version})` : "(not found)";
+      report.pluginSide["Repository folder"] = facts.repoDir || "(the vault is not inside a repository)";
+      report.pluginSide["Login"] = facts.loginTried === null ? "(not asked yet; the first fetch asks)" : facts.login ? facts.login.label : `none accepted (tried: ${facts.loginTried.join(", ")})`;
+      if (!facts.git) report.problems.push("No git was found on this computer.");
+    }
     if (this.store.isVolatile) report.problems.push("Device-local storage is unavailable; settings will not persist.");
     if (!s.authToken) report.problems.push("No pairing token configured.");
     if (this.effectiveProtectedPaths().length === 0)

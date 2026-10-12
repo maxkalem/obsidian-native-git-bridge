@@ -357,7 +357,7 @@ describe("runOperation guards", () => {
     await enableBridge(h); // fully paired and enabled…
     __setPlatformAndroid(false); // …but this is a desktop
     await h.plugin.cmdStatus(true);
-    expect(__notices.join(" ")).toContain("Android only");
+    expect(__notices.join(" ")).toContain("works on Android");
     expect(requestFiles(h.adapter)).toHaveLength(0);
     expect(h.runner.uris).toHaveLength(0);
   });

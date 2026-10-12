@@ -26,7 +26,9 @@ There is no server, no listening port, no daemon, no polling loop at rest. The T
 
 ## Platform behaviour on desktop
 
-`isDesktopOnly` is `false` and correct: the plugin uses no Node or Electron APIs (no `fs`, `path`, `crypto`, `child_process`, no `require`). It loads fine on desktop, where it disables every operation and says why. The settings tab shows a single explanation instead of settings, since all settings are device-local and could not do anything there. Desktop users are pointed at plain Git or obsidian-git.
+`isDesktopOnly` is `false` and correct: on Android, which is where the plugin is used, no Node or Electron API is touched (no `fs`, `path`, `crypto`, `child_process`, no `require`). On Windows and Linux it loads, disables every operation and says why; the settings tab shows a single explanation instead of settings, and users are pointed at plain Git or obsidian-git.
+
+macOS is the one exception, and it is confined to `src/desktop/`. There the plugin asks for Node's `child_process`, `fs` and `path` through the global `require`, looked up at run time and only when the platform is a Mac desktop, so the mobile app never reaches a module it does not have. It uses them to start the git already installed on the computer, one process per request, with arguments passed as an array and never as a command line. It opens no port and leaves no process running. The settings tab shows what was found (git, repository, login) and one field for the path to git. The argument for this mode is the added section of the [threat model](threat-model.md#macos-git-started-by-the-plugin).
 
 ## Answers to the automated review's recommendations
 
