@@ -281,3 +281,16 @@ export const RUNNER_OUTDATED_HINT =
  * places the plugin looks in by itself are not where it is. Desktop only.
  */
 export const DESKTOP_GIT_PATH_KEY = "desktop-git-path";
+
+/**
+ * Device-local key: the remote (shown without its login part) that last
+ * refused a push from this device for lack of rights. Empty or absent when
+ * no push was refused, or when one has succeeded since.
+ */
+export const PUSH_DENIED_KEY = "push-denied-remote";
+
+/**
+ * Cache the remote without userinfo. A failed probe must not change the last
+ * confirmed push verdict.
+ */
+export const PUSH_OK_KEY = "push-ok-remote";

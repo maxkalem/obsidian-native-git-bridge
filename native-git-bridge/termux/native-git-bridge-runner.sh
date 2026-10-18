@@ -4110,6 +4110,27 @@ action_remote_branches() {
   DATA=$(obj_from_fields branches "$branches" defaultBranch "$default_branch")
 }
 
+# A dry run catches missing write access before creating a commit. The server
+# can still reject a real push under branch protection rules.
+action_push_check() {
+  local branch
+  branch="$(git symbolic-ref --short -q HEAD || true)"
+  if [ -z "$branch" ]; then
+    DATA=$(obj_from_fields pushCheck "no-branch" pushCheckError "")
+    return 0
+  fi
+  local saved_timeout="$NGB_NET_TIMEOUT" failed=0
+  NGB_NET_TIMEOUT=60
+  run_git_net push --dry-run origin "$branch" || failed=1
+  NGB_NET_TIMEOUT="$saved_timeout"
+  if [ "$failed" = 0 ]; then
+    DATA=$(obj_from_fields pushCheck "ok" pushCheckError "")
+  else
+    DATA=$(obj_from_fields pushCheck "failed" pushCheckError "$GIT_ERR
+$GIT_OUT")
+  fi
+}
+
 action_clone_into_vault() {
   local req_file="$1" url branch tmp head_branch replace stage_existing resume fresh
   url=$(jq -r '.args.url // empty' "$req_file")
@@ -4505,6 +4526,7 @@ process_request() {
     set-remote)            action_set_remote "$req_file" || { ok=false; ec=1; } ;;
     clone-into-vault)      action_clone_into_vault "$req_file" || { ok=false; ec=1; } ;;
     remote-branches)       action_remote_branches "$req_file" || { ok=false; ec=1; } ;;
+    push-check)            action_push_check || { ok=false; ec=1; } ;;
     adopt-remote)          action_adopt_remote "$req_file" || { ok=false; ec=1; } ;;
     *)
       ok=false; ec=1

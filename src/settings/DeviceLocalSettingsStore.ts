@@ -133,6 +133,10 @@ export interface DeviceLocalSettings {
    * fires once; the settings toggle stays either way.
    */
   partialOfferShown: boolean;
+  /** Keep remote permissions device-local so another device can stay read-only. */
+  allowPull: boolean;
+  allowCommit: boolean;
+  allowPush: boolean;
 }
 
 /** Selectable budgets, in KB. The default is deliberately modest. */
@@ -196,6 +200,9 @@ export const DEFAULT_DEVICE_SETTINGS: DeviceLocalSettings = {
   previousRepoDismissed: [],
   shallowDepth: 100,
   partialOfferShown: false,
+  allowPull: true,
+  allowCommit: true,
+  allowPush: true,
 };
 
 /** Minimal localStorage-compatible backend, injectable for tests. */

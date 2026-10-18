@@ -1,6 +1,6 @@
 /*
 Obsidian Native Git Bridge - bundled output.
-Build: 261208.1800723
+Build: 261210.1006016
 */
 "use strict";
 var __defProp = Object.defineProperty;
@@ -36,7 +36,7 @@ var import_obsidian17 = require("obsidian");
 // src/constants.ts
 var PLUGIN_ID = "native-git-bridge";
 var PROTOCOL_VERSION = 1;
-var BUILD_STAMP = true ? "261208.1800723" : "dev";
+var BUILD_STAMP = true ? "261210.1006016" : "dev";
 var RUNNER_MIN_VERSION = 12;
 var RUNNER_SHIPPED_VERSION = 18;
 var COMPANION_MIN_VERSION = "0.4.1";
@@ -130,6 +130,8 @@ var TERMUX_FDROID_URL = "https://f-droid.org/packages/com.termux/";
 var COMPANION_GET_TERMUX_URI = "nativegitbridge://get-termux";
 var RUNNER_OUTDATED_HINT = "The Termux runner script is outdated. Updating the plugin does not update it \u2014 re-run the install command in Termux (Settings -> Native Git Bridge -> Copy command & open Termux, or the 'Set up Termux' button in the companion app).";
 var DESKTOP_GIT_PATH_KEY = "desktop-git-path";
+var PUSH_DENIED_KEY = "push-denied-remote";
+var PUSH_OK_KEY = "push-ok-remote";
 
 // src/types.ts
 var ACTION_MIN_RUNNER = /* @__PURE__ */ new Map([
@@ -172,7 +174,8 @@ var ACTION_MIN_RUNNER = /* @__PURE__ */ new Map([
   ["gitignore-add", 18],
   ["gitignore-remove", 18],
   ["hide-outside-vault", 18],
-  ["remote-branches", 18]
+  ["remote-branches", 18],
+  ["push-check", 18]
 ]);
 var MUTATING_ACTIONS = /* @__PURE__ */ new Set([
   "sparse-reapply",
@@ -301,7 +304,10 @@ var DEFAULT_DEVICE_SETTINGS = {
   previousRepoRemindedAt: 0,
   previousRepoDismissed: [],
   shallowDepth: 100,
-  partialOfferShown: false
+  partialOfferShown: false,
+  allowPull: true,
+  allowCommit: true,
+  allowPush: true
 };
 var DeviceLocalSettingsStore = class {
   constructor(backend, scopeId) {
@@ -1563,6 +1569,10 @@ var NativeGitBridgeSettingTab = class extends import_obsidian4.PluginSettingTab 
     const [store, field] = splitKey(key);
     switch (store) {
       case "device":
+        if (!await this.confirmAllowDespiteDenial(field, value)) {
+          this.update();
+          return;
+        }
         await this.plugin.updateDeviceSettings(this.deviceWrite(field, value));
         if (field === "enabledOnThisDevice") this.update();
         if (typeof value === "number" || NUMERIC_DEVICE_FIELDS.has(field)) {
@@ -1660,7 +1670,7 @@ var NativeGitBridgeSettingTab = class extends import_obsidian4.PluginSettingTab 
       block("This computer", (el) => {
         el.createEl("p", {
           cls: "ngb-settings-note",
-          text: "On this computer the plugin starts the git that is already installed and uses a login that already exists. It stores no password and no token. So far it shows the repository's state and fetches; commit, sync and the rest work on Android only."
+          text: "On this computer the plugin starts the git that is already installed and uses a login that already exists. It stores no password and no token. It shows the repository's state and fetches, pulls, commits, pushes and syncs; staging single files, history, conflict resolution and repair work on Android only."
         });
         const found = el.createEl("p", { cls: "ngb-settings-note", text: "Looking for git\u2026" });
         const desktop = this.plugin.desktop;
@@ -1688,7 +1698,8 @@ var NativeGitBridgeSettingTab = class extends import_obsidian4.PluginSettingTab 
           found.setText("Looking for git\u2026");
           void show();
         });
-      })
+      }),
+      ...this.remoteItems()
     ];
   }
   getSettingDefinitions() {
@@ -2266,8 +2277,61 @@ var NativeGitBridgeSettingTab = class extends import_obsidian4.PluginSettingTab 
       }
     ];
   }
+  /**
+   * Switching commit or push ON for a device whose last push was refused is
+   * the one change here that can hurt later, so it asks first. Resolves true
+   * when the write may go ahead.
+   */
+  async confirmAllowDespiteDenial(field, value) {
+    const switchingOn = value === true && (field === "allowCommit" || field === "allowPush");
+    if (switchingOn && this.plugin.pushRightsUnknown()) await this.plugin.checkPushRights(false, true);
+    const remote = this.plugin.pushDeniedRemote();
+    if (value !== true || remote === "" || field !== "allowCommit" && field !== "allowPush") {
+      return Promise.resolve(true);
+    }
+    return new Promise((resolve) => {
+      new ConfirmModal(
+        this.app,
+        {
+          title: "This account cannot push to the remote",
+          body: [
+            `The last push from this device was refused: the account it signs in with has no right to write to ${remote}.`,
+            field === "allowCommit" ? "With commits switched on, work recorded here stays on this device. Every later pull then has to merge the remote into commits that can never leave, and conflicts pile up locally." : "With push switched on, every sync will try again and fail the same way until the account is given write access.",
+            "Switch it on only if the account's rights have changed. The first push that succeeds clears this warning."
+          ],
+          confirmLabel: "Switch on anyway",
+          danger: true
+        },
+        (confirmed) => resolve(confirmed)
+      ).open();
+    });
+  }
+  remoteItems() {
+    const denied = this.plugin.pushDeniedRemote();
+    return [
+      note(
+        denied !== "" ? `The last push from this device was refused: the account has no right to write to ${denied}. Until a push succeeds, nothing automatic commits or pushes here; pulling goes on.` : "For a device whose account may read the repository and not write to it: switch commit and push off and it only ever pulls, so no local commits pile up into merges."
+      ),
+      {
+        name: "Allow pull",
+        desc: "Take the remote's work in: Pull, the pull step of Sync, and the automatic ones.",
+        control: { type: "toggle", key: "device.allowPull" }
+      },
+      {
+        name: "Allow commit",
+        desc: "Record work on this device: Commit, the commit step of Sync, and every automatic commit.",
+        control: { type: "toggle", key: "device.allowCommit" }
+      },
+      {
+        name: "Allow push",
+        desc: "Send commits to the remote: Push and the push step of Sync.",
+        control: { type: "toggle", key: "device.allowPush" }
+      }
+    ];
+  }
   automaticItems() {
     return [
+      ...this.remoteItems(),
       {
         name: "When Obsidian opens",
         desc: "Pull brings work in and changes nothing you have not seen. Sync also commits and pushes, so on every launch it publishes whatever is lying around \u2014 including the workspace file Obsidian rewrites just by being opened. Nothing is the default.",
@@ -2929,12 +2993,27 @@ async function probeLogin(exec, gitPath, repoDir, candidates, remote = "origin")
 }
 
 // src/desktop/directBackend.ts
-var DIRECT_ACTIONS = /* @__PURE__ */ new Set(["ping", "status", "fetch"]);
+var DIRECT_ACTIONS = /* @__PURE__ */ new Set([
+  "ping",
+  "status",
+  "fetch",
+  "pull",
+  "commit",
+  "push",
+  "sync",
+  "push-check"
+]);
 var ActionError = class extends Error {
   constructor(info, exitCode = 1) {
     super(info.message);
     this.info = info;
     this.exitCode = exitCode;
+    /** Fields a failure still reports, the way the runner attaches them to an error result. */
+    this.data = {};
+  }
+  with(data) {
+    this.data = data;
+    return this;
   }
 };
 function fail(code, message, res) {
@@ -2973,7 +3052,7 @@ async function runDirect(req, deps) {
       ok: false,
       exitCode: err.exitCode,
       finishedAt: deps.now().toISOString(),
-      data: {},
+      data: err.data,
       error: err.info
     };
   }
@@ -2982,7 +3061,7 @@ async function dispatch(req, deps) {
   if (!DIRECT_ACTIONS.has(req.action)) {
     throw fail(
       "UNSUPPORTED",
-      `'${req.action}' is not available on this computer yet. It works on Android; on a desktop this plugin can so far show the repository's state and fetch.`
+      `'${req.action}' is not available on this computer yet. It works on Android; on a desktop this plugin can so far show the repository's state and fetch, pull, commit, push and sync.`
     );
   }
   if (req.action === "ping") {
@@ -2997,7 +3076,252 @@ async function dispatch(req, deps) {
     const fields = await collectStatusFields(deps);
     return { ...fields, fetchOutput: redact(stripTrailingNewlines(res.stdout)) };
   }
+  if (req.action === "pull") return actionPull(req, deps);
+  if (req.action === "commit") return actionCommit(req, deps);
+  if (req.action === "push") return actionPush(req, deps);
+  if (req.action === "sync") return actionSync(req, deps);
+  if (req.action === "push-check") return actionPushCheck(deps);
   return collectStatusFields(deps);
+}
+function validRelPath(p) {
+  if (p === "") return false;
+  if (/^[/~:]/.test(p) || p.includes("\\")) return false;
+  const segments = p.split("/");
+  if (segments.includes("..")) return false;
+  if (segments.some((s) => s.toLowerCase() === ".git")) return false;
+  if (/[\u0000-\u001f\u007f]/.test(p)) return false;
+  return true;
+}
+function protectedPathsOf(req) {
+  const raw = req.args["protectedPaths"];
+  if (raw === void 0 || raw === null) return [];
+  if (!Array.isArray(raw)) throw fail("BAD_REQUEST", "Invalid protected path in request.");
+  const out2 = [];
+  for (const p of raw) {
+    if (p === "") continue;
+    if (typeof p !== "string" || !validRelPath(p)) throw fail("BAD_REQUEST", "Invalid protected path in request.");
+    out2.push(p);
+  }
+  return out2;
+}
+async function mergeInProgress(deps) {
+  const p = await out(deps, ["rev-parse", "--git-path", "MERGE_HEAD"]);
+  return p !== "" && await deps.kindOf(deps.resolve(deps.repoDir, p)) !== "none";
+}
+function conflictedFiles(deps) {
+  return out(deps, ["diff", "--name-only", "--diff-filter=U"]);
+}
+async function safetyGate(deps, protectedPaths) {
+  if (protectedPaths.length === 0) return;
+  const status = stripTrailingNewlines(
+    (await git(deps, ["status", "--porcelain=v1", "-uall", "--", ...protectedPaths])).stdout
+  );
+  const staged = stripTrailingNewlines(
+    (await git(deps, ["diff", "--cached", "--name-status", "--", ...protectedPaths])).stdout
+  );
+  if (status === "" && staged === "") return;
+  throw new ActionError({
+    code: "SAFETY_BLOCKED",
+    message: "Sparse checkout safety check failed. The excluded directories appear as Git changes. No commit or push was performed.",
+    stdout: status,
+    stderr: staged
+  }).with({ statusProtected: status, stagedProtected: staged });
+}
+function stageAllExceptProtected(deps, protectedPaths) {
+  return git(deps, ["add", "-A", "--", ".", ...protectedPaths.map((p) => `:(exclude)${p}`)]);
+}
+async function requireIdentity(deps) {
+  const keys = new Set(
+    (await out(deps, ["config", "--name-only", "--get-regexp", "^user\\.(name|email)$"])).split(/\r?\n/).map((k) => k.trim().toLowerCase()).filter((k) => k !== "")
+  );
+  if (keys.size !== 2) {
+    throw fail(
+      "GIT_FAILED",
+      "No git identity is set for this repository. Nothing was committed. Set both in a terminal: git config user.name and git config user.email."
+    );
+  }
+}
+async function stagedChangesExist(deps) {
+  return (await git(deps, ["diff", "--cached", "--quiet"])).code !== 0;
+}
+async function reapplySparseIfEnabled(deps, when) {
+  if (await out(deps, ["config", "--get", "core.sparseCheckout"]) !== "true") return false;
+  const res = await git(deps, ["sparse-checkout", "reapply"]);
+  if (res.code !== 0) throw fail("GIT_FAILED", `sparse-checkout reapply failed ${when}.`, res);
+  return true;
+}
+async function pullWouldBeBlockedBy(deps) {
+  const incoming = new Set(splitNul((await git(deps, ["diff", "--name-only", "-z", "HEAD...@{upstream}"])).stdout));
+  if (incoming.size === 0) return null;
+  const ours = [
+    ...splitNul((await git(deps, ["diff", "--name-only", "-z", "HEAD"])).stdout),
+    ...splitNul((await git(deps, ["ls-files", "-z", "--others", "--exclude-standard"])).stdout)
+  ];
+  return ours.find((p) => incoming.has(p)) ?? null;
+}
+async function aheadBehind(deps) {
+  const res = await git(deps, ["rev-list", "--left-right", "--count", "@{upstream}...HEAD"]);
+  const m = /^(\d+)\s+(\d+)/.exec(res.code === 0 ? res.stdout.trim() : "");
+  return m ? { behind: Number(m[1]), ahead: Number(m[2]) } : { behind: 0, ahead: 0 };
+}
+function messageOf(req) {
+  const m = req.args["message"];
+  return typeof m === "string" ? m : "";
+}
+async function actionPull(req, deps) {
+  const protectedPaths = protectedPathsOf(req);
+  if (await mergeInProgress(deps)) {
+    throw fail("CONFLICT", "A merge is already in progress. Resolve or abort it first.").with({
+      conflicts: await conflictedFiles(deps)
+    });
+  }
+  const res = await gitNet(deps, ["pull", "--no-rebase", "--no-edit"], req.timeoutSeconds);
+  const pullOutput = redact(stripTrailingNewlines(res.stdout));
+  if (res.code !== 0) {
+    const conflicts = await conflictedFiles(deps);
+    if (conflicts !== "") {
+      throw fail("CONFLICT", "Pull produced merge conflicts. Sync stopped; nothing was pushed.", res).with({
+        conflicts,
+        pullOutput
+      });
+    }
+    throw fail("GIT_FAILED", "git pull failed.", res);
+  }
+  await reapplySparseIfEnabled(deps, "after the pull");
+  await safetyGate(deps, protectedPaths);
+  return { ...await collectStatusFields(deps), pullOutput };
+}
+async function actionCommit(req, deps) {
+  const protectedPaths = protectedPathsOf(req);
+  await requireIdentity(deps);
+  const message = messageOf(req);
+  if (message === "" || message.length > 1e3) {
+    throw fail("BAD_REQUEST", "Commit message missing or longer than 1000 characters.");
+  }
+  await safetyGate(deps, protectedPaths);
+  const staged = await stageAllExceptProtected(deps, protectedPaths);
+  if (staged.code !== 0) throw fail("GIT_FAILED", "git add failed.", staged);
+  await safetyGate(deps, protectedPaths);
+  let committed = false;
+  let newHead = "";
+  let commitOutput = "";
+  if (await stagedChangesExist(deps)) {
+    const res = await git(deps, ["commit", "-m", message]);
+    if (res.code !== 0) throw fail("GIT_FAILED", "git commit failed.", res);
+    committed = true;
+    commitOutput = stripTrailingNewlines(res.stdout);
+    newHead = await out(deps, ["rev-parse", "HEAD"]);
+  }
+  return { ...await collectStatusFields(deps), committed: String(committed), newHead, commitOutput };
+}
+async function currentBranch(deps) {
+  const branch = await out(deps, ["symbolic-ref", "--short", "-q", "HEAD"]);
+  if (branch === "") throw fail("GIT_FAILED", "Detached HEAD; refusing to push.");
+  return branch;
+}
+async function actionPush(req, deps) {
+  const protectedPaths = protectedPathsOf(req);
+  await safetyGate(deps, protectedPaths);
+  const branch = await currentBranch(deps);
+  const res = await gitNet(deps, ["push", "-u", "origin", branch], req.timeoutSeconds);
+  if (res.code !== 0) throw fail("GIT_FAILED", "git push failed.", res);
+  const pushOutput = redact(stripTrailingNewlines(res.stdout) + stripTrailingNewlines(res.stderr));
+  return { ...await collectStatusFields(deps), pushOutput };
+}
+async function actionPushCheck(deps) {
+  const branch = await out(deps, ["symbolic-ref", "--short", "-q", "HEAD"]);
+  if (branch === "") return { pushCheck: "no-branch", pushCheckError: "" };
+  const res = await gitNet(deps, ["push", "--dry-run", "origin", branch], 60);
+  if (res.code === 0) return { pushCheck: "ok", pushCheckError: "" };
+  return {
+    pushCheck: "failed",
+    pushCheckError: redact(`${stripTrailingNewlines(res.stderr)}
+${stripTrailingNewlines(res.stdout)}`)
+  };
+}
+async function actionSync(req, deps) {
+  const protectedPaths = protectedPathsOf(req);
+  await requireIdentity(deps);
+  const message = messageOf(req) || "vault sync (native git bridge)";
+  if (message.length > 1e3) throw fail("BAD_REQUEST", "Commit message too long.");
+  const steps = ["repo-verified"];
+  const stepsField = () => steps.join(",");
+  if (await out(deps, ["config", "--get", "core.sparseCheckout"]) === "true") {
+    const res = await git(deps, ["sparse-checkout", "reapply"]);
+    if (res.code !== 0) throw fail("GIT_FAILED", "sparse-checkout reapply failed during sync.", res);
+    steps.push("sparse-reapplied");
+  }
+  await safetyGate(deps, protectedPaths);
+  steps.push("safety-preflight-ok");
+  if (await mergeInProgress(deps)) {
+    throw fail("CONFLICT", "A merge is already in progress. Resolve or abort it first.").with({
+      conflicts: await conflictedFiles(deps),
+      steps: stepsField()
+    });
+  }
+  const fetched = await gitNet(deps, ["fetch", "--prune"], req.timeoutSeconds);
+  if (fetched.code !== 0) throw fail("GIT_FAILED", "git fetch failed during sync.", fetched);
+  steps.push("fetched");
+  if ((await aheadBehind(deps)).behind > 0) {
+    const blocker = await pullWouldBeBlockedBy(deps);
+    if (blocker !== null) {
+      const staged2 = await stageAllExceptProtected(deps, protectedPaths);
+      if (staged2.code !== 0) throw fail("GIT_FAILED", "git add failed before the merge.", staged2);
+      await safetyGate(deps, protectedPaths);
+      if (await stagedChangesExist(deps)) {
+        const res = await git(deps, ["commit", "-m", message]);
+        if (res.code !== 0) throw fail("GIT_FAILED", "git commit failed before the merge.", res);
+        steps.push("committed-before-merge");
+      } else {
+        throw fail(
+          "SAFETY_BLOCKED",
+          `The merge would overwrite '${blocker}', which this device is not allowed to stage. Resolve it with git in a terminal.`
+        );
+      }
+    }
+    const pulled = await gitNet(deps, ["pull", "--no-rebase", "--no-edit"], req.timeoutSeconds);
+    if (pulled.code !== 0) {
+      const conflicts = await conflictedFiles(deps);
+      const pullOutput = redact(stripTrailingNewlines(pulled.stdout));
+      if (conflicts !== "") {
+        throw fail("CONFLICT", "Sync stopped: merge conflicts. Nothing was committed or pushed.", pulled).with({
+          conflicts,
+          steps: stepsField(),
+          pullOutput
+        });
+      }
+      throw fail("GIT_FAILED", "git pull failed during sync.", pulled);
+    }
+    steps.push("merged");
+    await reapplySparseIfEnabled(deps, "after the merge");
+    steps.push("sparse-reapplied-after-merge");
+    await safetyGate(deps, protectedPaths);
+  }
+  const staged = await stageAllExceptProtected(deps, protectedPaths);
+  if (staged.code !== 0) throw fail("GIT_FAILED", "git add failed during sync.", staged);
+  await safetyGate(deps, protectedPaths);
+  steps.push("staged");
+  let committed = false;
+  if (await stagedChangesExist(deps)) {
+    const res = await git(deps, ["commit", "-m", message]);
+    if (res.code !== 0) throw fail("GIT_FAILED", "git commit failed during sync.", res);
+    committed = true;
+    steps.push("committed");
+  }
+  let pushed = false;
+  if (committed || (await aheadBehind(deps)).ahead > 0) {
+    const branch = await currentBranch(deps);
+    const res = await gitNet(deps, ["push", "-u", "origin", branch], req.timeoutSeconds);
+    if (res.code !== 0) throw fail("GIT_FAILED", "git push failed during sync (local commit kept).", res);
+    pushed = true;
+    steps.push("pushed");
+  }
+  return {
+    ...await collectStatusFields(deps),
+    steps: stepsField(),
+    committed: String(committed),
+    pushed: String(pushed)
+  };
 }
 function git(deps, args) {
   return deps.exec(deps.gitPath, ["-c", "core.quotePath=false", "-c", "core.pager=cat", ...args], {
@@ -3042,10 +3366,10 @@ async function collectStatusFields(deps) {
     return p === "" ? "" : deps.resolve(deps.repoDir, p);
   };
   const [mergeHead, mergeMsgPath, rebaseMerge, rebaseApply, shallowPath, excludePath] = [0, 1, 2, 3, 4, 5].map(gp);
-  let mergeInProgress = false;
+  let mergeInProgress2 = false;
   let mergeMsg = "";
   if (mergeHead !== "" && await deps.kindOf(mergeHead) !== "none") {
-    mergeInProgress = true;
+    mergeInProgress2 = true;
     mergeMsg = stripTrailingNewlines(await deps.readText(mergeMsgPath) ?? "");
   }
   const rebaseInProgress = rebaseMerge !== "" && await deps.kindOf(rebaseMerge) === "dir" || rebaseApply !== "" && await deps.kindOf(rebaseApply) === "dir";
@@ -3121,7 +3445,7 @@ async function collectStatusFields(deps) {
     remoteUrl,
     rescueBranches,
     untrackedChildren,
-    mergeInProgress: String(mergeInProgress),
+    mergeInProgress: String(mergeInProgress2),
     mergeMsg,
     rebaseInProgress: String(rebaseInProgress),
     userNameScopes: nameScopes.join("\n"),
@@ -3345,6 +3669,38 @@ function localWorkPending(e) {
   if (e.status === null) return true;
   const s = e.status;
   return s.ahead > 0 || s.staged > 0 || s.unstaged > 0 || s.untracked > 0 || s.conflicted > 0;
+}
+
+// src/ops/remotePermissions.ts
+function planSync(allowed) {
+  if (allowed.pull && allowed.commit && allowed.push) return { kind: "sync" };
+  const steps = [];
+  if (allowed.pull) steps.push("pull");
+  if (allowed.commit) steps.push("commit");
+  if (allowed.push) steps.push("push");
+  return steps.length === 0 ? { kind: "none" } : { kind: "steps", steps };
+}
+function allowedForAutomatic(allowed, pushDenied) {
+  if (!pushDenied) return allowed;
+  return { pull: allowed.pull, commit: false, push: false };
+}
+function singleRequestFor(allowed) {
+  const plan = planSync(allowed);
+  if (plan.kind === "sync") return "sync";
+  if (plan.kind === "none") return null;
+  if (allowed.commit) return "commit";
+  if (allowed.pull) return "pull";
+  return null;
+}
+function looksLikePushDenied(stderr, stdout) {
+  const s = `${stderr ?? ""}
+${stdout ?? ""}`;
+  return (
+    // GitHub, over https and over ssh.
+    /Permission to \S+ denied to /i.test(s) || /The requested URL returned error: 403/i.test(s) || /marked as read[- ]only/i.test(s) || /repository was archived so it is read-only/i.test(s) || // GitLab and Gitea.
+    /You are not allowed to push code/i.test(s) || /not allowed to (push|upload) /i.test(s) || // Branch protection on any of them.
+    /protected branch hook declined/i.test(s) || /GH006: Protected branch update failed/i.test(s) || /remote: (error: )?(access denied|forbidden|write access to repository not granted)/i.test(s)
+  );
 }
 
 // src/ops/OperationLock.ts
@@ -8934,6 +9290,10 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
     }
     this.periodicSkipLogged = false;
     this.lastAutoSyncMs = Date.now();
+    if (this.deviceSettings.allowCommit && this.deviceSettings.allowPush && this.pushRightsUnknown()) {
+      const rights = await this.checkPushRights(true);
+      this.log.add("info", "auto", `Push rights before the first automatic commit: ${rights}.`);
+    }
     this.log.add("info", "auto", `Automatic sync (${reason}).`);
     await this.cmdSync(this.renderedSlotMessage("auto-commit"), true);
   }
@@ -8950,17 +9310,13 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
     const minGap = s.minAutoSyncIntervalMinutes * 6e4;
     if (Date.now() - this.lastAutoSyncMs < minGap) return;
     if (!localWorkPending(this.autoSyncEvidence())) return;
+    const action = singleRequestFor(this.allowedSteps(true));
+    if (action === null) return;
     this.lastAutoSyncMs = Date.now();
     try {
-      const req = createRequest(
-        "sync",
-        {
-          protectedPaths: this.effectiveProtectedPaths(),
-          message: this.renderedSlotMessage("sync-on-close")
-        },
-        s.authToken,
-        s.opTimeoutSeconds
-      );
+      const args = { protectedPaths: this.effectiveProtectedPaths() };
+      if (action === "sync" || action === "commit") args["message"] = this.renderedSlotMessage("sync-on-close");
+      const req = createRequest(action, args, s.authToken, s.opTimeoutSeconds);
       this.makeTransport().trigger(req.id, { quiet: true });
       await this.client.submit(req);
       this.log.add("info", "auto", `Sync-on-close request ${req.id} queued on ${moment} (fire and forget).`);
@@ -10687,7 +11043,7 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
     }
     if (this.bridgeKind === "none") {
       new import_obsidian17.Notice(
-        "Native Git Bridge works on Android, and on macOS for the repository's state and fetch. On this computer, use git directly or the obsidian-git plugin."
+        "Native Git Bridge works on Android, and on macOS for the repository's state and syncing. On this computer, use git directly or the obsidian-git plugin."
       );
       return null;
     }
@@ -12478,13 +12834,14 @@ ${err?.stderr ?? ""}`,
     }
     this.statusBar?.set("error");
     const reason = summarizeGitError(err?.stderr, err?.stdout);
-    const corrupt = looksLikeObjectCorruption(err?.stderr, err?.stdout);
-    const staleLock = !corrupt && looksLikeStaleLock(err?.stderr, err?.stdout);
-    const identity = !corrupt && !staleLock && needsGitIdentity(`${err?.message ?? ""}
+    const termux = this.bridgeKind === "companion";
+    const corrupt = termux && looksLikeObjectCorruption(err?.stderr, err?.stdout);
+    const staleLock = termux && !corrupt && looksLikeStaleLock(err?.stderr, err?.stdout);
+    const identity = termux && !corrupt && !staleLock && needsGitIdentity(`${err?.message ?? ""}
 ${err?.stderr ?? ""}`, err?.stdout);
-    const ownership = !corrupt && !staleLock && !identity && looksLikeDubiousOwnership(`${err?.message ?? ""}
+    const ownership = termux && !corrupt && !staleLock && !identity && looksLikeDubiousOwnership(`${err?.message ?? ""}
 ${err?.stderr ?? ""}`, err?.stdout);
-    const credentials = !corrupt && !staleLock && !identity && !ownership && needsTermuxCredentials(`${err?.message ?? ""}
+    const credentials = termux && !corrupt && !staleLock && !identity && !ownership && needsTermuxCredentials(`${err?.message ?? ""}
 ${err?.stderr ?? ""}`, err?.stdout);
     const lines = [err?.message ?? "Unknown error.", ...reason];
     if (corrupt) {
@@ -12920,7 +13277,158 @@ ${procs.join("\n")}`
     const st = this.lastStatus?.status;
     this.notify(`Fetched. Ahead ${st?.ahead ?? "?"}, behind ${st?.behind ?? "?"}.`);
   }
+  /**
+   * What this device may do with the remote. `automatic` is for anything a
+   * timer or a lifecycle event starts: after a push refused for lack of
+   * rights those stop committing and pushing by themselves.
+   */
+  allowedSteps(automatic = false) {
+    const s = this.deviceSettings;
+    const allowed = { pull: s.allowPull, commit: s.allowCommit, push: s.allowPush };
+    return automatic ? allowedForAutomatic(allowed, this.pushDeniedRemote() !== "") : allowed;
+  }
+  /** The remote that last refused a push from this device for lack of rights, or "". */
+  pushDeniedRemote() {
+    return this.store.getValue(PUSH_DENIED_KEY) ?? "";
+  }
+  /**
+   * Cache push permission per remote until a real push contradicts it. A stale
+   * branch, unavailable probe or network error leaves permission unknown.
+   */
+  async checkPushRights(automatic, quiet = false) {
+    const needs = ACTION_MIN_RUNNER.get("push-check") ?? 0;
+    if (this.lastRunnerVersion > 0 && this.lastRunnerVersion < needs) return "unknown";
+    const result = await this.runOperation("push-check");
+    if (!result || !result.ok) return "unknown";
+    const verdict = result.data?.pushCheck ?? "";
+    if (verdict === "ok") {
+      this.notePushOutcome({ ...result, ok: true }, automatic, quiet);
+      return "allowed";
+    }
+    if (verdict !== "failed") return "unknown";
+    const said = result.data?.pushCheckError ?? "";
+    if (!looksLikePushDenied(said)) return "unknown";
+    this.notePushOutcome(
+      { ...result, ok: false, data: {}, error: { code: "GIT_FAILED", message: "The remote refused the push.", stderr: said } },
+      automatic,
+      quiet
+    );
+    return "denied";
+  }
+  /** True when this remote has neither accepted nor refused a push from this device yet. */
+  pushRightsUnknown() {
+    if (this.pushDeniedRemote() !== "") return false;
+    return this.lastRemoteUrl === "" || this.store.getValue(PUSH_OK_KEY) !== this.lastRemoteUrl;
+  }
+  /** A step this device has switched off was asked for. Says so, unless nobody asked. */
+  refuseSwitchedOff(step, silent) {
+    this.log.add("info", step, `Not run: ${step} is switched off on this device.`);
+    if (!silent) {
+      new import_obsidian17.Notice(`Native Git: ${step} is switched off on this device (Settings, Automatic actions, Allow ${step}).`);
+    }
+  }
+  /**
+   * Clear a denial only after a successful push. Transport errors do not change
+   * the permission verdict.
+   */
+  notePushOutcome(result, automatic, quiet = false) {
+    if (result.ok) {
+      if (this.lastRemoteUrl !== "") this.store.setValue(PUSH_OK_KEY, this.lastRemoteUrl);
+      if (this.pushDeniedRemote() !== "") {
+        this.store.setValue(PUSH_DENIED_KEY, "");
+        this.log.add("info", "push", "A push succeeded; the record of the refused push is cleared.");
+      }
+      return;
+    }
+    const err = result.error;
+    if (!looksLikePushDenied(err?.stderr, `${err?.stdout ?? ""}
+${err?.message ?? ""}`)) return;
+    const known = this.pushDeniedRemote() !== "";
+    const remote = this.lastRemoteUrl || "the remote";
+    this.store.setValue(PUSH_DENIED_KEY, remote);
+    this.store.setValue(PUSH_OK_KEY, "");
+    this.log.add("warn", "push", `The remote refused the push: this account has no right to write to ${remote}.`);
+    if (quiet || known && automatic) return;
+    if (result.data?.branchInfo) this.absorbStatusData(result.data);
+    const ahead = this.lastStatus?.status.ahead ?? 0;
+    new ResultModal(
+      this.app,
+      "This account cannot push to the remote",
+      [
+        `The remote refused the push: the account this device signs in with may read ${remote} and not write to it.`,
+        "Commits made here stay on this device. Every later pull then merges the remote into commits that can never leave, and the conflicts pile up locally.",
+        "From now on nothing automatic commits or pushes on this device; pulling goes on. To make that the rule for the buttons as well, switch commit and push off. A push that succeeds clears this."
+      ],
+      {
+        isError: true,
+        actions: [
+          {
+            label: "Switch commit and push off here",
+            cta: true,
+            onClick: () => {
+              void this.updateDeviceSettings({ allowCommit: false, allowPush: false }).then(
+                () => new import_obsidian17.Notice("Native Git: this device only pulls now. Change it in Settings, Automatic actions.")
+              );
+            }
+          },
+          // The commits already made here are the other half of the problem:
+          // switching off stops new ones, and these would still turn every
+          // pull into a merge.
+          ...ahead > 0 ? [
+            {
+              label: `Undo the ${ahead === 1 ? "commit" : `${ahead} commits`} that cannot be pushed`,
+              onClick: () => void this.cmdUndoUnpushedCommits(ahead)
+            }
+          ] : []
+        ]
+      }
+    ).open();
+  }
+  /**
+   * Keep the rejected commits on a backup branch and preserve the files as
+   * working changes.
+   */
+  async cmdUndoUnpushedCommits(ahead) {
+    new ConfirmModal(
+      this.app,
+      {
+        title: "Undo the commits that cannot be pushed?",
+        body: [
+          `This moves the branch back to what the remote has. ${ahead > 0 ? `The ${ahead} local commit${ahead === 1 ? "" : "s"}` : "The local commits"} stop being part of it, so later pulls are plain updates and not merges.`,
+          "Every file on disk stays exactly as it is. What the commits contained shows up as uncommitted changes; keep them, or discard the ones you do not need from the panel.",
+          "The commits are kept under a backup branch, so nothing becomes unrecoverable. Anything currently staged is unstaged."
+        ],
+        confirmLabel: "Undo the commits",
+        danger: true
+      },
+      async (confirmed) => {
+        if (!confirmed) return;
+        const result = await this.runOperation("repair-reset-upstream");
+        if (!result) return;
+        this.absorbStatusData(result.data ?? {});
+        if (!result.ok) {
+          this.renderMutationError("Native Git: could not undo the local commits", result);
+          return;
+        }
+        const backup = (result.data?.backupRef ?? "").trim();
+        this.log.add("info", "undo-unpushed", `Local commits undone; backup branch ${backup || "?"}.`);
+        new ResultModal(
+          this.app,
+          "The local commits are undone",
+          [
+            "The branch is where the remote is. Your files are untouched; what the commits contained is now uncommitted changes.",
+            "A pull can still stop on a file you changed here that the remote changed too. Discard that change from the panel if you do not need it.",
+            `The commits are kept under the branch '${backup}'. Delete it with the button below once you are sure nothing in them is needed.`
+          ],
+          {
+            actions: backup !== "" ? [{ label: "Delete the backup branch", onClick: () => void this.cmdDropRescueBackup(backup) }] : void 0
+          }
+        ).open();
+      }
+    ).open();
+  }
   async cmdPull(silent = false) {
+    if (!this.deviceSettings.allowPull) return this.refuseSwitchedOff("pull", silent);
     const result = await this.runOperation("pull", {
       protectedPaths: this.effectiveProtectedPaths()
     });
@@ -13000,6 +13508,7 @@ ${procs.join("\n")}`
     });
   }
   async cmdCommit() {
+    if (!this.deviceSettings.allowCommit) return this.refuseSwitchedOff("commit", false);
     if (!await this.guardPathLimits()) return;
     const mergeMsg = this.lastStatus?.mergeInProgress ? this.lastStatus.mergeMsg : void 0;
     new CommitMessageModal(
@@ -13026,6 +13535,7 @@ ${procs.join("\n")}`
    * braces. The merge prefill is git's own, one-off: not remembered.
    */
   async performCommit(message, mergeMsg) {
+    if (!this.deviceSettings.allowCommit) return this.refuseSwitchedOff("commit", false);
     if (message !== mergeMsg) this.rememberCommitMessage(message);
     const result = await this.runOperation("commit", {
       protectedPaths: this.effectiveProtectedPaths(),
@@ -13044,10 +13554,12 @@ ${procs.join("\n")}`
     );
   }
   async cmdPush() {
+    if (!this.deviceSettings.allowPush) return this.refuseSwitchedOff("push", false);
     const result = await this.runOperation("push", {
       protectedPaths: this.effectiveProtectedPaths()
     });
     if (!result) return;
+    this.notePushOutcome(result, false);
     if (!result.ok) return this.renderMutationError("Native Git: push failed", result);
     this.absorbStatusData(result.data ?? {});
     this.reportSuccess("Native Git: push", ["Push completed."], result.data?.pushOutput);
@@ -13084,11 +13596,23 @@ ${procs.join("\n")}`
     if (!await this.guardPathLimits()) return;
     const mergeMsg = this.lastStatus?.mergeInProgress ? this.lastStatus.mergeMsg : void 0;
     const editsAtStart = this.editCount;
+    const plan = planSync(this.allowedSteps(silent));
+    if (plan.kind === "none") {
+      this.log.add("info", "sync", "Not run: pull, commit and push are all switched off on this device.");
+      if (!silent) {
+        new import_obsidian17.Notice("Native Git: pull, commit and push are all switched off on this device (Settings, Automatic actions).");
+      }
+      return;
+    }
+    if (plan.kind === "steps") {
+      return this.runSyncSteps(plan.steps, message ?? mergeMsg ?? this.renderedSlotMessage("sync"), silent, editsAtStart);
+    }
     const result = await this.runOperation("sync", {
       protectedPaths: this.effectiveProtectedPaths(),
       message: message ?? mergeMsg ?? this.renderedSlotMessage("sync")
     });
     if (!result) return;
+    if (result.ok ? result.data?.pushed === "true" : true) this.notePushOutcome(result, silent);
     if (!result.ok) {
       if ((result.data?.steps ?? "").includes("committed-before-merge")) {
         this.log.add(
@@ -13109,6 +13633,34 @@ ${procs.join("\n")}`
     this.log.add("info", "sync", "Sync completed successfully.");
     if (silent) this.notify("Native Git: sync completed.");
     else this.reportSuccess("Native Git: sync completed", lines, result.data?.pullOutput);
+  }
+  /**
+   * Run permitted steps in sync order when the device cannot perform a full
+   * sync.
+   */
+  async runSyncSteps(steps, message, silent, editsAtStart) {
+    const done = [];
+    for (const step of steps) {
+      const args = { protectedPaths: this.effectiveProtectedPaths() };
+      if (step === "commit") args["message"] = message;
+      const result = await this.runOperation(step, args);
+      if (!result) return;
+      if (step === "push") this.notePushOutcome(result, silent);
+      if (!result.ok) return this.renderMutationError(`Native Git: sync stopped at ${step}`, result);
+      this.absorbStatusData(result.data ?? {});
+      if (step === "pull") done.push("pulled");
+      else if (step === "push") done.push("pushed");
+      else done.push(result.data?.committed === "true" ? "committed" : "nothing to commit");
+    }
+    if (steps.includes("push")) {
+      this.store.setValue(LAST_SYNC_KEY, (/* @__PURE__ */ new Date()).toLocaleString());
+      this.editsSyncedUpTo = Math.max(this.editsSyncedUpTo, editsAtStart);
+    }
+    const skipped = ["pull", "commit", "push"].filter((s) => !steps.includes(s));
+    const summary = `Done: ${done.join(", ")}. Switched off on this device: ${skipped.join(", ")}.`;
+    this.log.add("info", "sync", `Partial sync. ${summary}`);
+    if (silent) this.notify(`Native Git: ${done.join(", ")}.`);
+    else this.reportSuccess("Native Git: partial sync", [summary]);
   }
   /**
    * Clear away object files that are empty, then refetch.

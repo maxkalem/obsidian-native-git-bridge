@@ -4,6 +4,8 @@ import {
   DEFAULT_TIMEOUT_SECONDS,
   DESKTOP_GIT_PATH_KEY,
   EMPTY_TREE_HASH,
+  PUSH_DENIED_KEY,
+  PUSH_OK_KEY,
   SPARSE_SAFETY_WARNING,
   STORAGE_PREFIX,
 } from "./constants";
@@ -43,6 +45,14 @@ import {
 import { evaluateSparseSafety, isPathProtected, type SparseRepairPlan } from "./git/sparseSafety";
 import { untrackedTargets } from "./git/untrackedTargets";
 import { localWorkPending } from "./ops/autoSyncGate";
+import {
+  allowedForAutomatic,
+  looksLikePushDenied,
+  planSync,
+  singleRequestFor,
+  type AllowedSteps,
+  type SyncStep,
+} from "./ops/remotePermissions";
 import {
   hasControlChars,
   validateProtectedPaths,
@@ -1245,6 +1255,12 @@ export default class NativeGitBridgePlugin extends Plugin {
     }
     this.periodicSkipLogged = false;
     this.lastAutoSyncMs = Date.now();
+    // The first automatic commit for a remote is the one that can go wrong
+    // for good: ask the remote before making it. One extra round trip, once.
+    if (this.deviceSettings.allowCommit && this.deviceSettings.allowPush && this.pushRightsUnknown()) {
+      const rights = await this.checkPushRights(true);
+      this.log.add("info", "auto", `Push rights before the first automatic commit: ${rights}.`);
+    }
     this.log.add("info", "auto", `Automatic sync (${reason}).`);
     await this.cmdSync(this.renderedSlotMessage("auto-commit"), true);
   }
@@ -1267,17 +1283,15 @@ export default class NativeGitBridgePlugin extends Plugin {
     // only be executed on the way BACK (see the setting's description), and
     // would then push nothing.
     if (!localWorkPending(this.autoSyncEvidence())) return;
+    // One request, because nobody waits for its answer: the whole sync when
+    // this device may do all of it, otherwise the single step it may do.
+    const action = singleRequestFor(this.allowedSteps(true));
+    if (action === null) return;
     this.lastAutoSyncMs = Date.now();
     try {
-      const req = createRequest(
-        "sync",
-        {
-          protectedPaths: this.effectiveProtectedPaths(),
-          message: this.renderedSlotMessage("sync-on-close"),
-        },
-        s.authToken,
-        s.opTimeoutSeconds
-      );
+      const args: Record<string, unknown> = { protectedPaths: this.effectiveProtectedPaths() };
+      if (action === "sync" || action === "commit") args["message"] = this.renderedSlotMessage("sync-on-close");
+      const req = createRequest(action, args, s.authToken, s.opTimeoutSeconds);
       // Trigger FIRST, then write. The start has to leave while the window is
       // still visible, and that window is the launcher's transition — a few
       // hundred milliseconds. The id is known before the write; the runner
@@ -3276,7 +3290,7 @@ export default class NativeGitBridgePlugin extends Plugin {
       // git this plugin has been checked against. A request could only ever
       // time out.
       new Notice(
-        "Native Git Bridge works on Android, and on macOS for the repository's state and fetch. " +
+        "Native Git Bridge works on Android, and on macOS for the repository's state and syncing. " +
           "On this computer, use git directly or the obsidian-git plugin."
       );
       return null;
@@ -5478,26 +5492,25 @@ export default class NativeGitBridgePlugin extends Plugin {
     // sentence that mattered ("Please commit your changes or stash them before
     // you merge") could only be found by expanding stderr and scrolling back.
     const reason = summarizeGitError(err?.stderr, err?.stdout);
-    // A damaged object database announces itself through whatever operation
-    // happened to walk into it, so the message never mentions the real cause.
-    // Name it, and offer the repair instead of leaving the user to find out
-    // that `git fsck` exists.
-    const corrupt = looksLikeObjectCorruption(err?.stderr, err?.stdout);
+    // Offer repair only for recognized object-store faults. Keep Git's error for
+    // other failures.
+    const termux = this.bridgeKind === "companion";
+    const corrupt = termux && looksLikeObjectCorruption(err?.stderr, err?.stdout);
     // A stale index.lock announces itself the same way through any operation:
     // "Unable to create … index.lock: File exists". The message alone leaves
     // the user hunting a phantom git process, so every window carrying it
     // also carries the way out.
-    const staleLock = !corrupt && looksLikeStaleLock(err?.stderr, err?.stdout);
+    const staleLock = termux && !corrupt && looksLikeStaleLock(err?.stderr, err?.stdout);
     // A missing identity and a refused repository announce themselves the
     // same way — through whatever operation ran into them — and both used to
     // reach the user as a sentence containing a command to retype in Termux.
     // Each now carries its button. The message is included in the probe: the
     // runner's own refusals put the reason there, not in stderr.
     const identity =
-      !corrupt && !staleLock &&
+      termux && !corrupt && !staleLock &&
       needsGitIdentity(`${err?.message ?? ""}\n${err?.stderr ?? ""}`, err?.stdout);
     const ownership =
-      !corrupt && !staleLock && !identity &&
+      termux && !corrupt && !staleLock && !identity &&
       looksLikeDubiousOwnership(`${err?.message ?? ""}\n${err?.stderr ?? ""}`, err?.stdout);
     // An expired or revoked token reaches the user through whatever operation
     // needed the remote, and its message names the host rather than the fix.
@@ -5505,7 +5518,7 @@ export default class NativeGitBridgePlugin extends Plugin {
     // exactly what GIT_TERMINAL_PROMPT=0 exists to prevent — so the window
     // carries the terminal instead of leaving the user to find it.
     const credentials =
-      !corrupt && !staleLock && !identity && !ownership &&
+      termux && !corrupt && !staleLock && !identity && !ownership &&
       needsTermuxCredentials(`${err?.message ?? ""}\n${err?.stderr ?? ""}`, err?.stdout);
     const lines = [err?.message ?? "Unknown error.", ...reason];
     if (corrupt) {
@@ -6004,7 +6017,176 @@ export default class NativeGitBridgePlugin extends Plugin {
     this.notify(`Fetched. Ahead ${st?.ahead ?? "?"}, behind ${st?.behind ?? "?"}.`);
   }
 
+  /**
+   * What this device may do with the remote. `automatic` is for anything a
+   * timer or a lifecycle event starts: after a push refused for lack of
+   * rights those stop committing and pushing by themselves.
+   */
+  allowedSteps(automatic = false): AllowedSteps {
+    const s = this.deviceSettings;
+    const allowed: AllowedSteps = { pull: s.allowPull, commit: s.allowCommit, push: s.allowPush };
+    return automatic ? allowedForAutomatic(allowed, this.pushDeniedRemote() !== "") : allowed;
+  }
+
+  /** The remote that last refused a push from this device for lack of rights, or "". */
+  pushDeniedRemote(): string {
+    return this.store.getValue(PUSH_DENIED_KEY) ?? "";
+  }
+
+  /**
+   * Cache push permission per remote until a real push contradicts it. A stale
+   * branch, unavailable probe or network error leaves permission unknown.
+   */
+  async checkPushRights(automatic: boolean, quiet = false): Promise<"allowed" | "denied" | "unknown"> {
+    // A runner from before the action would be met by the "runner too old"
+    // window. Nobody asked for this check, so it is skipped without a word.
+    const needs = ACTION_MIN_RUNNER.get("push-check") ?? 0;
+    if (this.lastRunnerVersion > 0 && this.lastRunnerVersion < needs) return "unknown";
+    const result = await this.runOperation("push-check");
+    if (!result || !result.ok) return "unknown";
+    const verdict = result.data?.pushCheck ?? "";
+    if (verdict === "ok") {
+      this.notePushOutcome({ ...result, ok: true }, automatic, quiet);
+      return "allowed";
+    }
+    if (verdict !== "failed") return "unknown";
+    const said = result.data?.pushCheckError ?? "";
+    if (!looksLikePushDenied(said)) return "unknown";
+    this.notePushOutcome(
+      { ...result, ok: false, data: {}, error: { code: "GIT_FAILED", message: "The remote refused the push.", stderr: said } },
+      automatic,
+      quiet
+    );
+    return "denied";
+  }
+
+  /** True when this remote has neither accepted nor refused a push from this device yet. */
+  pushRightsUnknown(): boolean {
+    if (this.pushDeniedRemote() !== "") return false;
+    return this.lastRemoteUrl === "" || this.store.getValue(PUSH_OK_KEY) !== this.lastRemoteUrl;
+  }
+
+  /** A step this device has switched off was asked for. Says so, unless nobody asked. */
+  private refuseSwitchedOff(step: SyncStep, silent: boolean): void {
+    this.log.add("info", step, `Not run: ${step} is switched off on this device.`);
+    if (!silent) {
+      new Notice(`Native Git: ${step} is switched off on this device (Settings, Automatic actions, Allow ${step}).`);
+    }
+  }
+
+  /**
+   * Clear a denial only after a successful push. Transport errors do not change
+   * the permission verdict.
+   */
+  private notePushOutcome(result: BridgeResult, automatic: boolean, quiet = false): void {
+    if (result.ok) {
+      if (this.lastRemoteUrl !== "") this.store.setValue(PUSH_OK_KEY, this.lastRemoteUrl);
+      if (this.pushDeniedRemote() !== "") {
+        this.store.setValue(PUSH_DENIED_KEY, "");
+        this.log.add("info", "push", "A push succeeded; the record of the refused push is cleared.");
+      }
+      return;
+    }
+    const err = result.error;
+    if (!looksLikePushDenied(err?.stderr, `${err?.stdout ?? ""}\n${err?.message ?? ""}`)) return;
+    const known = this.pushDeniedRemote() !== "";
+    const remote = this.lastRemoteUrl || "the remote";
+    this.store.setValue(PUSH_DENIED_KEY, remote);
+    this.store.setValue(PUSH_OK_KEY, "");
+    this.log.add("warn", "push", `The remote refused the push: this account has no right to write to ${remote}.`);
+    // quiet: the caller shows its own window about the same fact.
+    if (quiet || (known && automatic)) return;
+    // When the failure brought a status with it, count from that one; the
+    // error window that follows would absorb it anyway, a moment too late.
+    if (result.data?.branchInfo) this.absorbStatusData(result.data);
+    const ahead = this.lastStatus?.status.ahead ?? 0;
+    new ResultModal(
+      this.app,
+      "This account cannot push to the remote",
+      [
+        `The remote refused the push: the account this device signs in with may read ${remote} and not write to it.`,
+        "Commits made here stay on this device. Every later pull then merges the remote into commits that can never leave, and the conflicts pile up locally.",
+        "From now on nothing automatic commits or pushes on this device; pulling goes on. To make that the rule for the buttons as well, switch commit and push off. A push that succeeds clears this.",
+      ],
+      {
+        isError: true,
+        actions: [
+          {
+            label: "Switch commit and push off here",
+            cta: true,
+            onClick: () => {
+              void this.updateDeviceSettings({ allowCommit: false, allowPush: false }).then(() =>
+                new Notice("Native Git: this device only pulls now. Change it in Settings, Automatic actions.")
+              );
+            },
+          },
+          // The commits already made here are the other half of the problem:
+          // switching off stops new ones, and these would still turn every
+          // pull into a merge.
+          ...(ahead > 0
+            ? [
+                {
+                  label: `Undo the ${ahead === 1 ? "commit" : `${ahead} commits`} that cannot be pushed`,
+                  onClick: () => void this.cmdUndoUnpushedCommits(ahead),
+                },
+              ]
+            : []),
+        ],
+      }
+    ).open();
+  }
+
+  /**
+   * Keep the rejected commits on a backup branch and preserve the files as
+   * working changes.
+   */
+  async cmdUndoUnpushedCommits(ahead: number): Promise<void> {
+    new ConfirmModal(
+      this.app,
+      {
+        title: "Undo the commits that cannot be pushed?",
+        body: [
+          `This moves the branch back to what the remote has. ${
+            ahead > 0 ? `The ${ahead} local commit${ahead === 1 ? "" : "s"}` : "The local commits"
+          } stop being part of it, so later pulls are plain updates and not merges.`,
+          "Every file on disk stays exactly as it is. What the commits contained shows up as uncommitted changes; keep them, or discard the ones you do not need from the panel.",
+          "The commits are kept under a backup branch, so nothing becomes unrecoverable. Anything currently staged is unstaged.",
+        ],
+        confirmLabel: "Undo the commits",
+        danger: true,
+      },
+      async (confirmed) => {
+        if (!confirmed) return;
+        const result = await this.runOperation("repair-reset-upstream");
+        if (!result) return;
+        this.absorbStatusData(result.data ?? {});
+        if (!result.ok) {
+          this.renderMutationError("Native Git: could not undo the local commits", result);
+          return;
+        }
+        const backup = (result.data?.backupRef ?? "").trim();
+        this.log.add("info", "undo-unpushed", `Local commits undone; backup branch ${backup || "?"}.`);
+        new ResultModal(
+          this.app,
+          "The local commits are undone",
+          [
+            "The branch is where the remote is. Your files are untouched; what the commits contained is now uncommitted changes.",
+            "A pull can still stop on a file you changed here that the remote changed too. Discard that change from the panel if you do not need it.",
+            `The commits are kept under the branch '${backup}'. Delete it with the button below once you are sure nothing in them is needed.`,
+          ],
+          {
+            actions:
+              backup !== ""
+                ? [{ label: "Delete the backup branch", onClick: () => void this.cmdDropRescueBackup(backup) }]
+                : undefined,
+          }
+        ).open();
+      }
+    ).open();
+  }
+
   async cmdPull(silent = false): Promise<void> {
+    if (!this.deviceSettings.allowPull) return this.refuseSwitchedOff("pull", silent);
     const result = await this.runOperation("pull", {
       protectedPaths: this.effectiveProtectedPaths(),
     });
@@ -6099,6 +6281,7 @@ export default class NativeGitBridgePlugin extends Plugin {
   }
 
   async cmdCommit(): Promise<void> {
+    if (!this.deviceSettings.allowCommit) return this.refuseSwitchedOff("commit", false);
     if (!(await this.guardPathLimits())) return;
     // Committing a resolved merge: prefill git's own prepared message
     // ("Merge branch … # Conflicts: …") so the history reads like any merge.
@@ -6133,6 +6316,7 @@ export default class NativeGitBridgePlugin extends Plugin {
    * braces. The merge prefill is git's own, one-off: not remembered.
    */
   async performCommit(message: string, mergeMsg?: string): Promise<void> {
+    if (!this.deviceSettings.allowCommit) return this.refuseSwitchedOff("commit", false);
     if (message !== mergeMsg) this.rememberCommitMessage(message);
     const result = await this.runOperation("commit", {
       protectedPaths: this.effectiveProtectedPaths(),
@@ -6154,10 +6338,12 @@ export default class NativeGitBridgePlugin extends Plugin {
   }
 
   async cmdPush(): Promise<void> {
+    if (!this.deviceSettings.allowPush) return this.refuseSwitchedOff("push", false);
     const result = await this.runOperation("push", {
       protectedPaths: this.effectiveProtectedPaths(),
     });
     if (!result) return;
+    this.notePushOutcome(result, false);
     if (!result.ok) return this.renderMutationError("Native Git: push failed", result);
     this.absorbStatusData(result.data ?? {});
     this.reportSuccess("Native Git: push", ["Push completed."], result.data?.pushOutput);
@@ -6209,11 +6395,26 @@ export default class NativeGitBridgePlugin extends Plugin {
     // Edits that arrive while the sync runs are NOT covered by it: remember
     // where the count stood when the request left, not when the result came.
     const editsAtStart = this.editCount;
+    // `silent` is how the automatic callers (timer, on open) announce
+    // themselves, and it is they who stop committing after a refused push.
+    const plan = planSync(this.allowedSteps(silent));
+    if (plan.kind === "none") {
+      this.log.add("info", "sync", "Not run: pull, commit and push are all switched off on this device.");
+      if (!silent) {
+        new Notice("Native Git: pull, commit and push are all switched off on this device (Settings, Automatic actions).");
+      }
+      return;
+    }
+    if (plan.kind === "steps") {
+      return this.runSyncSteps(plan.steps, message ?? mergeMsg ?? this.renderedSlotMessage("sync"), silent, editsAtStart);
+    }
     const result = await this.runOperation("sync", {
       protectedPaths: this.effectiveProtectedPaths(),
       message: message ?? mergeMsg ?? this.renderedSlotMessage("sync"),
     });
     if (!result) return;
+    // A sync that got as far as pushing says how the push went.
+    if (result.ok ? result.data?.pushed === "true" : true) this.notePushOutcome(result, silent);
     if (!result.ok) {
       // "Sync failed" must not be read as "nothing happened". Since runner v13
       // sync may commit BEFORE the merge — only when the merge would otherwise
@@ -6240,6 +6441,36 @@ export default class NativeGitBridgePlugin extends Plugin {
     this.log.add("info", "sync", "Sync completed successfully.");
     if (silent) this.notify("Native Git: sync completed.");
     else this.reportSuccess("Native Git: sync completed", lines, result.data?.pullOutput);
+  }
+
+  /**
+   * Run permitted steps in sync order when the device cannot perform a full
+   * sync.
+   */
+  private async runSyncSteps(steps: SyncStep[], message: string, silent: boolean, editsAtStart: number): Promise<void> {
+    const done: string[] = [];
+    for (const step of steps) {
+      const args: Record<string, unknown> = { protectedPaths: this.effectiveProtectedPaths() };
+      if (step === "commit") args["message"] = message;
+      const result = await this.runOperation(step, args);
+      if (!result) return;
+      if (step === "push") this.notePushOutcome(result, silent);
+      if (!result.ok) return this.renderMutationError(`Native Git: sync stopped at ${step}`, result);
+      this.absorbStatusData(result.data ?? {});
+      if (step === "pull") done.push("pulled");
+      else if (step === "push") done.push("pushed");
+      else done.push(result.data?.committed === "true" ? "committed" : "nothing to commit");
+    }
+    // Only a sync that sent the work out has dealt with the edits made before it.
+    if (steps.includes("push")) {
+      this.store.setValue(LAST_SYNC_KEY, new Date().toLocaleString());
+      this.editsSyncedUpTo = Math.max(this.editsSyncedUpTo, editsAtStart);
+    }
+    const skipped = (["pull", "commit", "push"] as const).filter((s) => !steps.includes(s));
+    const summary = `Done: ${done.join(", ")}. Switched off on this device: ${skipped.join(", ")}.`;
+    this.log.add("info", "sync", `Partial sync. ${summary}`);
+    if (silent) this.notify(`Native Git: ${done.join(", ")}.`);
+    else this.reportSuccess("Native Git: partial sync", [summary]);
   }
 
   /**

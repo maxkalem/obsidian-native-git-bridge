@@ -9,7 +9,16 @@ import { helperArgs, silentEnv, type LoginSource } from "./loginProbe";
  * Desktop runs Git directly. Keep responses and protected-path checks
  * compatible with the Termux runner so the UI can use the same request format.
  */
-export const DIRECT_ACTIONS: ReadonlySet<string> = new Set(["ping", "status", "fetch"]);
+export const DIRECT_ACTIONS: ReadonlySet<string> = new Set([
+  "ping",
+  "status",
+  "fetch",
+  "pull",
+  "commit",
+  "push",
+  "sync",
+  "push-check",
+]);
 
 export interface DirectDeps {
   exec: Exec;
@@ -56,11 +65,19 @@ export const STATUS_FIELDS = [
 ] as const;
 
 class ActionError extends Error {
+  /** Fields a failure still reports, the way the runner attaches them to an error result. */
+  data: Record<string, string> = {};
+
   constructor(
     readonly info: BridgeErrorInfo,
     readonly exitCode = 1
   ) {
     super(info.message);
+  }
+
+  with(data: Record<string, string>): this {
+    this.data = data;
+    return this;
   }
 }
 
@@ -104,7 +121,7 @@ export async function runDirect(req: BridgeRequest, deps: DirectDeps): Promise<B
       ok: false,
       exitCode: err.exitCode,
       finishedAt: deps.now().toISOString(),
-      data: {},
+      data: err.data,
       error: err.info,
     };
   }
@@ -114,7 +131,7 @@ async function dispatch(req: BridgeRequest, deps: DirectDeps): Promise<Record<st
   if (!DIRECT_ACTIONS.has(req.action)) {
     throw fail(
       "UNSUPPORTED",
-      `'${req.action}' is not available on this computer yet. It works on Android; on a desktop this plugin can so far show the repository's state and fetch.`
+      `'${req.action}' is not available on this computer yet. It works on Android; on a desktop this plugin can so far show the repository's state and fetch, pull, commit, push and sync.`
     );
   }
   if (req.action === "ping") {
@@ -129,7 +146,315 @@ async function dispatch(req: BridgeRequest, deps: DirectDeps): Promise<Record<st
     const fields = await collectStatusFields(deps);
     return { ...fields, fetchOutput: redact(stripTrailingNewlines(res.stdout)) };
   }
+  if (req.action === "pull") return actionPull(req, deps);
+  if (req.action === "commit") return actionCommit(req, deps);
+  if (req.action === "push") return actionPush(req, deps);
+  if (req.action === "sync") return actionSync(req, deps);
+  if (req.action === "push-check") return actionPushCheck(deps);
   return collectStatusFields(deps);
+}
+
+// ---- what the mutating actions share ---------------------------------------
+
+/**
+ * Match valid_rel_path in the runner. Reject escapes, .git in any case, control
+ * characters and leading colons that enable pathspec magic.
+ */
+export function validRelPath(p: string): boolean {
+  if (p === "") return false;
+  if (/^[/~:]/.test(p) || p.includes("\\")) return false;
+  const segments = p.split("/");
+  if (segments.includes("..")) return false;
+  if (segments.some((s) => s.toLowerCase() === ".git")) return false;
+  // eslint-disable-next-line no-control-regex
+  if (/[\u0000-\u001f\u007f]/.test(p)) return false;
+  return true;
+}
+
+function protectedPathsOf(req: BridgeRequest): string[] {
+  const raw = req.args["protectedPaths"];
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw)) throw fail("BAD_REQUEST", "Invalid protected path in request.");
+  const out: string[] = [];
+  for (const p of raw) {
+    if (p === "") continue;
+    if (typeof p !== "string" || !validRelPath(p)) throw fail("BAD_REQUEST", "Invalid protected path in request.");
+    out.push(p);
+  }
+  return out;
+}
+
+async function mergeInProgress(deps: DirectDeps): Promise<boolean> {
+  const p = await out(deps, ["rev-parse", "--git-path", "MERGE_HEAD"]);
+  return p !== "" && (await deps.kindOf(deps.resolve(deps.repoDir, p))) !== "none";
+}
+
+function conflictedFiles(deps: DirectDeps): Promise<string> {
+  return out(deps, ["diff", "--name-only", "--diff-filter=U"]);
+}
+
+/**
+ * Block commits and pushes if a protected path changed. A staged deletion could
+ * otherwise propagate to other devices.
+ */
+async function safetyGate(deps: DirectDeps, protectedPaths: readonly string[]): Promise<void> {
+  if (protectedPaths.length === 0) return;
+  const status = stripTrailingNewlines(
+    (await git(deps, ["status", "--porcelain=v1", "-uall", "--", ...protectedPaths])).stdout
+  );
+  const staged = stripTrailingNewlines(
+    (await git(deps, ["diff", "--cached", "--name-status", "--", ...protectedPaths])).stdout
+  );
+  if (status === "" && staged === "") return;
+  throw new ActionError({
+    code: "SAFETY_BLOCKED",
+    message:
+      "Sparse checkout safety check failed. The excluded directories appear as Git changes. No commit or push was performed.",
+    stdout: status,
+    stderr: staged,
+  }).with({ statusProtected: status, stagedProtected: staged });
+}
+
+/** Stage everything except the protected paths, which this plugin never stages. */
+function stageAllExceptProtected(deps: DirectDeps, protectedPaths: readonly string[]): Promise<ExecResult> {
+  return git(deps, ["add", "-A", "--", ".", ...protectedPaths.map((p) => `:(exclude)${p}`)]);
+}
+
+/** True when git has both a name and an email to commit with. Names of keys only, never values. */
+async function requireIdentity(deps: DirectDeps): Promise<void> {
+  const keys = new Set(
+    (await out(deps, ["config", "--name-only", "--get-regexp", "^user\\.(name|email)$"]))
+      .split(/\r?\n/)
+      .map((k) => k.trim().toLowerCase())
+      .filter((k) => k !== "")
+  );
+  if (keys.size !== 2) {
+    throw fail(
+      "GIT_FAILED",
+      "No git identity is set for this repository. Nothing was committed. Set both in a terminal: git config user.name and git config user.email."
+    );
+  }
+}
+
+async function stagedChangesExist(deps: DirectDeps): Promise<boolean> {
+  return (await git(deps, ["diff", "--cached", "--quiet"])).code !== 0;
+}
+
+async function reapplySparseIfEnabled(deps: DirectDeps, when: string): Promise<boolean> {
+  if ((await out(deps, ["config", "--get", "core.sparseCheckout"])) !== "true") return false;
+  const res = await git(deps, ["sparse-checkout", "reapply"]);
+  if (res.code !== 0) throw fail("GIT_FAILED", `sparse-checkout reapply failed ${when}.`, res);
+  return true;
+}
+
+/**
+ * The first path a pull would refuse over: one the incoming merge changes
+ * and this working tree has changed too, or holds untracked. Null when the
+ * pull is clear. NUL-separated lists, because a name may hold anything else.
+ */
+async function pullWouldBeBlockedBy(deps: DirectDeps): Promise<string | null> {
+  const incoming = new Set(splitNul((await git(deps, ["diff", "--name-only", "-z", "HEAD...@{upstream}"])).stdout));
+  if (incoming.size === 0) return null;
+  const ours = [
+    ...splitNul((await git(deps, ["diff", "--name-only", "-z", "HEAD"])).stdout),
+    ...splitNul((await git(deps, ["ls-files", "-z", "--others", "--exclude-standard"])).stdout),
+  ];
+  return ours.find((p) => incoming.has(p)) ?? null;
+}
+
+async function aheadBehind(deps: DirectDeps): Promise<{ ahead: number; behind: number }> {
+  const res = await git(deps, ["rev-list", "--left-right", "--count", "@{upstream}...HEAD"]);
+  const m = /^(\d+)\s+(\d+)/.exec(res.code === 0 ? res.stdout.trim() : "");
+  return m ? { behind: Number(m[1]), ahead: Number(m[2]) } : { behind: 0, ahead: 0 };
+}
+
+function messageOf(req: BridgeRequest): string {
+  const m = req.args["message"];
+  return typeof m === "string" ? m : "";
+}
+
+// ---- pull, commit, push, sync ----------------------------------------------
+
+async function actionPull(req: BridgeRequest, deps: DirectDeps): Promise<Record<string, string>> {
+  const protectedPaths = protectedPathsOf(req);
+  if (await mergeInProgress(deps)) {
+    throw fail("CONFLICT", "A merge is already in progress. Resolve or abort it first.").with({
+      conflicts: await conflictedFiles(deps),
+    });
+  }
+  const res = await gitNet(deps, ["pull", "--no-rebase", "--no-edit"], req.timeoutSeconds);
+  const pullOutput = redact(stripTrailingNewlines(res.stdout));
+  if (res.code !== 0) {
+    const conflicts = await conflictedFiles(deps);
+    if (conflicts !== "") {
+      throw fail("CONFLICT", "Pull produced merge conflicts. Sync stopped; nothing was pushed.", res).with({
+        conflicts,
+        pullOutput,
+      });
+    }
+    throw fail("GIT_FAILED", "git pull failed.", res);
+  }
+  // The merge ignored the sparse rules, as it must. Put them back before
+  // judging the result, or the gate blocks over files the pull itself made.
+  await reapplySparseIfEnabled(deps, "after the pull");
+  await safetyGate(deps, protectedPaths);
+  return { ...(await collectStatusFields(deps)), pullOutput };
+}
+
+async function actionCommit(req: BridgeRequest, deps: DirectDeps): Promise<Record<string, string>> {
+  const protectedPaths = protectedPathsOf(req);
+  await requireIdentity(deps);
+  const message = messageOf(req);
+  if (message === "" || message.length > 1000) {
+    throw fail("BAD_REQUEST", "Commit message missing or longer than 1000 characters.");
+  }
+  await safetyGate(deps, protectedPaths);
+  const staged = await stageAllExceptProtected(deps, protectedPaths);
+  if (staged.code !== 0) throw fail("GIT_FAILED", "git add failed.", staged);
+  // Again, after staging: what counts is what is in the index now.
+  await safetyGate(deps, protectedPaths);
+  let committed = false;
+  let newHead = "";
+  let commitOutput = "";
+  if (await stagedChangesExist(deps)) {
+    const res = await git(deps, ["commit", "-m", message]);
+    if (res.code !== 0) throw fail("GIT_FAILED", "git commit failed.", res);
+    committed = true;
+    commitOutput = stripTrailingNewlines(res.stdout);
+    newHead = await out(deps, ["rev-parse", "HEAD"]);
+  }
+  return { ...(await collectStatusFields(deps)), committed: String(committed), newHead, commitOutput };
+}
+
+async function currentBranch(deps: DirectDeps): Promise<string> {
+  const branch = await out(deps, ["symbolic-ref", "--short", "-q", "HEAD"]);
+  if (branch === "") throw fail("GIT_FAILED", "Detached HEAD; refusing to push.");
+  return branch;
+}
+
+async function actionPush(req: BridgeRequest, deps: DirectDeps): Promise<Record<string, string>> {
+  const protectedPaths = protectedPathsOf(req);
+  await safetyGate(deps, protectedPaths);
+  const branch = await currentBranch(deps);
+  const res = await gitNet(deps, ["push", "-u", "origin", branch], req.timeoutSeconds);
+  if (res.code !== 0) throw fail("GIT_FAILED", "git push failed.", res);
+  const pushOutput = redact(stripTrailingNewlines(res.stdout) + stripTrailingNewlines(res.stderr));
+  return { ...(await collectStatusFields(deps)), pushOutput };
+}
+
+/**
+ * Probe push rights without sending changes. Interpret permission errors as for
+ * a real push.
+ */
+async function actionPushCheck(deps: DirectDeps): Promise<Record<string, string>> {
+  const branch = await out(deps, ["symbolic-ref", "--short", "-q", "HEAD"]);
+  if (branch === "") return { pushCheck: "no-branch", pushCheckError: "" };
+  const res = await gitNet(deps, ["push", "--dry-run", "origin", branch], 60);
+  if (res.code === 0) return { pushCheck: "ok", pushCheckError: "" };
+  return {
+    pushCheck: "failed",
+    pushCheckError: redact(`${stripTrailingNewlines(res.stderr)}\n${stripTrailingNewlines(res.stdout)}`),
+  };
+}
+
+async function actionSync(req: BridgeRequest, deps: DirectDeps): Promise<Record<string, string>> {
+  const protectedPaths = protectedPathsOf(req);
+  await requireIdentity(deps);
+  const message = messageOf(req) || "vault sync (native git bridge)";
+  if (message.length > 1000) throw fail("BAD_REQUEST", "Commit message too long.");
+  const steps = ["repo-verified"];
+  const stepsField = (): string => steps.join(",");
+
+  // Reapply the sparse rules first, when there are any. Nothing is lost by it.
+  if ((await out(deps, ["config", "--get", "core.sparseCheckout"])) === "true") {
+    const res = await git(deps, ["sparse-checkout", "reapply"]);
+    if (res.code !== 0) throw fail("GIT_FAILED", "sparse-checkout reapply failed during sync.", res);
+    steps.push("sparse-reapplied");
+  }
+
+  await safetyGate(deps, protectedPaths);
+  steps.push("safety-preflight-ok");
+
+  if (await mergeInProgress(deps)) {
+    throw fail("CONFLICT", "A merge is already in progress. Resolve or abort it first.").with({
+      conflicts: await conflictedFiles(deps),
+      steps: stepsField(),
+    });
+  }
+
+  const fetched = await gitNet(deps, ["fetch", "--prune"], req.timeoutSeconds);
+  if (fetched.code !== 0) throw fail("GIT_FAILED", "git fetch failed during sync.", fetched);
+  steps.push("fetched");
+
+  if ((await aheadBehind(deps)).behind > 0) {
+    // Commit first only if local edits would block the incoming merge. Always
+    // committing first can create a merge commit on every sync.
+    const blocker = await pullWouldBeBlockedBy(deps);
+    if (blocker !== null) {
+      const staged = await stageAllExceptProtected(deps, protectedPaths);
+      if (staged.code !== 0) throw fail("GIT_FAILED", "git add failed before the merge.", staged);
+      await safetyGate(deps, protectedPaths);
+      if (await stagedChangesExist(deps)) {
+        const res = await git(deps, ["commit", "-m", message]);
+        if (res.code !== 0) throw fail("GIT_FAILED", "git commit failed before the merge.", res);
+        steps.push("committed-before-merge");
+      } else {
+        throw fail(
+          "SAFETY_BLOCKED",
+          `The merge would overwrite '${blocker}', which this device is not allowed to stage. Resolve it with git in a terminal.`
+        );
+      }
+    }
+    // The fetch above already brought the commits; this merges them.
+    const pulled = await gitNet(deps, ["pull", "--no-rebase", "--no-edit"], req.timeoutSeconds);
+    if (pulled.code !== 0) {
+      const conflicts = await conflictedFiles(deps);
+      const pullOutput = redact(stripTrailingNewlines(pulled.stdout));
+      if (conflicts !== "") {
+        throw fail("CONFLICT", "Sync stopped: merge conflicts. Nothing was committed or pushed.", pulled).with({
+          conflicts,
+          steps: stepsField(),
+          pullOutput,
+        });
+      }
+      throw fail("GIT_FAILED", "git pull failed during sync.", pulled);
+    }
+    steps.push("merged");
+    // Put the sparse state back before judging it: the merge has just put
+    // every excluded file it looked at on disk.
+    await reapplySparseIfEnabled(deps, "after the merge");
+    steps.push("sparse-reapplied-after-merge");
+    await safetyGate(deps, protectedPaths);
+  }
+
+  const staged = await stageAllExceptProtected(deps, protectedPaths);
+  if (staged.code !== 0) throw fail("GIT_FAILED", "git add failed during sync.", staged);
+  await safetyGate(deps, protectedPaths);
+  steps.push("staged");
+
+  let committed = false;
+  if (await stagedChangesExist(deps)) {
+    const res = await git(deps, ["commit", "-m", message]);
+    if (res.code !== 0) throw fail("GIT_FAILED", "git commit failed during sync.", res);
+    committed = true;
+    steps.push("committed");
+  }
+
+  let pushed = false;
+  if (committed || (await aheadBehind(deps)).ahead > 0) {
+    const branch = await currentBranch(deps);
+    const res = await gitNet(deps, ["push", "-u", "origin", branch], req.timeoutSeconds);
+    if (res.code !== 0) throw fail("GIT_FAILED", "git push failed during sync (local commit kept).", res);
+    pushed = true;
+    steps.push("pushed");
+  }
+
+  return {
+    ...(await collectStatusFields(deps)),
+    steps: stepsField(),
+    committed: String(committed),
+    pushed: String(pushed),
+  };
 }
 
 /**

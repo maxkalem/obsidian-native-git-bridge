@@ -117,6 +117,12 @@ export type BridgeAction =
    */
   | "remote-branches"
   /**
+   * Ask the remote whether a push would be let in, sending nothing (v18).
+   * Answers `pushCheck` (ok, failed, no-branch) and git's words for a failure;
+   * the plugin judges them, the runner does not.
+   */
+  | "push-check"
+  /**
    * Read-only triage for the unified repair (v16): the stale-lock facts (the
    * lock's existence and age, live processes with their names), the set-aside
    * previous repositories, and the ordinary status fields, in one round trip.
@@ -174,6 +180,7 @@ export const ACTION_MIN_RUNNER: ReadonlyMap<BridgeAction, number> = new Map([
   ["gitignore-remove", 18],
   ["hide-outside-vault", 18],
   ["remote-branches", 18],
+  ["push-check", 18],
 ]);
 
 /** Actions that may modify repository state; serialized behind the operation lock. */

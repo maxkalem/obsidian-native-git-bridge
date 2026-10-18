@@ -3891,3 +3891,285 @@ describe("what changes while the plugin runs takes effect without a restart", ()
     expect(h.plugin.deviceSettings.opTimeoutSeconds).toBe(120);
   });
 });
+
+describe("what this device may do with the remote", () => {
+  const status = { branchInfo: "# branch.head main", remoteUrl: "https://github.com/owner/repo.git" };
+  const denied = {
+    ok: false,
+    exitCode: 1,
+    data: status,
+    error: {
+      code: "GIT_FAILED",
+      message: "git push failed.",
+      stderr:
+        "remote: Permission to owner/repo.git denied to reader.\nfatal: unable to access 'https://github.com/owner/repo.git/': The requested URL returned error: 403",
+    },
+  };
+
+  async function ready(): Promise<{ h: Harness; sent: string[] }> {
+    const h = await loadPlugin();
+    await enableBridge(h);
+    h.useFastClient();
+    return { h, sent: [] };
+  }
+
+  it("keeps sync a single sync request while everything is allowed", async () => {
+    const { h, sent } = await ready();
+    answerWith(h, (req: Any) => {
+      sent.push(req.action);
+      return { ok: true, exitCode: 0, data: { ...status, steps: "fetched,pushed", committed: "true", pushed: "true" } };
+    });
+    await h.plugin.cmdSync("msg", true);
+    expect(sent).toEqual(["sync"]);
+  });
+
+  it("turns sync into a pull on a device that may only pull, and never commits", async () => {
+    const { h, sent } = await ready();
+    await h.plugin.updateDeviceSettings({ allowCommit: false, allowPush: false });
+    answerWith(h, (req: Any) => {
+      sent.push(req.action);
+      return { ok: true, exitCode: 0, data: status };
+    });
+    await h.plugin.cmdSync("msg", true);
+    expect(sent).toEqual(["pull"]);
+  });
+
+  it("runs the allowed steps in a sync's order and stops at the first failure", async () => {
+    const { h, sent } = await ready();
+    await h.plugin.updateDeviceSettings({ allowPull: false });
+    answerWith(h, (req: Any) => {
+      sent.push(req.action);
+      return req.action === "commit"
+        ? { ok: true, exitCode: 0, data: { ...status, committed: "true" } }
+        : { ok: false, exitCode: 1, data: status, error: { code: "GIT_FAILED", message: "git push failed.", stderr: "! [rejected] main -> main (fetch first)" } };
+    });
+    await h.plugin.cmdSync("msg");
+    expect(sent).toEqual(["commit", "push"]);
+    expect(__modalTitles.join(" ")).toContain("sync stopped at push");
+    // Behind the remote is an ordinary day, not a question of rights.
+    expect(h.plugin.pushDeniedRemote()).toBe("");
+  });
+
+  it("sends nothing for an action that is switched off, and says which switch", async () => {
+    const { h } = await ready();
+    await h.plugin.updateDeviceSettings({ allowPull: false, allowCommit: false, allowPush: false });
+    await h.plugin.cmdPush();
+    await h.plugin.cmdPull();
+    await h.plugin.performCommit("msg");
+    await h.plugin.cmdSync("msg");
+    expect(requestFiles(h.adapter)).toHaveLength(0);
+    expect(__notices.join(" ")).toContain("push is switched off on this device");
+    expect(__notices.join(" ")).toContain("pull, commit and push are all switched off");
+  });
+
+  it("stays quiet about a switched-off pull that nobody asked for", async () => {
+    const { h } = await ready();
+    await h.plugin.updateDeviceSettings({ allowPull: false });
+    await h.plugin.cmdPull(true);
+    expect(requestFiles(h.adapter)).toHaveLength(0);
+    expect(__notices.join(" ")).not.toContain("switched off");
+  });
+
+  it("records a push refused for lack of rights, warns, and from then on automatic sync only pulls", async () => {
+    const { h, sent } = await ready();
+    answerWith(h, (req: Any) => {
+      sent.push(req.action);
+      return req.action === "sync" ? denied : { ok: true, exitCode: 0, data: status };
+    });
+    await h.plugin.cmdStatus(true, true); // so the plugin knows the remote's address
+    await h.plugin.cmdSync("msg", true);
+    expect(h.plugin.pushDeniedRemote()).toBe("https://github.com/owner/repo.git");
+    expect(__modalTitles).toContain("This account cannot push to the remote");
+    expect(__modalActionLabels).toContain("Switch commit and push off here");
+    // Leave the switches unchanged.
+    expect(h.plugin.deviceSettings.allowCommit).toBe(true);
+
+    sent.length = 0;
+    await h.plugin.cmdSync("msg", true);
+    expect(sent).toEqual(["pull"]);
+    // A person pressing Sync still gets the whole sync.
+    sent.length = 0;
+    await h.plugin.cmdSync("msg");
+    expect(sent).toEqual(["sync"]);
+  });
+
+  it("forgets the refusal as soon as a push succeeds", async () => {
+    const { h } = await ready();
+    let allow = false;
+    answerWith(h, () => (allow ? { ok: true, exitCode: 0, data: { ...status, pushOutput: "" } } : denied));
+    await h.plugin.cmdPush();
+    expect(h.plugin.pushDeniedRemote()).not.toBe("");
+    allow = true;
+    await h.plugin.cmdPush();
+    expect(h.plugin.pushDeniedRemote()).toBe("");
+  });
+
+  it("asks before commit or push is switched back on after a refusal, and leaves pull alone", async () => {
+    const { h } = await ready();
+    answerWith(h, () => denied);
+    await h.plugin.cmdPush();
+    await h.plugin.updateDeviceSettings({ allowCommit: false, allowPush: false, allowPull: false });
+    const tab = new NativeGitBridgeSettingTab(h.plugin.app, h.plugin) as Any;
+    tab.update = () => {};
+
+    __autoConfirm.answer = false;
+    await tab.setControlValue("device.allowCommit", true);
+    expect(h.plugin.deviceSettings.allowCommit).toBe(false);
+    expect(__modalBodies.join(" ")).toContain("can never leave");
+
+    __autoConfirm.answer = true;
+    await tab.setControlValue("device.allowPush", true);
+    expect(h.plugin.deviceSettings.allowPush).toBe(true);
+
+    __autoConfirm.answer = false;
+    await tab.setControlValue("device.allowPull", true);
+    expect(h.plugin.deviceSettings.allowPull).toBe(true);
+    // Switching something OFF never asks.
+    await tab.setControlValue("device.allowPush", false);
+    expect(h.plugin.deviceSettings.allowPush).toBe(false);
+  });
+});
+
+describe("the commits a device cannot push", () => {
+  const ahead2 = "# branch.oid abc\n# branch.head main\n# branch.upstream origin/main\n# branch.ab +2 -0";
+  const refusal = {
+    ok: false,
+    exitCode: 1,
+    data: { branchInfo: ahead2, remoteUrl: "https://github.com/owner/repo.git" },
+    error: { code: "GIT_FAILED", message: "git push failed.", stderr: "remote: Permission to owner/repo.git denied to reader." },
+  };
+
+  it("offers to undo them in the refusal window, by their number", async () => {
+    const h = await loadPlugin();
+    await enableBridge(h);
+    h.useFastClient();
+    answerWith(h, () => refusal);
+    await h.plugin.cmdPush();
+    expect(__modalActionLabels).toContain("Undo the 2 commits that cannot be pushed");
+  });
+
+  it("does not offer it when nothing is ahead of the remote", async () => {
+    const h = await loadPlugin();
+    await enableBridge(h);
+    h.useFastClient();
+    answerWith(h, () => ({ ...refusal, data: { branchInfo: "# branch.head main" } }));
+    await h.plugin.cmdPush();
+    expect(__modalActionLabels.join(" ")).not.toContain("cannot be pushed");
+  });
+
+  it("undoes them through the reset that keeps the files and a backup branch, only after a yes", async () => {
+    const h = await loadPlugin();
+    await enableBridge(h);
+    h.useFastClient();
+    const sent: string[] = [];
+    answerWith(h, (req: Any) => {
+      sent.push(req.action);
+      return { ok: true, exitCode: 0, data: { branchInfo: "# branch.head main", backupRef: "ngb-rescue-20261210T100000Z" } };
+    });
+    __autoConfirm.answer = false;
+    await h.plugin.cmdUndoUnpushedCommits(2);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(sent).toEqual([]);
+
+    __autoConfirm.answer = true;
+    await h.plugin.cmdUndoUnpushedCommits(2);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(sent).toEqual(["repair-reset-upstream"]);
+    expect(__modalTitles).toContain("The local commits are undone");
+    expect(__modalBodies.join(" ")).toContain("ngb-rescue-20261210T100000Z");
+    expect(__modalActionLabels).toContain("Delete the backup branch");
+  });
+});
+
+describe("asking the remote about push rights before the first automatic commit", () => {
+  const status = { branchInfo: "# branch.head main", remoteUrl: "https://github.com/owner/repo.git" };
+  const refusedWords =
+    "remote: Permission to owner/repo.git denied to reader.\nfatal: unable to access 'https://github.com/owner/repo.git/': The requested URL returned error: 403";
+
+  async function ready(pushCheck: (req: Any) => Any, runnerVersion = 18): Promise<{ h: Harness; sent: string[] }> {
+    const h = await loadPlugin();
+    await enableBridge(h);
+    h.useFastClient();
+    const sent: string[] = [];
+    answerWith(h, (req: Any) => {
+      sent.push(req.action);
+      const body =
+        req.action === "push-check"
+          ? pushCheck(req)
+          : req.action === "sync"
+            ? { ok: true, exitCode: 0, data: { ...status, steps: "pushed", committed: "true", pushed: "true" } }
+            : { ok: true, exitCode: 0, data: status };
+      return { runnerVersion, ...body };
+    });
+    await h.plugin.cmdStatus(true, true);
+    sent.length = 0;
+    // The automatic paths run only when there is something to send, and
+    // the vault listeners are registered from onLayoutReady on a device.
+    (h.plugin as Any).registerVaultListeners();
+    h.app.fireVault("modify", { path: "Notes/a.md" });
+    return { h, sent };
+  }
+
+  it("a refusal means the automatic sync only pulls, with nothing committed first", async () => {
+    const { h, sent } = await ready(() => ({
+      ok: true,
+      exitCode: 0,
+      data: { pushCheck: "failed", pushCheckError: refusedWords },
+    }));
+    await (h.plugin as Any).maybeAutoSync("periodic");
+    expect(sent).toEqual(["push-check", "pull"]);
+    expect(h.plugin.pushDeniedRemote()).toBe("https://github.com/owner/repo.git");
+    expect(__modalTitles).toContain("This account cannot push to the remote");
+  });
+
+  it("an accepted dry run is remembered, so the question is asked once", async () => {
+    const { h, sent } = await ready(() => ({ ok: true, exitCode: 0, data: { pushCheck: "ok", pushCheckError: "" } }));
+    await (h.plugin as Any).maybeAutoSync("periodic");
+    expect(sent).toEqual(["push-check", "sync"]);
+    expect(h.plugin.pushRightsUnknown()).toBe(false);
+    sent.length = 0;
+    (h.plugin as Any).lastAutoSyncMs = 0;
+    h.app.fireVault("modify", { path: "Notes/b.md" });
+    await (h.plugin as Any).maybeAutoSync("periodic");
+    expect(sent).toEqual(["sync"]);
+  });
+
+  it("an older runner without the action, or a branch that is only behind, changes nothing", async () => {
+    for (const answer of [
+      { ok: false, exitCode: 1, error: { code: "BAD_REQUEST", message: "action not allowed" } },
+      { ok: true, exitCode: 0, data: { pushCheck: "failed", pushCheckError: "! [rejected] main -> main (fetch first)" } },
+    ]) {
+      const { h, sent } = await ready(() => answer);
+      expect(await h.plugin.checkPushRights(true)).toBe("unknown");
+      expect(h.plugin.pushDeniedRemote()).toBe("");
+      expect(sent).toEqual(["push-check"]);
+    }
+  });
+
+  it("does not ask a published runner that lacks the action, and shows no window about it", async () => {
+    const { h, sent } = await ready(() => ({ ok: true, exitCode: 0, data: { pushCheck: "ok" } }), 17);
+    expect(await h.plugin.checkPushRights(true)).toBe("unknown");
+    expect(sent).toEqual([]);
+    expect(__modalTitles.join(" ")).not.toContain("too old");
+    await (h.plugin as Any).maybeAutoSync("periodic");
+    expect(sent).toEqual(["sync"]);
+  });
+
+  it("switching commit on asks the remote first and warns before anything is committed", async () => {
+    const { h, sent } = await ready(() => ({
+      ok: true,
+      exitCode: 0,
+      data: { pushCheck: "failed", pushCheckError: refusedWords },
+    }));
+    await h.plugin.updateDeviceSettings({ allowCommit: false, allowPush: false });
+    const tab = new NativeGitBridgeSettingTab(h.plugin.app, h.plugin) as Any;
+    tab.update = () => {};
+    __autoConfirm.answer = false;
+    await tab.setControlValue("device.allowCommit", true);
+    expect(sent).toEqual(["push-check"]);
+    expect(h.plugin.deviceSettings.allowCommit).toBe(false);
+    // One window, the question; not the refusal window as well.
+    expect(__modalTitles.filter((t) => t === "This account cannot push to the remote")).toHaveLength(1);
+    expect(__modalBodies.join(" ")).toContain("can never leave");
+  });
+});

@@ -63,6 +63,10 @@ export class NativeGitBridgeSettingTab extends PluginSettingTab {
     const [store, field] = splitKey(key);
     switch (store) {
       case "device":
+        if (!(await this.confirmAllowDespiteDenial(field, value))) {
+          this.update(); // put the toggle back where it was
+          return;
+        }
         await this.plugin.updateDeviceSettings(this.deviceWrite(field, value));
         if (field === "enabledOnThisDevice") this.update();
         // A number outside its range is stored as the nearest allowed value;
@@ -178,8 +182,9 @@ export class NativeGitBridgeSettingTab extends PluginSettingTab {
           cls: "ngb-settings-note",
           text:
             "On this computer the plugin starts the git that is already installed and uses a login that already " +
-            "exists. It stores no password and no token. So far it shows the repository's state and fetches; " +
-            "commit, sync and the rest work on Android only.",
+            "exists. It stores no password and no token. It shows the repository's state and fetches, pulls, " +
+            "commits, pushes and syncs; staging single files, history, conflict resolution and repair work on " +
+            "Android only.",
         });
         const found = el.createEl("p", { cls: "ngb-settings-note", text: "Looking for git…" });
         const desktop = this.plugin.desktop;
@@ -214,6 +219,7 @@ export class NativeGitBridgeSettingTab extends PluginSettingTab {
           void show();
         });
       }),
+      ...this.remoteItems(),
     ];
   }
 
@@ -946,8 +952,72 @@ export class NativeGitBridgeSettingTab extends PluginSettingTab {
     ];
   }
 
+  /**
+   * Switching commit or push ON for a device whose last push was refused is
+   * the one change here that can hurt later, so it asks first. Resolves true
+   * when the write may go ahead.
+   */
+  private async confirmAllowDespiteDenial(field: string, value: unknown): Promise<boolean> {
+    const switchingOn = value === true && (field === "allowCommit" || field === "allowPush");
+    // Nothing is known about this remote yet: ask it now, so the warning
+    // below can appear before the first commit and not after the first
+    // refused push. An older runner without the action answers "unknown".
+    if (switchingOn && this.plugin.pushRightsUnknown()) await this.plugin.checkPushRights(false, true);
+    const remote = this.plugin.pushDeniedRemote();
+    if (value !== true || remote === "" || (field !== "allowCommit" && field !== "allowPush")) {
+      return Promise.resolve(true);
+    }
+    return new Promise((resolve) => {
+      // Closing the window without the button is the decline; the modal
+      // reports that itself.
+      new ConfirmModal(
+        this.app,
+        {
+          title: "This account cannot push to the remote",
+          body: [
+            `The last push from this device was refused: the account it signs in with has no right to write to ${remote}.`,
+            field === "allowCommit"
+              ? "With commits switched on, work recorded here stays on this device. Every later pull then has to merge the remote into commits that can never leave, and conflicts pile up locally."
+              : "With push switched on, every sync will try again and fail the same way until the account is given write access.",
+            "Switch it on only if the account's rights have changed. The first push that succeeds clears this warning.",
+          ],
+          confirmLabel: "Switch on anyway",
+          danger: true,
+        },
+        (confirmed) => resolve(confirmed)
+      ).open();
+    });
+  }
+
+  private remoteItems(): SettingDefinition[] {
+    const denied = this.plugin.pushDeniedRemote();
+    return [
+      note(
+        denied !== ""
+          ? `The last push from this device was refused: the account has no right to write to ${denied}. Until a push succeeds, nothing automatic commits or pushes here; pulling goes on.`
+          : "For a device whose account may read the repository and not write to it: switch commit and push off and it only ever pulls, so no local commits pile up into merges."
+      ),
+      {
+        name: "Allow pull",
+        desc: "Take the remote's work in: Pull, the pull step of Sync, and the automatic ones.",
+        control: { type: "toggle", key: "device.allowPull" },
+      },
+      {
+        name: "Allow commit",
+        desc: "Record work on this device: Commit, the commit step of Sync, and every automatic commit.",
+        control: { type: "toggle", key: "device.allowCommit" },
+      },
+      {
+        name: "Allow push",
+        desc: "Send commits to the remote: Push and the push step of Sync.",
+        control: { type: "toggle", key: "device.allowPush" },
+      },
+    ];
+  }
+
   private automaticItems(): SettingDefinition[] {
     return [
+      ...this.remoteItems(),
       {
         name: "When Obsidian opens",
         desc:
