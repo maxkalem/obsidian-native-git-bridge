@@ -14,6 +14,17 @@ export interface ExecOptions {
   /** Added on top of the inherited environment. */
   env?: Record<string, string>;
   timeoutMs?: number;
+  /**
+   * Return standard output as base64 of its exact bytes. For file content,
+   * which may be anything: decoding it as text first would damage every file
+   * that is not valid UTF-8.
+   */
+  stdoutBase64?: boolean;
+  /**
+   * Text to hand the program on its standard input. For a patch: it holds
+   * newlines and whatever else the vault holds, so it is never an argument.
+   */
+  stdin?: string;
 }
 
 export type Exec = (file: string, args: readonly string[], opts?: ExecOptions) => Promise<ExecResult>;
@@ -23,13 +34,18 @@ const MAX_OUTPUT_BYTES = 256 * 1024 * 1024;
 
 type NodeRequire = (name: string) => unknown;
 
+/** A Node Buffer, as much of it as is used here. */
+interface Bytes {
+  toString(encoding: "utf8" | "base64"): string;
+}
+
 interface ChildProcessModule {
   execFile(
     file: string,
     args: readonly string[],
     options: Record<string, unknown>,
-    callback: (error: (Error & { code?: unknown }) | null, stdout: string, stderr: string) => void
-  ): unknown;
+    callback: (error: (Error & { code?: unknown }) | null, stdout: Bytes | string, stderr: Bytes | string) => void
+  ): { stdin?: { end(text?: string): void; on(event: "error", listener: () => void): unknown } | null };
 }
 
 /** Look up require at call time so the plugin loads in environments without Node. */
@@ -52,7 +68,7 @@ export function nodeExec(): Exec | null {
   }
   return (file, args, opts = {}) =>
     new Promise<ExecResult>((resolve) => {
-      cp.execFile(
+      const child = cp.execFile(
         file,
         args,
         {
@@ -61,9 +77,12 @@ export function nodeExec(): Exec | null {
           timeout: opts.timeoutMs ?? 0,
           maxBuffer: MAX_OUTPUT_BYTES,
           windowsHide: true,
-          encoding: "utf8",
+          encoding: opts.stdoutBase64 ? "buffer" : "utf8",
         },
-        (error, stdout, stderr) => {
+        (error, rawOut, rawErr) => {
+          const stdout =
+            typeof rawOut === "string" ? rawOut : (rawOut?.toString(opts.stdoutBase64 ? "base64" : "utf8") ?? "");
+          const stderr = typeof rawErr === "string" ? rawErr : (rawErr?.toString("utf8") ?? "");
           if (error === null) {
             resolve({ code: 0, stdout, stderr });
             return;
@@ -72,9 +91,14 @@ export function nodeExec(): Exec | null {
           // Anything else (not found, killed by the timeout) has no code of
           // its own, and the message is all there is to show.
           const code = typeof error.code === "number" ? error.code : -1;
-          resolve({ code, stdout: stdout ?? "", stderr: stderr !== "" ? stderr : error.message });
+          resolve({ code, stdout, stderr: stderr !== "" ? stderr : error.message });
         }
       );
+      // Always closed, with or without text: a program that reads its input
+      // must never be left waiting for one. A program that exits before it
+      // has read everything breaks the pipe, and its exit code already says so.
+      child.stdin?.on("error", () => undefined);
+      child.stdin?.end(opts.stdin ?? "");
     });
 }
 

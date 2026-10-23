@@ -71,6 +71,12 @@ export function helperArgs(source: LoginSource | null): string[] {
 }
 
 /**
+ * Disable both environment and configured askpass programs for unattended
+ * requests.
+ */
+export const NO_ASKPASS_ARGS: readonly string[] = ["-c", "core.askPass="];
+
+/**
  * Disable interactive prompts. Apply probe-only restrictions only during
  * discovery.
  */
@@ -107,7 +113,7 @@ export async function probeLogin(
   const tried: string[] = [];
   for (const source of candidates) {
     tried.push(source.id);
-    const res = await exec(gitPath, [...helperArgs(source), "ls-remote", "--heads", remote], {
+    const res = await exec(gitPath, [...NO_ASKPASS_ARGS, ...helperArgs(source), "ls-remote", "--heads", remote], {
       cwd: repoDir,
       env: silentEnv(true),
       timeoutMs: PROBE_TIMEOUT_MS,

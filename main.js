@@ -1,6 +1,6 @@
 /*
 Obsidian Native Git Bridge - bundled output.
-Build: 261210.1006016
+Build: 261210.1817526
 */
 "use strict";
 var __defProp = Object.defineProperty;
@@ -36,7 +36,7 @@ var import_obsidian17 = require("obsidian");
 // src/constants.ts
 var PLUGIN_ID = "native-git-bridge";
 var PROTOCOL_VERSION = 1;
-var BUILD_STAMP = true ? "261210.1006016" : "dev";
+var BUILD_STAMP = true ? "261210.1817526" : "dev";
 var RUNNER_MIN_VERSION = 12;
 var RUNNER_SHIPPED_VERSION = 18;
 var COMPANION_MIN_VERSION = "0.4.1";
@@ -1670,7 +1670,7 @@ var NativeGitBridgeSettingTab = class extends import_obsidian4.PluginSettingTab 
       block("This computer", (el) => {
         el.createEl("p", {
           cls: "ngb-settings-note",
-          text: "On this computer the plugin starts the git that is already installed and uses a login that already exists. It stores no password and no token. It shows the repository's state and fetches, pulls, commits, pushes and syncs; staging single files, history, conflict resolution and repair work on Android only."
+          text: "On this computer the plugin starts the git that is already installed and uses a login that already exists. It stores no password and no token. Status, sync, staging, discarding, history, diffs with their per-block buttons and conflict resolution work here; the ignore and sparse rules, setting up a repository and repair work on Android only."
         });
         const found = el.createEl("p", { cls: "ngb-settings-note", text: "Looking for git\u2026" });
         const desktop = this.plugin.desktop;
@@ -1679,7 +1679,7 @@ var NativeGitBridgeSettingTab = class extends import_obsidian4.PluginSettingTab 
           const facts = await desktop.discover();
           const lines = [
             facts.git ? `Git: ${facts.git.path} (version ${facts.git.version})` : "Git: not found.",
-            facts.repoDir ? `Repository: ${facts.repoDir}` : "Repository: this vault is not inside one.",
+            facts.repoDir ? `Repository: ${facts.repoDir}` : facts.repoProblem ? `Repository: git refuses this folder. ${facts.repoProblem}` : "Repository: this vault is not inside one.",
             facts.loginTried === null ? "Login: not asked yet. The first fetch finds out." : facts.login ? `Login: ${facts.login.label}.` : "Login: none of the logins on this computer was accepted. Sign in once with Git Credential Manager or GitHub CLI (gh auth login), then press Look again."
           ];
           found.empty();
@@ -1689,7 +1689,7 @@ var NativeGitBridgeSettingTab = class extends import_obsidian4.PluginSettingTab 
         const row = el.createDiv({ cls: "ngb-settings-note" });
         row.createEl("label", { text: "Path to git, if it was not found: " });
         const input = row.createEl("input", { type: "text" });
-        input.placeholder = "/opt/homebrew/bin/git";
+        input.placeholder = import_obsidian4.Platform.isWin ? "C:\\Program Files\\Git\\cmd\\git.exe" : "/opt/homebrew/bin/git";
         input.value = this.plugin.store.getValue(DESKTOP_GIT_PATH_KEY) ?? "";
         const again = row.createEl("button", { text: "Look again" });
         again.addEventListener("click", () => {
@@ -1699,6 +1699,11 @@ var NativeGitBridgeSettingTab = class extends import_obsidian4.PluginSettingTab 
           void show();
         });
       }),
+      {
+        name: "Enable on this computer",
+        desc: "Master switch, off on every new computer. While it is off the plugin starts nothing: no git, no automatic sync. If another Git plugin already syncs this vault, switch one of the two off.",
+        control: { type: "toggle", key: "device.enabledOnThisDevice" }
+      },
       ...this.remoteItems()
     ];
   }
@@ -2707,7 +2712,7 @@ var RuntimePaths = class {
 // src/bridge/transport.ts
 function bridgeKindFor(p) {
   if (p.isAndroidApp) return "companion";
-  if (p.isDesktopApp && p.isMacOS) return "direct";
+  if (p.isDesktopApp && (p.isMacOS || p.isWin)) return "direct";
   return "none";
 }
 var CompanionIntentTransport = class {
@@ -2761,6 +2766,59 @@ var DirectGitTransport = class {
     }
   }
 };
+
+// src/ops/OperationLog.ts
+var _OperationLog = class _OperationLog {
+  constructor(store) {
+    this.store = store;
+    this.entries = [];
+    const raw = store.getValue(_OperationLog.KEY);
+    if (raw) {
+      try {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          this.entries = parsed.slice(-LOG_MAX_ENTRIES);
+        }
+      } catch {
+      }
+    }
+  }
+  add(level, action, message, detail) {
+    this.entries.push({
+      ts: (/* @__PURE__ */ new Date()).toISOString(),
+      level,
+      action,
+      message: redact(message),
+      detail: detail !== void 0 ? redact(truncate(detail, 8 * 1024)) : void 0
+    });
+    if (this.entries.length > LOG_MAX_ENTRIES) {
+      this.entries = this.entries.slice(-LOG_MAX_ENTRIES);
+    }
+    this.persist();
+  }
+  list() {
+    return this.entries;
+  }
+  clear() {
+    this.entries = [];
+    this.persist();
+  }
+  persist() {
+    this.store.setValue(_OperationLog.KEY, JSON.stringify(this.entries));
+  }
+};
+_OperationLog.KEY = "oplog";
+var OperationLog = _OperationLog;
+function redact(s) {
+  return s.replace(
+    /(\w+:\/\/)([^/\s@]+)@/g,
+    (m, scheme, userinfo) => userinfo === "git" ? m : `${scheme}***@`
+  ).replace(/\b(gh[pousr]_|github_pat_|glpat-)[A-Za-z0-9_-]{8,}/g, "$1***").replace(/\b(Bearer|token)\s+[A-Za-z0-9._-]{8,}/gi, "$1 ***");
+}
+function truncate(s, max) {
+  return s.length > max ? s.slice(0, max) + `
+\u2026 (${s.length - max} more bytes truncated)` : s;
+}
 
 // src/git/remoteUrl.ts
 var MAX_REMOTE_URL_LENGTH = 512;
@@ -2829,59 +2887,6 @@ function isValidBranchName(name) {
   return true;
 }
 
-// src/ops/OperationLog.ts
-var _OperationLog = class _OperationLog {
-  constructor(store) {
-    this.store = store;
-    this.entries = [];
-    const raw = store.getValue(_OperationLog.KEY);
-    if (raw) {
-      try {
-        const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed)) {
-          this.entries = parsed.slice(-LOG_MAX_ENTRIES);
-        }
-      } catch {
-      }
-    }
-  }
-  add(level, action, message, detail) {
-    this.entries.push({
-      ts: (/* @__PURE__ */ new Date()).toISOString(),
-      level,
-      action,
-      message: redact(message),
-      detail: detail !== void 0 ? redact(truncate(detail, 8 * 1024)) : void 0
-    });
-    if (this.entries.length > LOG_MAX_ENTRIES) {
-      this.entries = this.entries.slice(-LOG_MAX_ENTRIES);
-    }
-    this.persist();
-  }
-  list() {
-    return this.entries;
-  }
-  clear() {
-    this.entries = [];
-    this.persist();
-  }
-  persist() {
-    this.store.setValue(_OperationLog.KEY, JSON.stringify(this.entries));
-  }
-};
-_OperationLog.KEY = "oplog";
-var OperationLog = _OperationLog;
-function redact(s) {
-  return s.replace(
-    /(\w+:\/\/)([^/\s@]+)@/g,
-    (m, scheme, userinfo) => userinfo === "git" ? m : `${scheme}***@`
-  ).replace(/\b(gh[pousr]_|github_pat_|glpat-)[A-Za-z0-9_-]{8,}/g, "$1***").replace(/\b(Bearer|token)\s+[A-Za-z0-9._-]{8,}/gi, "$1 ***");
-}
-function truncate(s, max) {
-  return s.length > max ? s.slice(0, max) + `
-\u2026 (${s.length - max} more bytes truncated)` : s;
-}
-
 // src/desktop/gitExec.ts
 var MAX_OUTPUT_BYTES = 256 * 1024 * 1024;
 function nodeRequire() {
@@ -2900,7 +2905,7 @@ function nodeExec() {
     return null;
   }
   return (file, args, opts = {}) => new Promise((resolve) => {
-    cp.execFile(
+    const child = cp.execFile(
       file,
       args,
       {
@@ -2909,17 +2914,21 @@ function nodeExec() {
         timeout: opts.timeoutMs ?? 0,
         maxBuffer: MAX_OUTPUT_BYTES,
         windowsHide: true,
-        encoding: "utf8"
+        encoding: opts.stdoutBase64 ? "buffer" : "utf8"
       },
-      (error, stdout, stderr) => {
+      (error, rawOut, rawErr) => {
+        const stdout = typeof rawOut === "string" ? rawOut : rawOut?.toString(opts.stdoutBase64 ? "base64" : "utf8") ?? "";
+        const stderr = typeof rawErr === "string" ? rawErr : rawErr?.toString("utf8") ?? "";
         if (error === null) {
           resolve({ code: 0, stdout, stderr });
           return;
         }
         const code = typeof error.code === "number" ? error.code : -1;
-        resolve({ code, stdout: stdout ?? "", stderr: stderr !== "" ? stderr : error.message });
+        resolve({ code, stdout, stderr: stderr !== "" ? stderr : error.message });
       }
     );
+    child.stdin?.on("error", () => void 0);
+    child.stdin?.end(opts.stdin ?? "");
   });
 }
 function stripTrailingNewlines(s) {
@@ -2968,6 +2977,7 @@ function helperArgs(source) {
   if (source === null || source.helper === null) return [];
   return ["-c", "credential.helper=", "-c", `credential.helper=${source.helper}`];
 }
+var NO_ASKPASS_ARGS = ["-c", "core.askPass="];
 function silentEnv(forProbe) {
   const env = {
     GIT_TERMINAL_PROMPT: "0",
@@ -2982,7 +2992,7 @@ async function probeLogin(exec, gitPath, repoDir, candidates, remote = "origin")
   const tried = [];
   for (const source of candidates) {
     tried.push(source.id);
-    const res = await exec(gitPath, [...helperArgs(source), "ls-remote", "--heads", remote], {
+    const res = await exec(gitPath, [...NO_ASKPASS_ARGS, ...helperArgs(source), "ls-remote", "--heads", remote], {
       cwd: repoDir,
       env: silentEnv(true),
       timeoutMs: PROBE_TIMEOUT_MS
@@ -3001,7 +3011,23 @@ var DIRECT_ACTIONS = /* @__PURE__ */ new Set([
   "commit",
   "push",
   "sync",
-  "push-check"
+  "push-check",
+  "abort-merge",
+  "stage-file",
+  "unstage-file",
+  "stage-all",
+  "unstage-all",
+  "file-log",
+  "repo-log",
+  "show-file-at-commit",
+  "diff-file",
+  "restore-file",
+  "resolve-conflict",
+  "discard-file",
+  "discard-all",
+  "reset-all",
+  "apply-patch",
+  "exclude-add"
 ]);
 var ActionError = class extends Error {
   constructor(info, exitCode = 1) {
@@ -3052,22 +3078,48 @@ async function runDirect(req, deps) {
       ok: false,
       exitCode: err.exitCode,
       finishedAt: deps.now().toISOString(),
-      data: err.data,
+      data: await withStatusAfterFailure(req, deps, err),
       error: err.info
     };
+  }
+}
+var READ_ONLY_ACTIONS = /* @__PURE__ */ new Set([
+  "ping",
+  "status",
+  "file-log",
+  "repo-log",
+  "show-file-at-commit",
+  "diff-file",
+  "push-check"
+]);
+async function withStatusAfterFailure(req, deps, err) {
+  if (deps.repoDir === "" || READ_ONLY_ACTIONS.has(req.action) || !DIRECT_ACTIONS.has(req.action)) return err.data;
+  try {
+    return { ...err.data, ...await collectStatusFields(deps) };
+  } catch {
+    return err.data;
   }
 }
 async function dispatch(req, deps) {
   if (!DIRECT_ACTIONS.has(req.action)) {
     throw fail(
       "UNSUPPORTED",
-      `'${req.action}' is not available on this computer yet. It works on Android; on a desktop this plugin can so far show the repository's state and fetch, pull, commit, push and sync.`
+      `'${req.action}' is not available on this computer yet. It works on Android; on a desktop this plugin serves the repository's state, fetch, pull, commit, push, sync, staging, discarding, history, diffs and conflict resolution.`
     );
   }
   if (req.action === "ping") {
     return { pong: "pong", runnerVersion: String(RUNNER_SHIPPED_VERSION), profileId: "" };
   }
   if (deps.repoDir === "") {
+    const why = deps.repoProblem ?? "";
+    if (/dubious ownership/i.test(why)) {
+      throw new ActionError({
+        code: "REPO_MISSING",
+        message: "git refuses this repository because its folder belongs to another account on this computer. Run the command git prints below once in a terminal, then refresh.",
+        stdout: "",
+        stderr: why
+      });
+    }
     throw fail("REPO_MISSING", "This vault is not inside a Git repository.");
   }
   if (req.action === "fetch") {
@@ -3081,6 +3133,363 @@ async function dispatch(req, deps) {
   if (req.action === "push") return actionPush(req, deps);
   if (req.action === "sync") return actionSync(req, deps);
   if (req.action === "push-check") return actionPushCheck(deps);
+  if (req.action === "abort-merge") {
+    if (!await mergeInProgress(deps)) throw fail("BAD_REQUEST", "No merge in progress; nothing to abort.");
+    const res = await git(deps, ["merge", "--abort"]);
+    if (res.code !== 0) throw fail("GIT_FAILED", "git merge --abort failed.", res);
+    return collectStatusFields(deps);
+  }
+  if (req.action === "stage-file") return actionStageFile(req, deps);
+  if (req.action === "unstage-file") return actionUnstageFile(req, deps);
+  if (req.action === "stage-all") return actionStageAll(req, deps);
+  if (req.action === "unstage-all") return actionUnstageAll(req, deps);
+  if (req.action === "file-log") return actionLog(req, deps, true);
+  if (req.action === "repo-log") return actionLog(req, deps, false);
+  if (req.action === "show-file-at-commit") return actionShowFileAtCommit(req, deps);
+  if (req.action === "diff-file") return actionDiffFile(req, deps);
+  if (req.action === "restore-file") return actionRestoreFile(req, deps);
+  if (req.action === "resolve-conflict") return actionResolveConflict(req, deps);
+  if (req.action === "discard-file") return actionDiscardFile(req, deps);
+  if (req.action === "discard-all") return actionRestoreEverything(req, deps, false);
+  if (req.action === "reset-all") return actionRestoreEverything(req, deps, true);
+  if (req.action === "apply-patch") return actionApplyPatch(req, deps);
+  if (req.action === "exclude-add") return actionExcludeAdd(req, deps);
+  return collectStatusFields(deps);
+}
+function validCommitish(c) {
+  return /^(HEAD|[0-9a-fA-F]{4,40})\^?$/.test(c);
+}
+function strArg(req, name, fallback = "") {
+  const v = req.args[name];
+  return typeof v === "string" ? v : fallback;
+}
+function pathArg(req) {
+  const path = strArg(req, "path");
+  if (!validRelPath(path)) throw fail("BAD_REQUEST", "Invalid file path.");
+  return path;
+}
+function isUnder(path, base) {
+  return path === base || path.startsWith(base + "/");
+}
+function refuseIfProtected(path, protectedPaths, what = "touch") {
+  const hit = protectedPaths.find((p) => isUnder(path, p));
+  if (hit === void 0) return;
+  throw fail(
+    "SAFETY_BLOCKED",
+    what === "touch" ? `Refusing to touch a protected sparse path (${hit}).` : `Refusing to ${what} a protected sparse path (${hit}).`
+  );
+}
+function protectedExcludesUnder(base, protectedPaths) {
+  return protectedPaths.filter((p) => base === "." || p.startsWith(base + "/")).map((p) => `:(exclude)${p}`);
+}
+async function actionStageFile(req, deps) {
+  const path = pathArg(req);
+  const mode = strArg(req, "mode", "all");
+  const protectedPaths = protectedPathsOf(req);
+  refuseIfProtected(path, protectedPaths);
+  const excludes = protectedExcludesUnder(path, protectedPaths);
+  if (mode === "all") {
+    const res = await git(deps, ["add", "--", path, ...excludes]);
+    if (res.code !== 0) throw fail("GIT_FAILED", "git add failed.", res);
+  } else if (mode === "update") {
+    const res = await git(deps, ["add", "-u", "--", path, ...excludes]);
+    if (res.code !== 0) throw fail("GIT_FAILED", "git add -u failed.", res);
+  } else {
+    throw fail("BAD_REQUEST", "Invalid stage mode (must be 'all' or 'update').");
+  }
+  return collectStatusFields(deps);
+}
+async function actionUnstageFile(req, deps) {
+  const path = pathArg(req);
+  const protectedPaths = protectedPathsOf(req);
+  refuseIfProtected(path, protectedPaths);
+  const spec = [path, ...protectedExcludesUnder(path, protectedPaths)];
+  let res = await git(deps, ["restore", "--staged", "--", ...spec]);
+  if (res.code !== 0) {
+    res = await git(deps, ["rm", "--cached", "-q", "--", ...spec]);
+    if (res.code !== 0) throw fail("GIT_FAILED", "git restore --staged failed.", res);
+  }
+  return collectStatusFields(deps);
+}
+async function actionStageAll(req, deps) {
+  const protectedPaths = protectedPathsOf(req);
+  await safetyGate(deps, protectedPaths);
+  const res = await stageAllExceptProtected(deps, protectedPaths);
+  if (res.code !== 0) throw fail("GIT_FAILED", "git add failed.", res);
+  await safetyGate(deps, protectedPaths);
+  return collectStatusFields(deps);
+}
+async function actionUnstageAll(req, deps) {
+  const spec = [".", ...protectedPathsOf(req).map((p) => `:(exclude)${p}`)];
+  let res = await git(deps, ["restore", "--staged", "--", ...spec]);
+  if (res.code !== 0) {
+    res = await git(deps, ["reset", "-q", "--", ...spec]);
+    if (res.code !== 0) throw fail("GIT_FAILED", "Unstaging failed.", res);
+  }
+  return collectStatusFields(deps);
+}
+function boundedInt(v, fallback, min, max, maxDigits) {
+  const s = typeof v === "number" ? String(v) : typeof v === "string" ? v : "";
+  if (!new RegExp(`^[0-9]{1,${maxDigits}}$`).test(s)) return fallback;
+  return Math.min(max, Math.max(min, Number(s)));
+}
+var LOG_FORMAT = "--format=%x1e%H%x1f%cI%x1f%an%x1f%s";
+async function actionLog(req, deps, forFile) {
+  const path = forFile ? pathArg(req) : "";
+  const limit = boundedInt(req.args["limit"], 30, 1, 100, 3);
+  const skip = boundedInt(req.args["skip"], 0, 0, 999999, 6);
+  const args = forFile ? ["log", "--follow", "--raw", "--numstat", `--max-count=${limit}`, `--skip=${skip}`, LOG_FORMAT, "--", path] : ["log", "--name-status", "--find-renames", `--max-count=${limit}`, `--skip=${skip}`, LOG_FORMAT];
+  const res = await git(deps, args);
+  if (res.code !== 0) throw fail("GIT_FAILED", "git log failed.", res);
+  const log = stripTrailingNewlines(res.stdout);
+  return forFile ? { log, path, limit: String(limit), skip: String(skip) } : { log, limit: String(limit), skip: String(skip) };
+}
+var MAX_SHOW_BYTES = 1048576;
+var MAX_DIFF_BYTES = 102400;
+var FIELD_MAX_BYTES = 4194304;
+async function existsAtCommit(deps, commit, path) {
+  return (await git(deps, ["cat-file", "-e", `${commit}:${path}`])).code === 0;
+}
+async function actionShowFileAtCommit(req, deps) {
+  const path = pathArg(req);
+  const commit = strArg(req, "commit");
+  if (!validCommitish(commit)) throw fail("BAD_REQUEST", "Invalid commit reference.");
+  if (!await existsAtCommit(deps, commit, path)) {
+    throw fail("FILE_ABSENT", "The file does not exist at that commit.");
+  }
+  const size = Number(await out(deps, ["cat-file", "-s", `${commit}:${path}`])) || 0;
+  if (size > MAX_SHOW_BYTES) {
+    throw fail("TOO_LARGE", `File is ${size} bytes at that commit (limit ${MAX_SHOW_BYTES}).`);
+  }
+  const res = await deps.exec(deps.gitPath, ["show", `${commit}:${path}`], {
+    cwd: deps.repoDir,
+    env: silentEnv(false),
+    stdoutBase64: true
+  });
+  if (res.code !== 0) throw fail("GIT_FAILED", "git show failed.");
+  return { contentBase64: res.stdout, size: String(size), commit, path };
+}
+var utf8Length = (s) => new TextEncoder().encode(s).length;
+function trimDiffToHunks(diff, limitBytes) {
+  if (diff === "") return { kept: "", shown: 0, total: 0, totalBytes: 0 };
+  let totalBytes = 0;
+  let preamble = "";
+  const hunks = [];
+  for (const line of diff.split("\n")) {
+    const size = utf8Length(line) + 1;
+    totalBytes += size;
+    if (line.startsWith("@@")) hunks.push({ text: "", size: 0 });
+    const last = hunks[hunks.length - 1];
+    if (last === void 0) preamble += line + "\n";
+    else {
+      last.text += line + "\n";
+      last.size += size;
+    }
+  }
+  let used = utf8Length(preamble);
+  let shown = 0;
+  let kept = preamble;
+  for (const h of hunks) {
+    if (used + h.size > limitBytes) break;
+    kept += h.text;
+    used += h.size;
+    shown++;
+  }
+  return { kept: stripTrailingNewlines(kept), shown, total: hunks.length, totalBytes };
+}
+async function actionDiffFile(req, deps) {
+  const path = pathArg(req);
+  const from = strArg(req, "from");
+  const to = strArg(req, "to", "WORKTREE");
+  let args;
+  if (from === "INDEX") {
+    if (to !== "WORKTREE") throw fail("BAD_REQUEST", "'from: INDEX' only diffs against WORKTREE.");
+    args = ["diff", "--find-renames", "--", path];
+  } else {
+    if (!validCommitish(from)) throw fail("BAD_REQUEST", "Invalid 'from' commit.");
+    if (to === "INDEX") args = ["diff", "--cached", "--find-renames", from, "--", path];
+    else if (to === "WORKTREE") args = ["diff", "--find-renames", from, "--", path];
+    else {
+      if (!validCommitish(to)) throw fail("BAD_REQUEST", "Invalid 'to' commit.");
+      args = ["diff", "--find-renames", from, to, "--", path];
+    }
+  }
+  const res = await git(deps, args);
+  if (res.code > 1 || res.code < 0) throw fail("GIT_FAILED", "git diff failed.", res);
+  const asked = req.args["maxBytes"];
+  const wanted = typeof asked === "number" && Number.isInteger(asked) && asked >= 0 || typeof asked === "string" && /^[0-9]+$/.test(asked) ? Number(asked) : MAX_DIFF_BYTES;
+  const limit = Math.min(wanted, FIELD_MAX_BYTES);
+  const trimmed = trimDiffToHunks(stripTrailingNewlines(res.stdout), limit);
+  return {
+    diff: trimmed.kept,
+    truncated: String(trimmed.shown < trimmed.total),
+    hunksShown: String(trimmed.shown),
+    hunksTotal: String(trimmed.total),
+    diffBytesTotal: String(trimmed.totalBytes),
+    diffBytesLimit: String(limit),
+    from,
+    to,
+    path
+  };
+}
+async function actionRestoreFile(req, deps) {
+  const path = pathArg(req);
+  const commit = strArg(req, "commit");
+  if (!validCommitish(commit)) throw fail("BAD_REQUEST", "Invalid commit reference.");
+  refuseIfProtected(path, protectedPathsOf(req), "restore into");
+  if (!await existsAtCommit(deps, commit, path)) {
+    throw fail("FILE_ABSENT", "The file does not exist at that commit.");
+  }
+  const res = await git(deps, ["restore", `--source=${commit}`, "--worktree", "--", path]);
+  if (res.code !== 0) throw fail("GIT_FAILED", "git restore failed.", res);
+  return { ...await collectStatusFields(deps), restored: "true", restoredPath: path, restoredFrom: commit };
+}
+async function actionResolveConflict(req, deps) {
+  const path = pathArg(req);
+  const side = strArg(req, "side");
+  if (side !== "ours" && side !== "theirs") {
+    throw fail("BAD_REQUEST", "Invalid side (must be 'ours' or 'theirs').");
+  }
+  refuseIfProtected(path, protectedPathsOf(req), "resolve inside");
+  const stages = (await out(deps, ["ls-files", "-u", "--", path])).split(/\r?\n/).map((line) => /^\S+ \S+ (\d)\t/.exec(line)?.[1]).filter((s) => s !== void 0);
+  if (stages.length === 0) {
+    throw fail("BAD_REQUEST", "The file is not in a conflicted (unmerged) state.");
+  }
+  const wantedStage = side === "ours" ? "2" : "3";
+  if (!stages.includes(wantedStage)) {
+    const res = await git(deps, ["rm", "-f", "--cached", "--", path]);
+    if (res.code !== 0) throw fail("GIT_FAILED", "git rm (accept the deletion) failed.", res);
+    await deps.removeFile(deps.resolve(deps.repoDir, path));
+    return { ...await collectStatusFields(deps), resolvedBy: "deleted" };
+  }
+  const checkout = await git(deps, ["checkout", `--${side}`, "--", path]);
+  if (checkout.code !== 0) throw fail("GIT_FAILED", `git checkout --${side} failed.`, checkout);
+  const added = await git(deps, ["add", "--", path]);
+  if (added.code !== 0) throw fail("GIT_FAILED", "git add (mark resolved) failed.", added);
+  return { ...await collectStatusFields(deps), resolvedBy: "kept" };
+}
+async function actionDiscardFile(req, deps) {
+  const path = pathArg(req);
+  const protectedPaths = protectedPathsOf(req);
+  refuseIfProtected(path, protectedPaths);
+  const spec = [path, ...protectedExcludesUnder(path, protectedPaths)];
+  const tracked = await out(deps, ["ls-files", "--", ...spec]) !== "";
+  if (tracked) {
+    const res = await git(deps, ["restore", "--staged", "--worktree", "--", ...spec]);
+    if (res.code !== 0) throw fail("GIT_FAILED", "git restore failed.", res);
+  } else if (await deps.kindOf(deps.resolve(deps.repoDir, path)) === "dir") {
+    const files = splitNul((await git(deps, ["ls-files", "--others", "--exclude-standard", "-z", "--", ...spec])).stdout);
+    for (const f of files) {
+      if (!validRelPath(f) || !isUnder(f, path)) throw fail("GIT_FAILED", "Could not delete untracked file.");
+      await deps.removeFile(deps.resolve(deps.repoDir, f));
+    }
+  } else {
+    await deps.removeFile(deps.resolve(deps.repoDir, path));
+  }
+  return { ...await collectStatusFields(deps), discarded: path, wasTracked: String(tracked) };
+}
+async function actionRestoreEverything(req, deps, indexToo) {
+  const spec = [".", ...protectedPathsOf(req).map((p) => `:(exclude)${p}`)];
+  if (!indexToo) {
+    const res2 = await git(deps, ["restore", "--worktree", "--", ...spec]);
+    if (res2.code !== 0) throw fail("GIT_FAILED", "git restore --worktree failed.", res2);
+    return collectStatusFields(deps);
+  }
+  let res = await git(deps, ["restore", "--staged", "--worktree", "--", ...spec]);
+  if (res.code !== 0) {
+    res = await git(deps, ["reset", "-q", "--", ...spec]);
+    if (res.code !== 0) throw fail("GIT_FAILED", "Reset failed.", res);
+  }
+  return collectStatusFields(deps);
+}
+function patchPaths(patch) {
+  const paths = /* @__PURE__ */ new Set();
+  let oldLeft = 0;
+  let newLeft = 0;
+  let hunks = 0;
+  const lines = patch.split("\n");
+  if (lines[lines.length - 1] === "") lines.pop();
+  for (const line of lines) {
+    if (line.startsWith("\\")) continue;
+    if (oldLeft > 0 || newLeft > 0) {
+      const mark = line === "" ? " " : line[0];
+      if (mark === " ") {
+        oldLeft--;
+        newLeft--;
+      } else if (mark === "-") oldLeft--;
+      else if (mark === "+") newLeft--;
+      else return null;
+      if (oldLeft < 0 || newLeft < 0) return null;
+      continue;
+    }
+    const hunk = /^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/.exec(line);
+    if (hunk) {
+      oldLeft = hunk[1] === void 0 ? 1 : Number(hunk[1]);
+      newLeft = hunk[2] === void 0 ? 1 : Number(hunk[2]);
+      hunks++;
+      continue;
+    }
+    const header = /^(?:---|\+\+\+) (.*)$/.exec(line);
+    if (!header) return null;
+    const named = header[1] ?? "";
+    if (named !== "/dev/null") paths.add(named.replace(/^[abciwo]\//, ""));
+  }
+  if (oldLeft > 0 || newLeft > 0 || hunks === 0) return null;
+  return [...paths];
+}
+async function actionApplyPatch(req, deps) {
+  const protectedPaths = protectedPathsOf(req);
+  const target = strArg(req, "target", "index");
+  if (target !== "index" && target !== "worktree") {
+    throw fail("BAD_REQUEST", "Invalid target (must be 'index' or 'worktree').");
+  }
+  const rawReverse = req.args["reverse"] ?? false;
+  const reverse = rawReverse === true || rawReverse === "true";
+  if (!reverse && rawReverse !== false && rawReverse !== "false") throw fail("BAD_REQUEST", "Invalid reverse flag.");
+  const patch = strArg(req, "patch");
+  if (patch === "") throw fail("BAD_REQUEST", "Empty patch.");
+  if (utf8Length(patch) > FIELD_MAX_BYTES) throw fail("BAD_REQUEST", "The patch is too large.");
+  const paths = patchPaths(patch);
+  if (paths === null) throw fail("BAD_REQUEST", "The patch is not in the form this plugin builds.");
+  if (paths.length !== 1) {
+    throw fail("BAD_REQUEST", `A patch must touch exactly one path; this one names ${paths.length}.`);
+  }
+  const path = paths[0] ?? "";
+  if (!validRelPath(path)) throw fail("BAD_REQUEST", `Invalid path in patch: ${path}`);
+  refuseIfProtected(path, protectedPaths);
+  const args = ["apply", "--whitespace=nowarn"];
+  if (target === "index") args.push("--cached");
+  if (reverse) args.push("-R");
+  const res = await deps.exec(deps.gitPath, ["-c", "core.quotePath=false", "-c", "core.pager=cat", ...args, "-"], {
+    cwd: deps.repoDir,
+    env: silentEnv(false),
+    stdin: patch
+  });
+  if (res.code !== 0) {
+    throw fail(
+      "GIT_FAILED",
+      "git apply failed; the diff this patch came from is probably out of date. Refresh the diff and try again.",
+      res
+    );
+  }
+  return {
+    ...await collectStatusFields(deps),
+    appliedPath: path,
+    appliedTarget: target,
+    appliedReverse: String(reverse)
+  };
+}
+async function actionExcludeAdd(req, deps) {
+  const path = pathArg(req);
+  const rel = await out(deps, ["rev-parse", "--git-path", "info/exclude"]);
+  if (rel === "") throw fail("GIT_FAILED", "Could not find the exclude file.");
+  const file = deps.resolve(deps.repoDir, rel);
+  const current = await deps.readText(file) ?? "";
+  if (!current.split(/\r?\n/).includes(`/${path}`)) {
+    const base = current === "" || current.endsWith("\n") ? current : current + "\n";
+    if (!await deps.writeText(file, `${base}/${path}
+`)) throw fail("GIT_FAILED", "Could not write the exclude file.");
+  }
   return collectStatusFields(deps);
 }
 function validRelPath(p) {
@@ -3333,7 +3742,7 @@ async function gitNet(deps, args, timeoutSeconds) {
   const login = await deps.login();
   return deps.exec(
     deps.gitPath,
-    ["-c", "core.quotePath=false", "-c", "core.pager=cat", ...helperArgs(login), ...args],
+    ["-c", "core.quotePath=false", "-c", "core.pager=cat", ...NO_ASKPASS_ARGS, ...helperArgs(login), ...args],
     { cwd: deps.repoDir, env: silentEnv(false), timeoutMs: Math.max(1, timeoutSeconds) * 1e3 }
   );
 }
@@ -3493,6 +3902,7 @@ function gitCandidates(os, env = {}, override = "") {
       if (pf) add(`${pf}\\Git\\cmd\\git.exe`);
     }
     if (env.localAppData) add(`${env.localAppData}\\Programs\\Git\\cmd\\git.exe`);
+    if (env.home) add(`${env.home}\\scoop\\shims\\git.exe`);
   }
   return out2;
 }
@@ -3516,19 +3926,39 @@ async function locateGit(exec, os, candidates) {
 }
 
 // src/desktop/desktopBridge.ts
+function nodeParts() {
+  const req = nodeRequire();
+  const exec = nodeExec();
+  if (req === null || exec === null) return null;
+  try {
+    return {
+      exec,
+      fs: req("fs"),
+      path: req("path"),
+      env: req("process").env
+    };
+  } catch {
+    return null;
+  }
+}
+function vaultOffset(path, repoDir, vaultDir) {
+  const rel = path.relative(path.resolve(repoDir), path.resolve(vaultDir));
+  if (rel === "" || rel === ".." || rel.startsWith(".." + path.sep) || path.isAbsolute(rel)) return "";
+  return rel.split(path.sep).join("/");
+}
 var DesktopBridge = class {
-  constructor(os, vaultDir, gitOverride, exec = nodeExec()) {
+  constructor(os, vaultDir, gitOverride, node = nodeParts()) {
     this.os = os;
     this.vaultDir = vaultDir;
     this.gitOverride = gitOverride;
-    this.exec = exec;
+    this.node = node;
     this.facts = null;
     this.finding = null;
     this.probing = null;
   }
   /** False where no process can be started at all (no Node in this app). */
   get available() {
-    return this.exec !== null && nodeRequire() !== null;
+    return this.node !== null;
   }
   forget() {
     this.facts = null;
@@ -3550,49 +3980,61 @@ var DesktopBridge = class {
     return this.facts;
   }
   env() {
-    const req = nodeRequire();
-    let env = {};
-    try {
-      if (req) env = req("process").env;
-    } catch {
-    }
+    const env = this.node?.env ?? {};
     return {
+      // Windows spells it `Path`, and Node keeps the spelling it was given.
       path: env["PATH"] ?? env["Path"],
       home: env["HOME"] ?? env["USERPROFILE"],
       localAppData: env["LOCALAPPDATA"],
-      programFiles: env["ProgramFiles"],
+      programFiles: env["ProgramFiles"] ?? env["PROGRAMFILES"],
       programFilesX86: env["ProgramFiles(x86)"]
     };
   }
   async find() {
-    const none = { git: null, repoDir: "", vaultInRepo: "", loginTried: null, login: null };
-    if (this.exec === null) return none;
-    const git2 = await locateGit(this.exec, this.os, gitCandidates(this.os, this.env(), this.gitOverride()));
+    const none = {
+      git: null,
+      repoDir: "",
+      vaultInRepo: "",
+      repoProblem: "",
+      loginTried: null,
+      login: null
+    };
+    const node = this.node;
+    if (node === null) return none;
+    const git2 = await locateGit(node.exec, this.os, gitCandidates(this.os, this.env(), this.gitOverride()));
     if (git2 === null) return none;
-    const top = await this.exec(git2.path, ["rev-parse", "--show-toplevel"], { cwd: this.vaultDir });
-    if (top.code !== 0) return { ...none, git: git2 };
-    const path = nodeRequire()("path");
-    const repoDir = path.resolve(stripTrailingNewlines(top.stdout));
-    const rel = path.relative(repoDir, path.resolve(this.vaultDir));
-    const vaultInRepo = rel === "" || rel.startsWith("..") ? "" : rel.split(path.sep).join("/");
-    return { git: git2, repoDir, vaultInRepo, loginTried: null, login: null };
+    const top = await node.exec(git2.path, ["rev-parse", "--show-toplevel"], { cwd: this.vaultDir });
+    if (top.code !== 0) {
+      const said = redact(stripTrailingNewlines(top.stderr));
+      return { ...none, git: git2, repoProblem: /dubious ownership/i.test(said) ? said : "" };
+    }
+    const repoDir = node.path.resolve(stripTrailingNewlines(top.stdout));
+    return {
+      git: git2,
+      repoDir,
+      vaultInRepo: vaultOffset(node.path, repoDir, this.vaultDir),
+      repoProblem: "",
+      loginTried: null,
+      login: null
+    };
   }
   /** The login for a network command: asked once, then remembered, including "none". */
   async login() {
     const facts = await this.discover();
+    const node = this.node;
     if (facts.loginTried !== null) return facts.login;
-    if (this.exec === null || facts.git === null || facts.repoDir === "") return null;
+    if (node === null || facts.git === null || facts.repoDir === "") return null;
+    const gitPath = facts.git.path;
     this.probing ??= (async () => {
-      const fs = nodeRequire()("fs");
       const exists = async (p) => {
         try {
-          return (await fs.promises.stat(p)).isFile();
+          return (await node.fs.promises.stat(p)).isFile();
         } catch {
           return false;
         }
       };
       const candidates = await loginCandidates(this.os, exists, this.env().home ?? "");
-      const outcome = await probeLogin(this.exec, facts.git.path, facts.repoDir, candidates);
+      const outcome = await probeLogin(node.exec, gitPath, facts.repoDir, candidates);
       facts.loginTried = outcome.tried;
       facts.login = outcome.source;
       return outcome.source;
@@ -3605,8 +4047,8 @@ var DesktopBridge = class {
   }
   async run(req) {
     const facts = await this.discover();
-    const req_ = nodeRequire();
-    if (this.exec === null || req_ === null || facts.git === null) {
+    const node = this.node;
+    if (node === null || facts.git === null) {
       return {
         protocolVersion: req.protocolVersion,
         id: req.id,
@@ -3616,35 +4058,49 @@ var DesktopBridge = class {
         data: {},
         error: {
           code: "GIT_MISSING",
-          message: "No git was found on this computer. Install git (on a Mac: the Xcode command line tools, or Homebrew), or set the path to it in this plugin's settings."
+          message: this.os === "win32" ? "No git was found on this computer. Install Git for Windows, or set the path to git.exe in this plugin's settings." : "No git was found on this computer. Install git (on a Mac: the Xcode command line tools, or Homebrew), or set the path to it in this plugin's settings."
         }
       };
     }
-    const fs = req_("fs");
-    const path = req_("path");
     const deps = {
-      exec: this.exec,
+      exec: node.exec,
       gitPath: facts.git.path,
       repoDir: facts.repoDir,
       vaultInRepo: facts.vaultInRepo,
+      repoProblem: facts.repoProblem,
       login: () => this.login(),
       loginKnown: () => facts.loginTried === null ? null : facts.login !== null,
       readText: async (p) => {
         try {
-          return await fs.promises.readFile(p, "utf8");
+          return await node.fs.promises.readFile(p, "utf8");
         } catch {
           return null;
         }
       },
       kindOf: async (p) => {
         try {
-          const st = await fs.promises.stat(p);
+          const st = await node.fs.promises.stat(p);
           return st.isDirectory() ? "dir" : st.isFile() ? "file" : "none";
         } catch {
           return "none";
         }
       },
-      resolve: (base, p) => path.resolve(base, p),
+      removeFile: async (p) => {
+        try {
+          await node.fs.promises.rm(p, { force: true });
+        } catch {
+        }
+      },
+      writeText: async (p, content) => {
+        try {
+          await node.fs.promises.mkdir(node.path.dirname(p), { recursive: true });
+          await node.fs.promises.writeFile(p, content, "utf8");
+          return true;
+        } catch {
+          return false;
+        }
+      },
+      resolve: (base, p) => node.path.resolve(base, p),
       now: () => /* @__PURE__ */ new Date()
     };
     return runDirect(req, deps);
@@ -8909,8 +9365,7 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
    * panel, so the two can never drift apart.
    */
   buildGitMenu(menu, path, known, kind = "file") {
-    if (!import_obsidian17.Platform.isAndroidApp) return;
-    if (!this.deviceSettings.enabledOnThisDevice) return;
+    if (!this.menusAvailable()) return;
     const v = validateRepoRelativePath(path);
     if (!v.ok) return;
     const p = v.normalized;
@@ -8945,21 +9400,49 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
       (f) => base === "" || f === base || f.startsWith(base + "/")
     );
   }
+  /**
+   * Whether the Git menus are offered at all. On Android that follows the
+   * device's master switch; a desktop has no such switch and offers them
+   * whenever it can start git.
+   */
+  menusAvailable() {
+    return this.bridgeKind !== "none" && this.deviceSettings.enabledOnThisDevice;
+  }
+  /** How requests leave this device, in the few words the panel and the status window show. */
+  bridgeLabel(long) {
+    if (this.bridgeKind === "direct") {
+      return this.deviceSettings.enabledOnThisDevice ? "git on this computer" : "switched off";
+    }
+    if (!this.deviceSettings.termuxIntegrationEnabled) return "disabled";
+    return long ? "enabled (companion app)" : "companion app";
+  }
+  /**
+   * Whether a request can leave this device at all. The master switch is off
+   * on every new device and on every new computer, and nothing automatic
+   * runs until its user switches it on. Android needs its pairing as well.
+   */
+  bridgeReady() {
+    const s = this.deviceSettings;
+    if (this.bridgeKind === "direct") return s.enabledOnThisDevice;
+    if (this.bridgeKind !== "companion") return false;
+    return s.enabledOnThisDevice && s.termuxIntegrationEnabled && s.authToken !== "";
+  }
   /** Turn the shared menu description into real Obsidian menu items. */
   addMenuEntries(menu, scope) {
+    const desktop = this.bridgeKind === "direct";
     const single2 = scope.kind === "file";
     const path = scope.kind === "group" ? "" : scope.path;
     const targets = () => scope.kind === "folder" || scope.kind === "group" ? this.pathsUnder(path, scope.group) : [path];
     const entries = buildMenuEntries(scope, {
-      menuGitignore: this.deviceSettings.menuGitignore,
-      menuSparse: this.deviceSettings.menuSparse,
-      menuExclude: this.deviceSettings.menuExclude,
+      menuGitignore: !desktop && this.deviceSettings.menuGitignore,
+      menuSparse: !desktop && this.deviceSettings.menuSparse,
+      menuExclude: !desktop && this.deviceSettings.menuExclude,
       ignored: single2 && this.isGitignored(path),
       sparseExcluded: single2 && this.isSparseExcluded(path),
       excluded: single2 && this.isExcluded(path),
       // The entry is only honest when the runner can serve it; 0 (never heard
       // from a runner) also stays silent rather than offering a refusal.
-      untrack: this.lastRunnerVersion >= 14,
+      untrack: !desktop && this.lastRunnerVersion >= 14,
       remoteMappable: scope.kind === "file-at-commit" && remoteFileUrl(this.lastRemoteUrl, scope.path, scope.hash) !== null,
       absolutePathAvailable: this.absolutePathOf(".") !== null
     });
@@ -9222,7 +9705,7 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
   /** Refresh stale status when the panel regains focus. Apply a minimum interval when periodic refresh is disabled to avoid waking Termux on every tab switch. */
   async refreshStatusIfStale() {
     const s = this.deviceSettings;
-    if (!s.enabledOnThisDevice || !s.termuxIntegrationEnabled || !s.authToken) return;
+    if (!this.bridgeReady()) return;
     if (this.lock.active || this.runningAction !== null) return;
     if (!this.lastStatus) return;
     const configured = Math.floor(s.statusRefreshSeconds);
@@ -9233,7 +9716,7 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
   }
   async maybeAutoStatus() {
     const s = this.deviceSettings;
-    if (!s.enabledOnThisDevice || !s.termuxIntegrationEnabled || !s.authToken) return;
+    if (!this.bridgeReady()) return;
     if (document.visibilityState === "hidden") return;
     if (this.lock.active || this.runningAction !== null) return;
     if (this.app.workspace.getLeavesOfType(NGB_STATUS_VIEW).length === 0) return;
@@ -9276,7 +9759,7 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
   }
   async maybeAutoSync(reason) {
     const s = this.deviceSettings;
-    if (!s.enabledOnThisDevice || !s.termuxIntegrationEnabled || !s.authToken) return;
+    if (!this.bridgeReady()) return;
     if (this.lock.active) return;
     const minGap = s.minAutoSyncIntervalMinutes * 6e4;
     if (Date.now() - this.lastAutoSyncMs < minGap) return;
@@ -9305,7 +9788,7 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
    */
   async queueSyncAndForget(moment = "hide") {
     const s = this.deviceSettings;
-    if (!s.enabledOnThisDevice || !s.termuxIntegrationEnabled || !s.authToken) return;
+    if (!this.bridgeReady()) return;
     if (this.lock.active) return;
     const minGap = s.minAutoSyncIntervalMinutes * 6e4;
     if (Date.now() - this.lastAutoSyncMs < minGap) return;
@@ -11043,8 +11526,12 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
     }
     if (this.bridgeKind === "none") {
       new import_obsidian17.Notice(
-        "Native Git Bridge works on Android, and on macOS for the repository's state and syncing. On this computer, use git directly or the obsidian-git plugin."
+        "Native Git Bridge works on Android, and on macOS and Windows for the repository's state and syncing. On this computer, use git directly or the obsidian-git plugin."
       );
+      return null;
+    }
+    if (this.bridgeKind === "direct" && !s.enabledOnThisDevice) {
+      new import_obsidian17.Notice("Native Git Bridge is switched off on this computer. Switch it on in its settings.");
       return null;
     }
     if (this.bridgeKind === "companion") {
@@ -11276,16 +11763,17 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
     const kind = bridgeKindFor({
       isAndroidApp: import_obsidian17.Platform.isAndroidApp,
       isDesktopApp: import_obsidian17.Platform.isDesktopApp,
-      isMacOS: import_obsidian17.Platform.isMacOS
+      isMacOS: import_obsidian17.Platform.isMacOS,
+      isWin: import_obsidian17.Platform.isWin
     });
     if (kind !== "direct") return kind;
     return this.desktop !== null ? "direct" : "none";
   }
   setUpBridgeKind() {
-    if (!import_obsidian17.Platform.isDesktopApp || !import_obsidian17.Platform.isMacOS) return;
+    if (!import_obsidian17.Platform.isDesktopApp || !(import_obsidian17.Platform.isMacOS || import_obsidian17.Platform.isWin)) return;
     const adapter = this.app.vault.adapter;
     const vaultDir = typeof adapter.getBasePath === "function" ? adapter.getBasePath() : "";
-    const desktop = new DesktopBridge("darwin", vaultDir, () => this.store.getValue(DESKTOP_GIT_PATH_KEY) ?? "");
+    const desktop = new DesktopBridge(import_obsidian17.Platform.isWin ? "win32" : "darwin", vaultDir, () => this.store.getValue(DESKTOP_GIT_PATH_KEY) ?? "");
     if (vaultDir !== "" && desktop.available) this.desktop = desktop;
   }
   makeTransport() {
@@ -11497,7 +11985,7 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
       sparse: this.lastStatus?.sparse,
       lastCommit: this.lastStatus?.lastCommit,
       lastSyncAt: this.store.getValue(LAST_SYNC_KEY) ?? void 0,
-      bridgeAvailable: this.deviceSettings.termuxIntegrationEnabled ? "enabled (companion app)" : "disabled",
+      bridgeAvailable: this.bridgeLabel(true),
       activeOperation: this.lock.active ? this.lock.active.action : void 0,
       fetchedAt: this.lastStatus?.fetchedAt
     }).open();
@@ -12784,11 +13272,8 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
    */
   renderStatusFailure(result) {
     const err = result.error;
-    const ownership = looksLikeDubiousOwnership(
-      `${err?.message ?? ""}
-${err?.stderr ?? ""}`,
-      err?.stdout
-    );
+    const ownership = this.bridgeKind === "companion" && looksLikeDubiousOwnership(`${err?.message ?? ""}
+${err?.stderr ?? ""}`, err?.stdout);
     this.statusBar?.set("error");
     new ResultModal(this.app, "Native Git: status failed", [err?.message ?? "Unknown error."], {
       stdout: err?.stdout,
@@ -14831,7 +15316,7 @@ ${(d.fsckMissing ?? "").trim()}` : "still missing: nothing"
       rowsPerGroup: this.deviceSettings.rowsPerGroup,
       lastSyncAt: this.store.getValue(LAST_SYNC_KEY) ?? void 0,
       fetchedAt: this.lastStatus?.fetchedAt,
-      bridge: this.deviceSettings.termuxIntegrationEnabled ? "companion app" : "disabled"
+      bridge: this.bridgeLabel(false)
     };
     for (const leaf of leaves) {
       const view = leaf.view;
@@ -15309,8 +15794,7 @@ ${(d.fsckMissing ?? "").trim()}` : "still missing: nothing"
    * paths it will touch before doing anything.
    */
   buildGroupMenu(menu, group) {
-    if (!import_obsidian17.Platform.isAndroidApp) return;
-    if (!this.deviceSettings.enabledOnThisDevice) return;
+    if (!this.menusAvailable()) return;
     this.addMenuEntries(menu, { kind: "group", group, count: this.groupPaths(group).length });
   }
   /** Paths currently listed in a panel group (as the panel last saw them). */
@@ -15583,7 +16067,7 @@ ${(d.fsckMissing ?? "").trim()}` : "still missing: nothing"
     report.pluginSide["Active operation"] = this.lock.active ? `${this.lock.active.action} (${this.lock.active.id})` : "none";
     if (this.bridgeKind === "none")
       report.problems.push(
-        "No way to reach git from here: the bridge exists on Android (companion app + Termux) and on macOS (git started directly), so all operations are disabled on this device."
+        "No way to reach git from here: the bridge exists on Android (companion app + Termux) and on macOS and Windows (git started directly), so all operations are disabled on this device."
       );
     if (this.bridgeKind === "direct" && this.desktop !== null) {
       const facts = await this.desktop.discover();

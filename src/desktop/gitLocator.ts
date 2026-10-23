@@ -63,6 +63,10 @@ export function gitCandidates(os: DesktopOs, env: LocatorEnv = {}, override = ""
       if (pf) add(`${pf}\\Git\\cmd\\git.exe`);
     }
     if (env.localAppData) add(`${env.localAppData}\\Programs\\Git\\cmd\\git.exe`);
+    // Scoop keeps one stable path whatever version is installed. Git clients
+    // on Windows keep their own git under a folder named after its version,
+    // which cannot be listed here; the settings field is for those.
+    if (env.home) add(`${env.home}\\scoop\\shims\\git.exe`);
   }
   return out;
 }

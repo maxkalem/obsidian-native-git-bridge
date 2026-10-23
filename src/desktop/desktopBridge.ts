@@ -1,3 +1,4 @@
+import { redact } from "../ops/OperationLog";
 import type { BridgeRequest, BridgeResult } from "../types";
 import { runDirect, type DirectDeps } from "./directBackend";
 import { nodeExec, nodeRequire, stripTrailingNewlines, type Exec } from "./gitExec";
@@ -12,22 +13,64 @@ export interface DesktopFacts {
   git: FoundGit | null;
   repoDir: string;
   vaultInRepo: string;
+  /** git's own words when it refused the folder (dubious ownership); empty otherwise. */
+  repoProblem: string;
   /** Null until a network command has asked. */
   loginTried: string[] | null;
   login: LoginSource | null;
 }
 
-interface NodeFs {
+export interface NodeFs {
   promises: {
-    readFile(path: string, encoding: string): Promise<string>;
+    readFile(path: string, encoding: "utf8"): Promise<string>;
     stat(path: string): Promise<{ isFile(): boolean; isDirectory(): boolean }>;
+    rm(path: string, options: { force: boolean }): Promise<void>;
+    writeFile(path: string, content: string, encoding: "utf8"): Promise<void>;
+    mkdir(path: string, options: { recursive: boolean }): Promise<unknown>;
   };
 }
 
-interface NodePath {
+export interface NodePath {
   resolve(...parts: string[]): string;
   relative(from: string, to: string): string;
+  dirname(p: string): string;
+  isAbsolute(p: string): boolean;
   sep: string;
+}
+
+/** The pieces of Node this class uses. Passed in by the tests; found at run time otherwise. */
+export interface NodeParts {
+  exec: Exec;
+  fs: NodeFs;
+  path: NodePath;
+  env: Record<string, string | undefined>;
+}
+
+/** Node as this process has it, or null where there is none (the mobile app). */
+export function nodeParts(): NodeParts | null {
+  const req = nodeRequire();
+  const exec = nodeExec();
+  if (req === null || exec === null) return null;
+  try {
+    return {
+      exec,
+      fs: req("fs") as NodeFs,
+      path: req("path") as NodePath,
+      env: (req("process") as { env: Record<string, string | undefined> }).env,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Use slash-separated paths below the repository root. An empty offset
+ * represents coincident roots.
+ */
+export function vaultOffset(path: NodePath, repoDir: string, vaultDir: string): string {
+  const rel = path.relative(path.resolve(repoDir), path.resolve(vaultDir));
+  if (rel === "" || rel === ".." || rel.startsWith(".." + path.sep) || path.isAbsolute(rel)) return "";
+  return rel.split(path.sep).join("/");
 }
 
 export class DesktopBridge {
@@ -40,12 +83,12 @@ export class DesktopBridge {
     private readonly vaultDir: string,
     /** The user's own git path from the device settings, or "". */
     private readonly gitOverride: () => string,
-    private readonly exec: Exec | null = nodeExec()
+    private readonly node: NodeParts | null = nodeParts()
   ) {}
 
   /** False where no process can be started at all (no Node in this app). */
   get available(): boolean {
-    return this.exec !== null && nodeRequire() !== null;
+    return this.node !== null;
   }
 
   forget(): void {
@@ -71,54 +114,68 @@ export class DesktopBridge {
   }
 
   private env(): LocatorEnv {
-    const req = nodeRequire();
-    let env: Record<string, string | undefined> = {};
-    try {
-      if (req) env = (req("process") as { env: Record<string, string | undefined> }).env;
-    } catch {
-      /* no environment to read */
-    }
+    const env = this.node?.env ?? {};
     return {
+      // Windows spells it `Path`, and Node keeps the spelling it was given.
       path: env["PATH"] ?? env["Path"],
       home: env["HOME"] ?? env["USERPROFILE"],
       localAppData: env["LOCALAPPDATA"],
-      programFiles: env["ProgramFiles"],
+      programFiles: env["ProgramFiles"] ?? env["PROGRAMFILES"],
       programFilesX86: env["ProgramFiles(x86)"],
     };
   }
 
   private async find(): Promise<DesktopFacts> {
-    const none: DesktopFacts = { git: null, repoDir: "", vaultInRepo: "", loginTried: null, login: null };
-    if (this.exec === null) return none;
-    const git = await locateGit(this.exec, this.os, gitCandidates(this.os, this.env(), this.gitOverride()));
+    const none: DesktopFacts = {
+      git: null,
+      repoDir: "",
+      vaultInRepo: "",
+      repoProblem: "",
+      loginTried: null,
+      login: null,
+    };
+    const node = this.node;
+    if (node === null) return none;
+    const git = await locateGit(node.exec, this.os, gitCandidates(this.os, this.env(), this.gitOverride()));
     if (git === null) return none;
-    const top = await this.exec(git.path, ["rev-parse", "--show-toplevel"], { cwd: this.vaultDir });
-    if (top.code !== 0) return { ...none, git };
-    const path = nodeRequire()!("path") as NodePath;
-    const repoDir = path.resolve(stripTrailingNewlines(top.stdout));
-    const rel = path.relative(repoDir, path.resolve(this.vaultDir));
-    // A vault that is not below the repository it reported cannot happen;
-    // if it somehow does, treating the two as one folder is the safe reading.
-    const vaultInRepo = rel === "" || rel.startsWith("..") ? "" : rel.split(path.sep).join("/");
-    return { git, repoDir, vaultInRepo, loginTried: null, login: null };
+    const top = await node.exec(git.path, ["rev-parse", "--show-toplevel"], { cwd: this.vaultDir });
+    if (top.code !== 0) {
+      // "Not a repository" is the ordinary answer and needs no quoting.
+      // Dubious ownership is the one refusal the user can act on, and git's
+      // message carries the exact command for it.
+      const said = redact(stripTrailingNewlines(top.stderr));
+      return { ...none, git, repoProblem: /dubious ownership/i.test(said) ? said : "" };
+    }
+    // git prints the top folder with forward slashes on every platform;
+    // `resolve` turns it into this platform's form.
+    const repoDir = node.path.resolve(stripTrailingNewlines(top.stdout));
+    return {
+      git,
+      repoDir,
+      vaultInRepo: vaultOffset(node.path, repoDir, this.vaultDir),
+      repoProblem: "",
+      loginTried: null,
+      login: null,
+    };
   }
 
   /** The login for a network command: asked once, then remembered, including "none". */
   private async login(): Promise<LoginSource | null> {
     const facts = await this.discover();
+    const node = this.node;
     if (facts.loginTried !== null) return facts.login;
-    if (this.exec === null || facts.git === null || facts.repoDir === "") return null;
+    if (node === null || facts.git === null || facts.repoDir === "") return null;
+    const gitPath = facts.git.path;
     this.probing ??= (async () => {
-      const fs = nodeRequire()!("fs") as NodeFs;
       const exists = async (p: string): Promise<boolean> => {
         try {
-          return (await fs.promises.stat(p)).isFile();
+          return (await node.fs.promises.stat(p)).isFile();
         } catch {
           return false;
         }
       };
       const candidates = await loginCandidates(this.os, exists, this.env().home ?? "");
-      const outcome = await probeLogin(this.exec!, facts.git!.path, facts.repoDir, candidates);
+      const outcome = await probeLogin(node.exec, gitPath, facts.repoDir, candidates);
       facts.loginTried = outcome.tried;
       facts.login = outcome.source;
       return outcome.source;
@@ -132,8 +189,8 @@ export class DesktopBridge {
 
   async run(req: BridgeRequest): Promise<BridgeResult> {
     const facts = await this.discover();
-    const req_ = nodeRequire();
-    if (this.exec === null || req_ === null || facts.git === null) {
+    const node = this.node;
+    if (node === null || facts.git === null) {
       return {
         protocolVersion: req.protocolVersion,
         id: req.id,
@@ -144,36 +201,53 @@ export class DesktopBridge {
         error: {
           code: "GIT_MISSING",
           message:
-            "No git was found on this computer. Install git (on a Mac: the Xcode command line tools, or Homebrew), " +
-            "or set the path to it in this plugin's settings.",
+            this.os === "win32"
+              ? "No git was found on this computer. Install Git for Windows, or set the path to git.exe in this plugin's settings."
+              : "No git was found on this computer. Install git (on a Mac: the Xcode command line tools, or Homebrew), " +
+                "or set the path to it in this plugin's settings.",
         },
       };
     }
-    const fs = req_("fs") as NodeFs;
-    const path = req_("path") as NodePath;
     const deps: DirectDeps = {
-      exec: this.exec,
+      exec: node.exec,
       gitPath: facts.git.path,
       repoDir: facts.repoDir,
       vaultInRepo: facts.vaultInRepo,
+      repoProblem: facts.repoProblem,
       login: () => this.login(),
       loginKnown: () => (facts.loginTried === null ? null : facts.login !== null),
       readText: async (p) => {
         try {
-          return await fs.promises.readFile(p, "utf8");
+          return await node.fs.promises.readFile(p, "utf8");
         } catch {
           return null;
         }
       },
       kindOf: async (p) => {
         try {
-          const st = await fs.promises.stat(p);
+          const st = await node.fs.promises.stat(p);
           return st.isDirectory() ? "dir" : st.isFile() ? "file" : "none";
         } catch {
           return "none";
         }
       },
-      resolve: (base, p) => path.resolve(base, p),
+      removeFile: async (p) => {
+        try {
+          await node.fs.promises.rm(p, { force: true });
+        } catch {
+          /* the status that follows shows whether it is still there */
+        }
+      },
+      writeText: async (p, content) => {
+        try {
+          await node.fs.promises.mkdir(node.path.dirname(p), { recursive: true });
+          await node.fs.promises.writeFile(p, content, "utf8");
+          return true;
+        } catch {
+          return false;
+        }
+      },
+      resolve: (base, p) => node.path.resolve(base, p),
       now: () => new Date(),
     };
     return runDirect(req, deps);

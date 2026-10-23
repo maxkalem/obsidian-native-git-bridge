@@ -32,14 +32,15 @@ export interface PlatformFacts {
   isAndroidApp: boolean;
   isDesktopApp: boolean;
   isMacOS: boolean;
+  isWin: boolean;
 }
 
 export function bridgeKindFor(p: PlatformFacts): BridgeKind {
   if (p.isAndroidApp) return "companion";
-  // macOS only, on purpose. The direct backend is the same code on Linux and
-  // Windows, but nobody has watched it run there, and a platform is switched
-  // on when it has been checked, not when it compiles.
-  if (p.isDesktopApp && p.isMacOS) return "direct";
+  // macOS and Windows. The direct backend is the same code on Linux, but
+  // nobody has watched it run there, and a platform is switched on when it
+  // has been checked, not when it compiles.
+  if (p.isDesktopApp && (p.isMacOS || p.isWin)) return "direct";
   return "none";
 }
 

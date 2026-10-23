@@ -182,9 +182,9 @@ export class NativeGitBridgeSettingTab extends PluginSettingTab {
           cls: "ngb-settings-note",
           text:
             "On this computer the plugin starts the git that is already installed and uses a login that already " +
-            "exists. It stores no password and no token. It shows the repository's state and fetches, pulls, " +
-            "commits, pushes and syncs; staging single files, history, conflict resolution and repair work on " +
-            "Android only.",
+            "exists. It stores no password and no token. Status, sync, staging, discarding, history, diffs with " +
+            "their per-block buttons and conflict resolution work here; the ignore and sparse rules, setting up " +
+            "a repository and repair work on Android only.",
         });
         const found = el.createEl("p", { cls: "ngb-settings-note", text: "Looking for git…" });
         const desktop = this.plugin.desktop;
@@ -193,7 +193,11 @@ export class NativeGitBridgeSettingTab extends PluginSettingTab {
           const facts = await desktop.discover();
           const lines = [
             facts.git ? `Git: ${facts.git.path} (version ${facts.git.version})` : "Git: not found.",
-            facts.repoDir ? `Repository: ${facts.repoDir}` : "Repository: this vault is not inside one.",
+            facts.repoDir
+              ? `Repository: ${facts.repoDir}`
+              : facts.repoProblem
+                ? `Repository: git refuses this folder. ${facts.repoProblem}`
+                : "Repository: this vault is not inside one.",
             facts.loginTried === null
               ? "Login: not asked yet. The first fetch finds out."
               : facts.login
@@ -209,7 +213,7 @@ export class NativeGitBridgeSettingTab extends PluginSettingTab {
         const row = el.createDiv({ cls: "ngb-settings-note" });
         row.createEl("label", { text: "Path to git, if it was not found: " });
         const input = row.createEl("input", { type: "text" });
-        input.placeholder = "/opt/homebrew/bin/git";
+        input.placeholder = Platform.isWin ? "C:\\Program Files\\Git\\cmd\\git.exe" : "/opt/homebrew/bin/git";
         input.value = this.plugin.store.getValue(DESKTOP_GIT_PATH_KEY) ?? "";
         const again = row.createEl("button", { text: "Look again" });
         again.addEventListener("click", () => {
@@ -219,6 +223,13 @@ export class NativeGitBridgeSettingTab extends PluginSettingTab {
           void show();
         });
       }),
+      {
+        name: "Enable on this computer",
+        desc:
+          "Master switch, off on every new computer. While it is off the plugin starts nothing: no git, no " +
+          "automatic sync. If another Git plugin already syncs this vault, switch one of the two off.",
+        control: { type: "toggle", key: "device.enabledOnThisDevice" },
+      },
       ...this.remoteItems(),
     ];
   }

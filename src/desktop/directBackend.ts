@@ -3,7 +3,7 @@ import { redactRemoteUrl } from "../git/remoteUrl";
 import { redact } from "../ops/OperationLog";
 import type { BridgeErrorInfo, BridgeRequest, BridgeResult } from "../types";
 import { stripTrailingNewlines, type Exec, type ExecResult } from "./gitExec";
-import { helperArgs, silentEnv, type LoginSource } from "./loginProbe";
+import { helperArgs, NO_ASKPASS_ARGS, silentEnv, type LoginSource } from "./loginProbe";
 
 /**
  * Desktop runs Git directly. Keep responses and protected-path checks
@@ -18,6 +18,22 @@ export const DIRECT_ACTIONS: ReadonlySet<string> = new Set([
   "push",
   "sync",
   "push-check",
+  "abort-merge",
+  "stage-file",
+  "unstage-file",
+  "stage-all",
+  "unstage-all",
+  "file-log",
+  "repo-log",
+  "show-file-at-commit",
+  "diff-file",
+  "restore-file",
+  "resolve-conflict",
+  "discard-file",
+  "discard-all",
+  "reset-all",
+  "apply-patch",
+  "exclude-add",
 ]);
 
 export interface DirectDeps {
@@ -29,10 +45,19 @@ export interface DirectDeps {
   vaultInRepo: string;
   /** The login source to run network commands with; null leaves git to its configuration. */
   login: () => Promise<LoginSource | null>;
+  /**
+   * Why there is no repository to work in, when git gave a reason worth
+   * repeating: its own words, already without secrets. Empty otherwise.
+   */
+  repoProblem?: string;
   /** Whether a login is known to work: true, false, or null for "not asked yet". */
   loginKnown: () => boolean | null;
   readText: (absolutePath: string) => Promise<string | null>;
   kindOf: (absolutePath: string) => Promise<"file" | "dir" | "none">;
+  /** Delete one file; a file that is not there is not an error. */
+  removeFile: (absolutePath: string) => Promise<void>;
+  /** Write a whole text file, creating its folder when it is not there. False when that failed. */
+  writeText: (absolutePath: string, content: string) => Promise<boolean>;
   /** Resolve a path git printed (relative to the repository, or absolute) to an absolute one. */
   resolve: (base: string, p: string) => string;
   now: () => Date;
@@ -121,9 +146,37 @@ export async function runDirect(req: BridgeRequest, deps: DirectDeps): Promise<B
       ok: false,
       exitCode: err.exitCode,
       finishedAt: deps.now().toISOString(),
-      data: err.data,
+      data: await withStatusAfterFailure(req, deps, err),
       error: err.info,
     };
+  }
+}
+
+/** Actions that change nothing, so a failure of theirs leaves the panel's picture true. */
+const READ_ONLY_ACTIONS: ReadonlySet<string> = new Set([
+  "ping",
+  "status",
+  "file-log",
+  "repo-log",
+  "show-file-at-commit",
+  "diff-file",
+  "push-check",
+]);
+
+/**
+ * Refresh status after failures too. A failed pull can leave conflicts or a
+ * failed commit can leave staged files.
+ */
+async function withStatusAfterFailure(
+  req: BridgeRequest,
+  deps: DirectDeps,
+  err: ActionError
+): Promise<Record<string, string>> {
+  if (deps.repoDir === "" || READ_ONLY_ACTIONS.has(req.action) || !DIRECT_ACTIONS.has(req.action)) return err.data;
+  try {
+    return { ...err.data, ...(await collectStatusFields(deps)) };
+  } catch {
+    return err.data;
   }
 }
 
@@ -131,13 +184,27 @@ async function dispatch(req: BridgeRequest, deps: DirectDeps): Promise<Record<st
   if (!DIRECT_ACTIONS.has(req.action)) {
     throw fail(
       "UNSUPPORTED",
-      `'${req.action}' is not available on this computer yet. It works on Android; on a desktop this plugin can so far show the repository's state and fetch, pull, commit, push and sync.`
+      `'${req.action}' is not available on this computer yet. It works on Android; on a desktop this plugin serves the repository's state, fetch, pull, commit, push, sync, staging, discarding, history, diffs and conflict resolution.`
     );
   }
   if (req.action === "ping") {
     return { pong: "pong", runnerVersion: String(RUNNER_SHIPPED_VERSION), profileId: "" };
   }
   if (deps.repoDir === "") {
+    const why = deps.repoProblem ?? "";
+    if (/dubious ownership/i.test(why)) {
+      // Windows mostly: a folder created by another account, an elevated
+      // prompt or a different installer. git names the fix itself, and the
+      // user has to be the one to run it: it changes their global settings.
+      throw new ActionError({
+        code: "REPO_MISSING",
+        message:
+          "git refuses this repository because its folder belongs to another account on this computer. " +
+          "Run the command git prints below once in a terminal, then refresh.",
+        stdout: "",
+        stderr: why,
+      });
+    }
     throw fail("REPO_MISSING", "This vault is not inside a Git repository.");
   }
   if (req.action === "fetch") {
@@ -151,6 +218,465 @@ async function dispatch(req: BridgeRequest, deps: DirectDeps): Promise<Record<st
   if (req.action === "push") return actionPush(req, deps);
   if (req.action === "sync") return actionSync(req, deps);
   if (req.action === "push-check") return actionPushCheck(deps);
+  if (req.action === "abort-merge") {
+    if (!(await mergeInProgress(deps))) throw fail("BAD_REQUEST", "No merge in progress; nothing to abort.");
+    const res = await git(deps, ["merge", "--abort"]);
+    if (res.code !== 0) throw fail("GIT_FAILED", "git merge --abort failed.", res);
+    return collectStatusFields(deps);
+  }
+  if (req.action === "stage-file") return actionStageFile(req, deps);
+  if (req.action === "unstage-file") return actionUnstageFile(req, deps);
+  if (req.action === "stage-all") return actionStageAll(req, deps);
+  if (req.action === "unstage-all") return actionUnstageAll(req, deps);
+  if (req.action === "file-log") return actionLog(req, deps, true);
+  if (req.action === "repo-log") return actionLog(req, deps, false);
+  if (req.action === "show-file-at-commit") return actionShowFileAtCommit(req, deps);
+  if (req.action === "diff-file") return actionDiffFile(req, deps);
+  if (req.action === "restore-file") return actionRestoreFile(req, deps);
+  if (req.action === "resolve-conflict") return actionResolveConflict(req, deps);
+  if (req.action === "discard-file") return actionDiscardFile(req, deps);
+  if (req.action === "discard-all") return actionRestoreEverything(req, deps, false);
+  if (req.action === "reset-all") return actionRestoreEverything(req, deps, true);
+  if (req.action === "apply-patch") return actionApplyPatch(req, deps);
+  if (req.action === "exclude-add") return actionExcludeAdd(req, deps);
+  return collectStatusFields(deps);
+}
+
+// ---- staging, history, diffs, conflicts ------------------------------------
+
+/** The runner's `valid_commitish`: HEAD or a hash, with at most one trailing `^`. Nothing else. */
+export function validCommitish(c: string): boolean {
+  return /^(HEAD|[0-9a-fA-F]{4,40})\^?$/.test(c);
+}
+
+function strArg(req: BridgeRequest, name: string, fallback = ""): string {
+  const v = req.args[name];
+  return typeof v === "string" ? v : fallback;
+}
+
+function pathArg(req: BridgeRequest): string {
+  const path = strArg(req, "path");
+  if (!validRelPath(path)) throw fail("BAD_REQUEST", "Invalid file path.");
+  return path;
+}
+
+function isUnder(path: string, base: string): boolean {
+  return path === base || path.startsWith(base + "/");
+}
+
+/** No per-path action may touch a protected sparse path. */
+function refuseIfProtected(path: string, protectedPaths: readonly string[], what = "touch"): void {
+  const hit = protectedPaths.find((p) => isUnder(path, p));
+  if (hit === undefined) return;
+  throw fail(
+    "SAFETY_BLOCKED",
+    what === "touch"
+      ? `Refusing to touch a protected sparse path (${hit}).`
+      : `Refusing to ${what} a protected sparse path (${hit}).`
+  );
+}
+
+/**
+ * Excludes for every protected path that lies below `base`. Staging the
+ * folder "Notes" must not sweep in a protected "Notes/Private".
+ */
+function protectedExcludesUnder(base: string, protectedPaths: readonly string[]): string[] {
+  return protectedPaths.filter((p) => base === "." || p.startsWith(base + "/")).map((p) => `:(exclude)${p}`);
+}
+
+async function actionStageFile(req: BridgeRequest, deps: DirectDeps): Promise<Record<string, string>> {
+  const path = pathArg(req);
+  const mode = strArg(req, "mode", "all");
+  const protectedPaths = protectedPathsOf(req);
+  refuseIfProtected(path, protectedPaths);
+  const excludes = protectedExcludesUnder(path, protectedPaths);
+  if (mode === "all") {
+    const res = await git(deps, ["add", "--", path, ...excludes]);
+    if (res.code !== 0) throw fail("GIT_FAILED", "git add failed.", res);
+  } else if (mode === "update") {
+    // Tracked changes only: a folder row of the Changes group must not pick
+    // up the untracked files below it.
+    const res = await git(deps, ["add", "-u", "--", path, ...excludes]);
+    if (res.code !== 0) throw fail("GIT_FAILED", "git add -u failed.", res);
+  } else {
+    throw fail("BAD_REQUEST", "Invalid stage mode (must be 'all' or 'update').");
+  }
+  return collectStatusFields(deps);
+}
+
+async function actionUnstageFile(req: BridgeRequest, deps: DirectDeps): Promise<Record<string, string>> {
+  const path = pathArg(req);
+  const protectedPaths = protectedPathsOf(req);
+  refuseIfProtected(path, protectedPaths);
+  const spec = [path, ...protectedExcludesUnder(path, protectedPaths)];
+  let res = await git(deps, ["restore", "--staged", "--", ...spec]);
+  if (res.code !== 0) {
+    // A repository without a commit has nothing to restore from.
+    res = await git(deps, ["rm", "--cached", "-q", "--", ...spec]);
+    if (res.code !== 0) throw fail("GIT_FAILED", "git restore --staged failed.", res);
+  }
+  return collectStatusFields(deps);
+}
+
+async function actionStageAll(req: BridgeRequest, deps: DirectDeps): Promise<Record<string, string>> {
+  const protectedPaths = protectedPathsOf(req);
+  await safetyGate(deps, protectedPaths);
+  const res = await stageAllExceptProtected(deps, protectedPaths);
+  if (res.code !== 0) throw fail("GIT_FAILED", "git add failed.", res);
+  await safetyGate(deps, protectedPaths);
+  return collectStatusFields(deps);
+}
+
+async function actionUnstageAll(req: BridgeRequest, deps: DirectDeps): Promise<Record<string, string>> {
+  const spec = [".", ...protectedPathsOf(req).map((p) => `:(exclude)${p}`)];
+  let res = await git(deps, ["restore", "--staged", "--", ...spec]);
+  if (res.code !== 0) {
+    res = await git(deps, ["reset", "-q", "--", ...spec]);
+    if (res.code !== 0) throw fail("GIT_FAILED", "Unstaging failed.", res);
+  }
+  return collectStatusFields(deps);
+}
+
+function boundedInt(v: unknown, fallback: number, min: number, max: number, maxDigits: number): number {
+  const s = typeof v === "number" ? String(v) : typeof v === "string" ? v : "";
+  if (!new RegExp(`^[0-9]{1,${maxDigits}}$`).test(s)) return fallback;
+  return Math.min(max, Math.max(min, Number(s)));
+}
+
+const LOG_FORMAT = "--format=%x1e%H%x1f%cI%x1f%an%x1f%s";
+
+/** `file-log` (one path, renames followed) and `repo-log`, in the record format the history panels parse. */
+async function actionLog(req: BridgeRequest, deps: DirectDeps, forFile: boolean): Promise<Record<string, string>> {
+  const path = forFile ? pathArg(req) : "";
+  const limit = boundedInt(req.args["limit"], 30, 1, 100, 3);
+  const skip = boundedInt(req.args["skip"], 0, 0, 999999, 6);
+  const args = forFile
+    ? ["log", "--follow", "--raw", "--numstat", `--max-count=${limit}`, `--skip=${skip}`, LOG_FORMAT, "--", path]
+    : ["log", "--name-status", "--find-renames", `--max-count=${limit}`, `--skip=${skip}`, LOG_FORMAT];
+  const res = await git(deps, args);
+  if (res.code !== 0) throw fail("GIT_FAILED", "git log failed.", res);
+  const log = stripTrailingNewlines(res.stdout);
+  return forFile
+    ? { log, path, limit: String(limit), skip: String(skip) }
+    : { log, limit: String(limit), skip: String(skip) };
+}
+
+const MAX_SHOW_BYTES = 1048576;
+const MAX_DIFF_BYTES = 102400;
+const FIELD_MAX_BYTES = 4194304;
+
+async function existsAtCommit(deps: DirectDeps, commit: string, path: string): Promise<boolean> {
+  return (await git(deps, ["cat-file", "-e", `${commit}:${path}`])).code === 0;
+}
+
+async function actionShowFileAtCommit(req: BridgeRequest, deps: DirectDeps): Promise<Record<string, string>> {
+  const path = pathArg(req);
+  const commit = strArg(req, "commit");
+  if (!validCommitish(commit)) throw fail("BAD_REQUEST", "Invalid commit reference.");
+  if (!(await existsAtCommit(deps, commit, path))) {
+    throw fail("FILE_ABSENT", "The file does not exist at that commit.");
+  }
+  const size = Number(await out(deps, ["cat-file", "-s", `${commit}:${path}`])) || 0;
+  if (size > MAX_SHOW_BYTES) {
+    throw fail("TOO_LARGE", `File is ${size} bytes at that commit (limit ${MAX_SHOW_BYTES}).`);
+  }
+  // The bytes as they are, never through a text decoding: the file may be
+  // an image, or text in some other encoding.
+  const res = await deps.exec(deps.gitPath, ["show", `${commit}:${path}`], {
+    cwd: deps.repoDir,
+    env: silentEnv(false),
+    stdoutBase64: true,
+  });
+  if (res.code !== 0) throw fail("GIT_FAILED", "git show failed.");
+  return { contentBase64: res.stdout, size: String(size), commit, path };
+}
+
+const utf8Length = (s: string): number => new TextEncoder().encode(s).length;
+
+/**
+ * Keep whole hunks of a unified diff up to a budget in bytes, the runner's
+ * `trim_diff_to_hunks`. A hunk cut in the middle cannot be staged or applied
+ * and only makes every reader put up with a broken tail.
+ */
+export function trimDiffToHunks(
+  diff: string,
+  limitBytes: number
+): { kept: string; shown: number; total: number; totalBytes: number } {
+  if (diff === "") return { kept: "", shown: 0, total: 0, totalBytes: 0 };
+  let totalBytes = 0;
+  let preamble = "";
+  const hunks: { text: string; size: number }[] = [];
+  for (const line of diff.split("\n")) {
+    const size = utf8Length(line) + 1;
+    totalBytes += size;
+    if (line.startsWith("@@")) hunks.push({ text: "", size: 0 });
+    const last = hunks[hunks.length - 1];
+    if (last === undefined) preamble += line + "\n";
+    else {
+      last.text += line + "\n";
+      last.size += size;
+    }
+  }
+  let used = utf8Length(preamble);
+  let shown = 0;
+  let kept = preamble;
+  for (const h of hunks) {
+    if (used + h.size > limitBytes) break;
+    kept += h.text;
+    used += h.size;
+    shown++;
+  }
+  return { kept: stripTrailingNewlines(kept), shown, total: hunks.length, totalBytes };
+}
+
+async function actionDiffFile(req: BridgeRequest, deps: DirectDeps): Promise<Record<string, string>> {
+  const path = pathArg(req);
+  const from = strArg(req, "from");
+  const to = strArg(req, "to", "WORKTREE");
+  let args: string[];
+  // Two pseudo-refs. A staged row is HEAD against the index, an unstaged row
+  // the index against the working tree; showing HEAD against the working
+  // tree for both made a staged-then-edited file look the same in both rows.
+  if (from === "INDEX") {
+    if (to !== "WORKTREE") throw fail("BAD_REQUEST", "'from: INDEX' only diffs against WORKTREE.");
+    args = ["diff", "--find-renames", "--", path];
+  } else {
+    if (!validCommitish(from)) throw fail("BAD_REQUEST", "Invalid 'from' commit.");
+    if (to === "INDEX") args = ["diff", "--cached", "--find-renames", from, "--", path];
+    else if (to === "WORKTREE") args = ["diff", "--find-renames", from, "--", path];
+    else {
+      if (!validCommitish(to)) throw fail("BAD_REQUEST", "Invalid 'to' commit.");
+      args = ["diff", "--find-renames", from, to, "--", path];
+    }
+  }
+  const res = await git(deps, args);
+  if (res.code > 1 || res.code < 0) throw fail("GIT_FAILED", "git diff failed.", res);
+  const asked = req.args["maxBytes"];
+  const wanted =
+    (typeof asked === "number" && Number.isInteger(asked) && asked >= 0) ||
+    (typeof asked === "string" && /^[0-9]+$/.test(asked))
+      ? Number(asked)
+      : MAX_DIFF_BYTES;
+  const limit = Math.min(wanted, FIELD_MAX_BYTES);
+  const trimmed = trimDiffToHunks(stripTrailingNewlines(res.stdout), limit);
+  return {
+    diff: trimmed.kept,
+    truncated: String(trimmed.shown < trimmed.total),
+    hunksShown: String(trimmed.shown),
+    hunksTotal: String(trimmed.total),
+    diffBytesTotal: String(trimmed.totalBytes),
+    diffBytesLimit: String(limit),
+    from,
+    to,
+    path,
+  };
+}
+
+async function actionRestoreFile(req: BridgeRequest, deps: DirectDeps): Promise<Record<string, string>> {
+  const path = pathArg(req);
+  const commit = strArg(req, "commit");
+  if (!validCommitish(commit)) throw fail("BAD_REQUEST", "Invalid commit reference.");
+  refuseIfProtected(path, protectedPathsOf(req), "restore into");
+  if (!(await existsAtCommit(deps, commit, path))) {
+    throw fail("FILE_ABSENT", "The file does not exist at that commit.");
+  }
+  const res = await git(deps, ["restore", `--source=${commit}`, "--worktree", "--", path]);
+  if (res.code !== 0) throw fail("GIT_FAILED", "git restore failed.", res);
+  return { ...(await collectStatusFields(deps)), restored: "true", restoredPath: path, restoredFrom: commit };
+}
+
+/**
+ * Selecting the deleted side of a conflict means removing the file before
+ * staging.
+ */
+async function actionResolveConflict(req: BridgeRequest, deps: DirectDeps): Promise<Record<string, string>> {
+  const path = pathArg(req);
+  const side = strArg(req, "side");
+  if (side !== "ours" && side !== "theirs") {
+    throw fail("BAD_REQUEST", "Invalid side (must be 'ours' or 'theirs').");
+  }
+  refuseIfProtected(path, protectedPathsOf(req), "resolve inside");
+  const stages = (await out(deps, ["ls-files", "-u", "--", path]))
+    .split(/\r?\n/)
+    .map((line) => /^\S+ \S+ (\d)\t/.exec(line)?.[1])
+    .filter((s): s is string => s !== undefined);
+  if (stages.length === 0) {
+    throw fail("BAD_REQUEST", "The file is not in a conflicted (unmerged) state.");
+  }
+  const wantedStage = side === "ours" ? "2" : "3";
+  if (!stages.includes(wantedStage)) {
+    const res = await git(deps, ["rm", "-f", "--cached", "--", path]);
+    if (res.code !== 0) throw fail("GIT_FAILED", "git rm (accept the deletion) failed.", res);
+    await deps.removeFile(deps.resolve(deps.repoDir, path));
+    return { ...(await collectStatusFields(deps)), resolvedBy: "deleted" };
+  }
+  const checkout = await git(deps, ["checkout", `--${side}`, "--", path]);
+  if (checkout.code !== 0) throw fail("GIT_FAILED", `git checkout --${side} failed.`, checkout);
+  const added = await git(deps, ["add", "--", path]);
+  if (added.code !== 0) throw fail("GIT_FAILED", "git add (mark resolved) failed.", added);
+  return { ...(await collectStatusFields(deps)), resolvedBy: "kept" };
+}
+
+// ---- discarding, single blocks of a diff, the exclude file ------------------
+
+/**
+ * Restore tracked paths in the index and work tree. For untracked directories,
+ * delete only the files Git lists so ignored files survive.
+ */
+async function actionDiscardFile(req: BridgeRequest, deps: DirectDeps): Promise<Record<string, string>> {
+  const path = pathArg(req);
+  const protectedPaths = protectedPathsOf(req);
+  refuseIfProtected(path, protectedPaths);
+  const spec = [path, ...protectedExcludesUnder(path, protectedPaths)];
+  // Decided with the protected paths already left out: a folder whose only
+  // tracked content is protected has nothing for `git restore` to act on.
+  const tracked = (await out(deps, ["ls-files", "--", ...spec])) !== "";
+  if (tracked) {
+    const res = await git(deps, ["restore", "--staged", "--worktree", "--", ...spec]);
+    if (res.code !== 0) throw fail("GIT_FAILED", "git restore failed.", res);
+  } else if ((await deps.kindOf(deps.resolve(deps.repoDir, path))) === "dir") {
+    const files = splitNul((await git(deps, ["ls-files", "--others", "--exclude-standard", "-z", "--", ...spec])).stdout);
+    for (const f of files) {
+      // git printed these, but they are still checked like any other path
+      // before one of them is handed to a delete.
+      if (!validRelPath(f) || !isUnder(f, path)) throw fail("GIT_FAILED", "Could not delete untracked file.");
+      await deps.removeFile(deps.resolve(deps.repoDir, f));
+    }
+  } else {
+    await deps.removeFile(deps.resolve(deps.repoDir, path));
+  }
+  return { ...(await collectStatusFields(deps)), discarded: path, wasTracked: String(tracked) };
+}
+
+/**
+ * Discard restores unstaged changes from the index. Reset restores tracked paths
+ * from HEAD. Handle untracked files separately.
+ */
+async function actionRestoreEverything(
+  req: BridgeRequest,
+  deps: DirectDeps,
+  indexToo: boolean
+): Promise<Record<string, string>> {
+  const spec = [".", ...protectedPathsOf(req).map((p) => `:(exclude)${p}`)];
+  if (!indexToo) {
+    const res = await git(deps, ["restore", "--worktree", "--", ...spec]);
+    if (res.code !== 0) throw fail("GIT_FAILED", "git restore --worktree failed.", res);
+    return collectStatusFields(deps);
+  }
+  let res = await git(deps, ["restore", "--staged", "--worktree", "--", ...spec]);
+  if (res.code !== 0) {
+    // No commit yet: restore has no source, so the index is emptied instead.
+    res = await git(deps, ["reset", "-q", "--", ...spec]);
+    if (res.code !== 0) throw fail("GIT_FAILED", "Reset failed.", res);
+  }
+  return collectStatusFields(deps);
+}
+
+/**
+ * Validate the paths in every patch header. A request can name one file while
+ * its patch changes another.
+ */
+export function patchPaths(patch: string): string[] | null {
+  const paths = new Set<string>();
+  let oldLeft = 0;
+  let newLeft = 0;
+  let hunks = 0;
+  const lines = patch.split("\n");
+  if (lines[lines.length - 1] === "") lines.pop();
+  for (const line of lines) {
+    if (line.startsWith("\\")) continue;
+    if (oldLeft > 0 || newLeft > 0) {
+      const mark = line === "" ? " " : line[0];
+      if (mark === " ") {
+        oldLeft--;
+        newLeft--;
+      } else if (mark === "-") oldLeft--;
+      else if (mark === "+") newLeft--;
+      else return null;
+      if (oldLeft < 0 || newLeft < 0) return null;
+      continue;
+    }
+    const hunk = /^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/.exec(line);
+    if (hunk) {
+      oldLeft = hunk[1] === undefined ? 1 : Number(hunk[1]);
+      newLeft = hunk[2] === undefined ? 1 : Number(hunk[2]);
+      hunks++;
+      continue;
+    }
+    const header = /^(?:---|\+\+\+) (.*)$/.exec(line);
+    if (!header) return null;
+    const named = header[1] ?? "";
+    if (named !== "/dev/null") paths.add(named.replace(/^[abciwo]\//, ""));
+  }
+  if (oldLeft > 0 || newLeft > 0 || hunks === 0) return null;
+  return [...paths];
+}
+
+/**
+ * Apply to the index for staging and unstaging. Reverse on disk for discard.
+ * Reject a stale hunk instead of guessing its position.
+ */
+async function actionApplyPatch(req: BridgeRequest, deps: DirectDeps): Promise<Record<string, string>> {
+  const protectedPaths = protectedPathsOf(req);
+  const target = strArg(req, "target", "index");
+  if (target !== "index" && target !== "worktree") {
+    throw fail("BAD_REQUEST", "Invalid target (must be 'index' or 'worktree').");
+  }
+  const rawReverse = req.args["reverse"] ?? false;
+  const reverse = rawReverse === true || rawReverse === "true";
+  if (!reverse && rawReverse !== false && rawReverse !== "false") throw fail("BAD_REQUEST", "Invalid reverse flag.");
+  const patch = strArg(req, "patch");
+  if (patch === "") throw fail("BAD_REQUEST", "Empty patch.");
+  if (utf8Length(patch) > FIELD_MAX_BYTES) throw fail("BAD_REQUEST", "The patch is too large.");
+
+  const paths = patchPaths(patch);
+  if (paths === null) throw fail("BAD_REQUEST", "The patch is not in the form this plugin builds.");
+  if (paths.length !== 1) {
+    throw fail("BAD_REQUEST", `A patch must touch exactly one path; this one names ${paths.length}.`);
+  }
+  const path = paths[0] ?? "";
+  if (!validRelPath(path)) throw fail("BAD_REQUEST", `Invalid path in patch: ${path}`);
+  refuseIfProtected(path, protectedPaths);
+
+  const args = ["apply", "--whitespace=nowarn"];
+  if (target === "index") args.push("--cached");
+  if (reverse) args.push("-R");
+  const res = await deps.exec(deps.gitPath, ["-c", "core.quotePath=false", "-c", "core.pager=cat", ...args, "-"], {
+    cwd: deps.repoDir,
+    env: silentEnv(false),
+    stdin: patch,
+  });
+  if (res.code !== 0) {
+    throw fail(
+      "GIT_FAILED",
+      "git apply failed; the diff this patch came from is probably out of date. Refresh the diff and try again.",
+      res
+    );
+  }
+  return {
+    ...(await collectStatusFields(deps)),
+    appliedPath: path,
+    appliedTarget: target,
+    appliedReverse: String(reverse),
+  };
+}
+
+/**
+ * Add a local exclusion before moving files to vault trash so a later git add
+ * cannot stage them again.
+ */
+async function actionExcludeAdd(req: BridgeRequest, deps: DirectDeps): Promise<Record<string, string>> {
+  const path = pathArg(req);
+  const rel = await out(deps, ["rev-parse", "--git-path", "info/exclude"]);
+  if (rel === "") throw fail("GIT_FAILED", "Could not find the exclude file.");
+  const file = deps.resolve(deps.repoDir, rel);
+  const current = (await deps.readText(file)) ?? "";
+  if (!current.split(/\r?\n/).includes(`/${path}`)) {
+    // A file whose last line has no newline would have the new entry glued
+    // onto that line, turning two rules into one that means neither.
+    const base = current === "" || current.endsWith("\n") ? current : current + "\n";
+    if (!(await deps.writeText(file, `${base}/${path}\n`))) throw fail("GIT_FAILED", "Could not write the exclude file.");
+  }
   return collectStatusFields(deps);
 }
 
@@ -474,7 +1000,7 @@ async function gitNet(deps: DirectDeps, args: readonly string[], timeoutSeconds:
   const login = await deps.login();
   return deps.exec(
     deps.gitPath,
-    ["-c", "core.quotePath=false", "-c", "core.pager=cat", ...helperArgs(login), ...args],
+    ["-c", "core.quotePath=false", "-c", "core.pager=cat", ...NO_ASKPASS_ARGS, ...helperArgs(login), ...args],
     { cwd: deps.repoDir, env: silentEnv(false), timeoutMs: Math.max(1, timeoutSeconds) * 1000 }
   );
 }

@@ -793,8 +793,7 @@ export default class NativeGitBridgePlugin extends Plugin {
    * panel, so the two can never drift apart.
    */
   buildGitMenu(menu: Menu, path: string, known?: Group, kind: "file" | "folder" = "file"): void {
-    if (!Platform.isAndroidApp) return;
-    if (!this.deviceSettings.enabledOnThisDevice) return;
+    if (!this.menusAvailable()) return;
     const v = validateRepoRelativePath(path);
     if (!v.ok) return;
     const p = v.normalized;
@@ -840,8 +839,40 @@ export default class NativeGitBridgePlugin extends Plugin {
     );
   }
 
+  /**
+   * Whether the Git menus are offered at all. On Android that follows the
+   * device's master switch; a desktop has no such switch and offers them
+   * whenever it can start git.
+   */
+  private menusAvailable(): boolean {
+    return this.bridgeKind !== "none" && this.deviceSettings.enabledOnThisDevice;
+  }
+
+  /** How requests leave this device, in the few words the panel and the status window show. */
+  private bridgeLabel(long: boolean): string {
+    if (this.bridgeKind === "direct") {
+      return this.deviceSettings.enabledOnThisDevice ? "git on this computer" : "switched off";
+    }
+    if (!this.deviceSettings.termuxIntegrationEnabled) return "disabled";
+    return long ? "enabled (companion app)" : "companion app";
+  }
+
+  /**
+   * Whether a request can leave this device at all. The master switch is off
+   * on every new device and on every new computer, and nothing automatic
+   * runs until its user switches it on. Android needs its pairing as well.
+   */
+  private bridgeReady(): boolean {
+    const s = this.deviceSettings;
+    if (this.bridgeKind === "direct") return s.enabledOnThisDevice;
+    if (this.bridgeKind !== "companion") return false;
+    return s.enabledOnThisDevice && s.termuxIntegrationEnabled && s.authToken !== "";
+  }
+
   /** Turn the shared menu description into real Obsidian menu items. */
   private addMenuEntries(menu: Menu, scope: MenuScope): void {
+    // Hide desktop actions the selected backend cannot serve.
+    const desktop = this.bridgeKind === "direct";
     const single = scope.kind === "file";
     const path = scope.kind === "group" ? "" : scope.path;
     // Bulk targets exist only for the working-tree scopes; an at-commit menu
@@ -851,15 +882,15 @@ export default class NativeGitBridgePlugin extends Plugin {
         ? this.pathsUnder(path, scope.group)
         : [path];
     const entries = buildMenuEntries(scope, {
-      menuGitignore: this.deviceSettings.menuGitignore,
-      menuSparse: this.deviceSettings.menuSparse,
-      menuExclude: this.deviceSettings.menuExclude,
+      menuGitignore: !desktop && this.deviceSettings.menuGitignore,
+      menuSparse: !desktop && this.deviceSettings.menuSparse,
+      menuExclude: !desktop && this.deviceSettings.menuExclude,
       ignored: single && this.isGitignored(path),
       sparseExcluded: single && this.isSparseExcluded(path),
       excluded: single && this.isExcluded(path),
       // The entry is only honest when the runner can serve it; 0 (never heard
       // from a runner) also stays silent rather than offering a refusal.
-      untrack: this.lastRunnerVersion >= 14,
+      untrack: !desktop && this.lastRunnerVersion >= 14,
       remoteMappable:
         scope.kind === "file-at-commit" &&
         remoteFileUrl(this.lastRemoteUrl, scope.path, scope.hash) !== null,
@@ -1171,7 +1202,7 @@ export default class NativeGitBridgePlugin extends Plugin {
   /** Refresh stale status when the panel regains focus. Apply a minimum interval when periodic refresh is disabled to avoid waking Termux on every tab switch. */
   private async refreshStatusIfStale(): Promise<void> {
     const s = this.deviceSettings;
-    if (!s.enabledOnThisDevice || !s.termuxIntegrationEnabled || !s.authToken) return;
+    if (!this.bridgeReady()) return;
     if (this.lock.active || this.runningAction !== null) return;
     // Nothing read yet: the panel already says so and offers refresh. Asking
     // on its behalf here would fire a round trip on every fresh start.
@@ -1185,7 +1216,7 @@ export default class NativeGitBridgePlugin extends Plugin {
 
   private async maybeAutoStatus(): Promise<void> {
     const s = this.deviceSettings;
-    if (!s.enabledOnThisDevice || !s.termuxIntegrationEnabled || !s.authToken) return;
+    if (!this.bridgeReady()) return;
     if (document.visibilityState === "hidden") return;
     if (this.lock.active || this.runningAction !== null) return;
     if (this.app.workspace.getLeavesOfType(NGB_STATUS_VIEW).length === 0) return;
@@ -1238,7 +1269,7 @@ export default class NativeGitBridgePlugin extends Plugin {
 
   private async maybeAutoSync(reason: string): Promise<void> {
     const s = this.deviceSettings;
-    if (!s.enabledOnThisDevice || !s.termuxIntegrationEnabled || !s.authToken) return;
+    if (!this.bridgeReady()) return;
     if (this.lock.active) return;
     const minGap = s.minAutoSyncIntervalMinutes * 60_000;
     if (Date.now() - this.lastAutoSyncMs < minGap) return;
@@ -1273,7 +1304,7 @@ export default class NativeGitBridgePlugin extends Plugin {
    */
   private async queueSyncAndForget(moment: "blur" | "hide" = "hide"): Promise<void> {
     const s = this.deviceSettings;
-    if (!s.enabledOnThisDevice || !s.termuxIntegrationEnabled || !s.authToken) return;
+    if (!this.bridgeReady()) return;
     // Our own operations put the companion over the window and take focus
     // away for a moment; that blur is not the user leaving.
     if (this.lock.active) return;
@@ -3290,13 +3321,18 @@ export default class NativeGitBridgePlugin extends Plugin {
       // git this plugin has been checked against. A request could only ever
       // time out.
       new Notice(
-        "Native Git Bridge works on Android, and on macOS for the repository's state and syncing. " +
+        "Native Git Bridge works on Android, and on macOS and Windows for the repository's state and syncing. " +
           "On this computer, use git directly or the obsidian-git plugin."
       );
       return null;
     }
-    // Pairing, the token and the Termux switch belong to the companion
-    // transport. A desktop starts git itself and has none of the three.
+    // A desktop has the master switch and nothing else to set up: it starts
+    // git itself. Pairing, the token and the Termux switch belong to the
+    // companion transport.
+    if (this.bridgeKind === "direct" && !s.enabledOnThisDevice) {
+      new Notice("Native Git Bridge is switched off on this computer. Switch it on in its settings.");
+      return null;
+    }
     if (this.bridgeKind === "companion") {
       // Not configured yet: show the actionable setup guide instead of a dead-end
       // notice. A fresh install has no token, and the old message ("run the
@@ -3650,6 +3686,7 @@ export default class NativeGitBridgePlugin extends Plugin {
       isAndroidApp: Platform.isAndroidApp,
       isDesktopApp: Platform.isDesktopApp,
       isMacOS: Platform.isMacOS,
+      isWin: Platform.isWin,
     });
     if (kind !== "direct") return kind;
     return this.desktop !== null ? "direct" : "none";
@@ -3659,12 +3696,12 @@ export default class NativeGitBridgePlugin extends Plugin {
   desktop: DesktopBridge | null = null;
 
   private setUpBridgeKind(): void {
-    if (!Platform.isDesktopApp || !Platform.isMacOS) return;
+    if (!Platform.isDesktopApp || !(Platform.isMacOS || Platform.isWin)) return;
     // The desktop adapter knows the vault's folder on disk; the mobile one
     // has no such method, and this branch is never reached there.
     const adapter = this.app.vault.adapter as { getBasePath?: () => string };
     const vaultDir = typeof adapter.getBasePath === "function" ? adapter.getBasePath() : "";
-    const desktop = new DesktopBridge("darwin", vaultDir, () => this.store.getValue(DESKTOP_GIT_PATH_KEY) ?? "");
+    const desktop = new DesktopBridge(Platform.isWin ? "win32" : "darwin", vaultDir, () => this.store.getValue(DESKTOP_GIT_PATH_KEY) ?? "");
     if (vaultDir !== "" && desktop.available) this.desktop = desktop;
   }
 
@@ -3929,7 +3966,7 @@ export default class NativeGitBridgePlugin extends Plugin {
       sparse: this.lastStatus?.sparse,
       lastCommit: this.lastStatus?.lastCommit,
       lastSyncAt: this.store.getValue(LAST_SYNC_KEY) ?? undefined,
-      bridgeAvailable: this.deviceSettings.termuxIntegrationEnabled ? "enabled (companion app)" : "disabled",
+      bridgeAvailable: this.bridgeLabel(true),
       activeOperation: this.lock.active ? this.lock.active.action : undefined,
       fetchedAt: this.lastStatus?.fetchedAt,
     }).open();
@@ -5429,10 +5466,11 @@ export default class NativeGitBridgePlugin extends Plugin {
    */
   private renderStatusFailure(result: BridgeResult): void {
     const err = result.error;
-    const ownership = looksLikeDubiousOwnership(
-      `${err?.message ?? ""}\n${err?.stderr ?? ""}`,
-      err?.stdout
-    );
+    // The button copies a command for Termux. A desktop's message already
+    // carries the command for its own terminal.
+    const ownership =
+      this.bridgeKind === "companion" &&
+      looksLikeDubiousOwnership(`${err?.message ?? ""}\n${err?.stderr ?? ""}`, err?.stdout);
     this.statusBar?.set("error");
     new ResultModal(this.app, "Native Git: status failed", [err?.message ?? "Unknown error."], {
       stdout: err?.stdout,
@@ -7843,7 +7881,7 @@ export default class NativeGitBridgePlugin extends Plugin {
       rowsPerGroup: this.deviceSettings.rowsPerGroup,
       lastSyncAt: this.store.getValue(LAST_SYNC_KEY) ?? undefined,
       fetchedAt: this.lastStatus?.fetchedAt,
-      bridge: this.deviceSettings.termuxIntegrationEnabled ? "companion app" : "disabled",
+      bridge: this.bridgeLabel(false),
     };
     for (const leaf of leaves) {
       const view = leaf.view;
@@ -8410,8 +8448,7 @@ export default class NativeGitBridgePlugin extends Plugin {
    * paths it will touch before doing anything.
    */
   buildGroupMenu(menu: Menu, group: Group): void {
-    if (!Platform.isAndroidApp) return;
-    if (!this.deviceSettings.enabledOnThisDevice) return;
+    if (!this.menusAvailable()) return;
     this.addMenuEntries(menu, { kind: "group", group, count: this.groupPaths(group).length });
   }
 
@@ -8726,7 +8763,7 @@ export default class NativeGitBridgePlugin extends Plugin {
 
     if (this.bridgeKind === "none")
       report.problems.push(
-        "No way to reach git from here: the bridge exists on Android (companion app + Termux) and on macOS (git started directly), so all operations are disabled on this device."
+        "No way to reach git from here: the bridge exists on Android (companion app + Termux) and on macOS and Windows (git started directly), so all operations are disabled on this device."
       );
     if (this.bridgeKind === "direct" && this.desktop !== null) {
       const facts = await this.desktop.discover();
