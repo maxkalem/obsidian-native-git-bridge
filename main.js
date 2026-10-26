@@ -1,6 +1,6 @@
 /*
 Obsidian Native Git Bridge - bundled output.
-Build: 261210.1817526
+Build: 261211.0005759
 */
 "use strict";
 var __defProp = Object.defineProperty;
@@ -36,7 +36,7 @@ var import_obsidian17 = require("obsidian");
 // src/constants.ts
 var PLUGIN_ID = "native-git-bridge";
 var PROTOCOL_VERSION = 1;
-var BUILD_STAMP = true ? "261210.1817526" : "dev";
+var BUILD_STAMP = true ? "261211.0005759" : "dev";
 var RUNNER_MIN_VERSION = 12;
 var RUNNER_SHIPPED_VERSION = 18;
 var COMPANION_MIN_VERSION = "0.4.1";
@@ -1664,48 +1664,170 @@ var NativeGitBridgeSettingTab = class extends import_obsidian4.PluginSettingTab 
     return { [field]: value };
   }
   // ------------------------------------------------------------ definitions
-  /** Limit desktop settings to operations the local backend supports. */
+  /**
+   * Show desktop Git discovery first. Omit controls that depend on Android or
+   * Termux.
+   */
   desktopItems() {
+    const named = (items, ...names) => names.flatMap((n) => items.filter((i) => "name" in i && i.name === n));
+    const reworded = (items, desc) => items.map((i) => ({ ...i, desc }));
+    const page = (name, desc, items) => ({
+      type: "page",
+      name,
+      desc,
+      items
+    });
+    const automatic = this.automaticItems();
+    const look = this.notificationItems();
+    const menu = this.menuItems();
+    const advanced = this.advancedItems();
     return [
-      block("This computer", (el) => {
-        el.createEl("p", {
-          cls: "ngb-settings-note",
-          text: "On this computer the plugin starts the git that is already installed and uses a login that already exists. It stores no password and no token. Status, sync, staging, discarding, history, diffs with their per-block buttons and conflict resolution work here; the ignore and sparse rules, setting up a repository and repair work on Android only."
-        });
-        const found = el.createEl("p", { cls: "ngb-settings-note", text: "Looking for git\u2026" });
-        const desktop = this.plugin.desktop;
-        const show = async () => {
-          if (desktop === null) return;
-          const facts = await desktop.discover();
-          const lines = [
-            facts.git ? `Git: ${facts.git.path} (version ${facts.git.version})` : "Git: not found.",
-            facts.repoDir ? `Repository: ${facts.repoDir}` : facts.repoProblem ? `Repository: git refuses this folder. ${facts.repoProblem}` : "Repository: this vault is not inside one.",
-            facts.loginTried === null ? "Login: not asked yet. The first fetch finds out." : facts.login ? `Login: ${facts.login.label}.` : "Login: none of the logins on this computer was accepted. Sign in once with Git Credential Manager or GitHub CLI (gh auth login), then press Look again."
-          ];
-          found.empty();
-          for (const line of lines) found.createDiv({ text: line });
-        };
-        void show();
-        const row = el.createDiv({ cls: "ngb-settings-note" });
-        row.createEl("label", { text: "Path to git, if it was not found: " });
-        const input = row.createEl("input", { type: "text" });
-        input.placeholder = import_obsidian4.Platform.isWin ? "C:\\Program Files\\Git\\cmd\\git.exe" : "/opt/homebrew/bin/git";
-        input.value = this.plugin.store.getValue(DESKTOP_GIT_PATH_KEY) ?? "";
-        const again = row.createEl("button", { text: "Look again" });
-        again.addEventListener("click", () => {
-          this.plugin.store.setValue(DESKTOP_GIT_PATH_KEY, input.value.trim());
-          desktop?.forget();
-          found.setText("Looking for git\u2026");
-          void show();
-        });
-      }),
+      this.thisComputerBlock(),
       {
         name: "Enable on this computer",
         desc: "Master switch, off on every new computer. While it is off the plugin starts nothing: no git, no automatic sync. If another Git plugin already syncs this vault, switch one of the two off.",
         control: { type: "toggle", key: "device.enabledOnThisDevice" }
       },
-      ...this.remoteItems()
+      note(
+        "Everything below is stored on this computer only, except where a row says it is shared: those travel with the vault in data.json."
+      ),
+      page("Automatic", "What the plugin does by itself: on opening, on a timer, when the window loses focus.", [
+        ...named(automatic, "When Obsidian opens"),
+        ...reworded(
+          named(automatic, "Sync when Obsidian goes to the background"),
+          "Queues a sync when the Obsidian window loses focus or is hidden. Nothing is queued when there is nothing local to send, and the minimum interval below still applies."
+        ),
+        ...reworded(
+          named(automatic, "Periodic sync while Obsidian is open (minutes, 0 = off)"),
+          "Every tick first asks what the plugin already knows: edits since the last sync, uncommitted changes, commits the remote does not have. A tick with nothing local to send is skipped without starting git."
+        ),
+        ...named(automatic, "Minimum interval between automatic syncs (minutes)")
+      ]),
+      page("Commit", "Message templates and what each automatic commit is called.", this.commitMessageItems()),
+      page("Sync", "Which of pull, commit and push this computer may do.", this.remoteItems()),
+      page("Repository rules", "Protected paths, .gitignore and .git/info/exclude.", [
+        this.protectedPathsPage(),
+        this.gitignorePage(),
+        this.excludePage()
+      ]),
+      page("Views", "The Git panel, the diff pane and the conflict pane.", [
+        {
+          type: "group",
+          heading: "Source control view",
+          items: [
+            ...named(menu, "Rows shown per group", "Delete new files permanently"),
+            ...named(look, "Git signs in the file explorer"),
+            ...reworded(
+              named(look, "Auto-refresh status (seconds)"),
+              "While the Git panel is open, run a status this often to pick up changes made outside Obsidian. 0 disables it. Each refresh starts git several times."
+            )
+          ]
+        },
+        {
+          type: "group",
+          heading: "Diff view",
+          items: [
+            ...named(
+              look,
+              "Wrap long lines",
+              "Show invisible characters in diffs",
+              "Compare changed lines by",
+              "Keep line selection when opening another file",
+              "Diff size limit",
+              "Custom colours in the diff and conflict panes",
+              "Colours (dark theme)",
+              "Colours (light theme)"
+            )
+          ]
+        },
+        { type: "group", heading: "Conflict view", items: named(look, "Show raw conflict markers") }
+      ]),
+      page("Interface", "The file menu and how results are reported.", [
+        {
+          type: "group",
+          heading: "File context menu",
+          items: [
+            ...named(menu, "Show .gitignore commands", "Show .git exclude commands"),
+            ...named(look, "Name the file above the Git menu")
+          ]
+        },
+        {
+          type: "group",
+          heading: "Messages",
+          items: [
+            ...named(look, "Show a result window on success"),
+            ...reworded(
+              named(look, "Short messages"),
+              "Where brief informational messages go: Obsidian's own notice, the Git panel, or the log only."
+            )
+          ]
+        }
+      ]),
+      page("Advanced", "Where git is, how long to wait for it, and the tools for when something is wrong.", [
+        this.gitPathRow(),
+        ...reworded(
+          named(advanced, "Operation timeout (seconds)"),
+          `How long to wait for git before giving up. Default ${DEFAULT_DEVICE_SETTINGS.opTimeoutSeconds}. Fetch, pull, push and sync never get less than ${MIN_NETWORK_TIMEOUT_SECONDS}s whatever is set here: those wait for a network, not for git.`
+        ),
+        ...named(advanced, "Reset device-local settings"),
+        {
+          type: "group",
+          heading: "Debugging",
+          items: [
+            {
+              name: "Run diagnostics",
+              desc: "What the plugin sees on this computer: git, the repository, the login, the versions. Nothing secret is in it.",
+              action: () => void this.plugin.cmdDiagnostics()
+            },
+            ...reworded(named(advanced, "Operation log"), "Recent operations, with URLs redacted. Also the 'Open operation log' command.")
+          ]
+        }
+      ])
     ];
+  }
+  /** What was found on this computer: the git, the repository, the login. */
+  thisComputerBlock() {
+    return block("This computer", (el) => {
+      el.createEl("p", {
+        cls: "ngb-settings-note",
+        text: "On this computer the plugin starts the git that is already installed and uses a login that already exists. It stores no password and no token. Hiding folders with the sparse rules, setting up a repository and repair work on Android only."
+      });
+      const found = el.createEl("p", { cls: "ngb-settings-note", text: "Looking for git\u2026" });
+      const desktop = this.plugin.desktop;
+      if (desktop === null) return;
+      void desktop.discover().then((facts) => {
+        const lines = [
+          facts.git ? `Git: ${facts.git.path} (version ${facts.git.version})` : "Git: not found. Set its path under Advanced.",
+          facts.repoDir ? `Repository: ${facts.repoDir}` : facts.repoProblem ? `Repository: git refuses this folder. ${facts.repoProblem}` : "Repository: this vault is not inside one.",
+          facts.loginTried === null ? "Login: not asked yet. The first fetch finds out." : facts.login ? `Login: ${facts.login.label}.` : "Login: none of the logins on this computer was accepted. Sign in once with Git Credential Manager or GitHub CLI (gh auth login), then press Look again under Advanced."
+        ];
+        found.empty();
+        for (const line of lines) found.createDiv({ text: line });
+      });
+    });
+  }
+  /** The user's own path to git, and the button that makes the plugin look again. */
+  gitPathRow() {
+    return {
+      name: "Custom Git binary path",
+      desc: "Leave empty to let the plugin find git itself. Look again also forgets the login it found, for after you have installed git or signed in.",
+      aliases: ["git path", "git.exe"],
+      render: (setting) => {
+        let typed = this.plugin.store.getValue(DESKTOP_GIT_PATH_KEY) ?? "";
+        setting.addText(
+          (t) => t.setPlaceholder(import_obsidian4.Platform.isWin ? "C:\\Program Files\\Git\\cmd\\git.exe" : "/opt/homebrew/bin/git").setValue(typed).onChange((v) => {
+            typed = v;
+          })
+        );
+        setting.addButton(
+          (b) => b.setButtonText("Look again").onClick(() => {
+            this.plugin.store.setValue(DESKTOP_GIT_PATH_KEY, typed.trim());
+            this.plugin.desktop?.forget();
+            this.update();
+          })
+        );
+      }
+    };
   }
   getSettingDefinitions() {
     if (this.plugin.bridgeKind === "direct") return this.desktopItems();
@@ -1992,6 +2114,7 @@ var NativeGitBridgeSettingTab = class extends import_obsidian4.PluginSettingTab 
   }
   gitignorePage() {
     const entries = parseIgnoreEntries(this.plugin.currentGitignoreLines().join("\n"));
+    const reload = this.reloadWording();
     return {
       type: "page",
       name: ".gitignore",
@@ -2001,7 +2124,7 @@ var NativeGitBridgeSettingTab = class extends import_obsidian4.PluginSettingTab 
         {
           type: "list",
           heading: "Entries",
-          emptyState: "No entries, or the file has not been read yet \u2014 Reload from Termux reads it.",
+          emptyState: `No entries, or the file has not been read yet. ${reload.name} reads it.`,
           items: entries.map((e) => ({ name: e })),
           onDelete: (index) => {
             const e = entries[index];
@@ -2018,26 +2141,23 @@ var NativeGitBridgeSettingTab = class extends import_obsidian4.PluginSettingTab 
             )
           }
         },
-        {
-          name: "Reload from Termux",
-          desc: "Read the file again through the runner (one round trip). The list above is the copy the last status brought.",
-          action: () => void this.plugin.loadGitignore().then(() => this.update())
-        }
+        { ...reload, action: () => void this.plugin.loadGitignore().then(() => this.update()) }
       ]
     };
   }
   excludePage() {
     const entries = this.plugin.currentExcludeLines();
+    const reload = this.reloadWording();
     return {
       type: "page",
       name: ".git/info/exclude",
-      desc: "Local ignore rules stored inside .git \u2014 they never reach the remote or other devices. Managed through the Termux runner.",
+      desc: "Local ignore rules stored inside .git. They never reach the remote or other devices.",
       displayValue: () => `${this.plugin.currentExcludeLines().length} entries \xB7 this clone only`,
       items: [
         {
           type: "list",
           heading: "Entries",
-          emptyState: "No entries, or the file has not been read yet. Reload from Termux reads it.",
+          emptyState: `No entries, or the file has not been read yet. ${reload.name} reads it.`,
           items: entries.map((e) => ({ name: e })),
           onDelete: (index) => {
             const e = entries[index];
@@ -2056,12 +2176,15 @@ var NativeGitBridgeSettingTab = class extends import_obsidian4.PluginSettingTab 
             )
           }
         },
-        {
-          name: "Reload from Termux",
-          desc: "Read the file again through the runner (one round trip). The list above is the copy the last status brought.",
-          action: () => void this.plugin.refreshExcludeList().then(() => this.update())
-        }
+        { ...reload, action: () => void this.plugin.refreshExcludeList().then(() => this.update()) }
       ]
+    };
+  }
+  /** The row that reads a rule file again, worded for whoever does the reading on this device. */
+  reloadWording() {
+    return this.plugin.bridgeKind === "direct" ? { name: "Reload from disk", desc: "Read the file again. The list above is the copy the last status brought." } : {
+      name: "Reload from Termux",
+      desc: "Read the file again through the runner (one round trip). The list above is the copy the last status brought."
     };
   }
   /** One-line text prompt for the add rows; `onDone` may be async. */
@@ -3027,7 +3150,15 @@ var DIRECT_ACTIONS = /* @__PURE__ */ new Set([
   "discard-all",
   "reset-all",
   "apply-patch",
-  "exclude-add"
+  "exclude-add",
+  "exclude-remove",
+  "exclude-list",
+  "gitignore-list",
+  "gitignore-add",
+  "gitignore-remove",
+  "untrack-file",
+  "verify-sparse-safety",
+  "sparse-reapply"
 ]);
 var ActionError = class extends Error {
   constructor(info, exitCode = 1) {
@@ -3090,7 +3221,10 @@ var READ_ONLY_ACTIONS = /* @__PURE__ */ new Set([
   "repo-log",
   "show-file-at-commit",
   "diff-file",
-  "push-check"
+  "push-check",
+  "exclude-list",
+  "gitignore-list",
+  "verify-sparse-safety"
 ]);
 async function withStatusAfterFailure(req, deps, err) {
   if (deps.repoDir === "" || READ_ONLY_ACTIONS.has(req.action) || !DIRECT_ACTIONS.has(req.action)) return err.data;
@@ -3104,7 +3238,7 @@ async function dispatch(req, deps) {
   if (!DIRECT_ACTIONS.has(req.action)) {
     throw fail(
       "UNSUPPORTED",
-      `'${req.action}' is not available on this computer yet. It works on Android; on a desktop this plugin serves the repository's state, fetch, pull, commit, push, sync, staging, discarding, history, diffs and conflict resolution.`
+      `'${req.action}' is not available on this computer yet. It works on Android; on a desktop this plugin serves the repository's state, fetch, pull, commit, push, sync, staging, discarding, history, diffs, conflict resolution, the ignore rules and stop-tracking.`
     );
   }
   if (req.action === "ping") {
@@ -3154,6 +3288,14 @@ async function dispatch(req, deps) {
   if (req.action === "reset-all") return actionRestoreEverything(req, deps, true);
   if (req.action === "apply-patch") return actionApplyPatch(req, deps);
   if (req.action === "exclude-add") return actionExcludeAdd(req, deps);
+  if (req.action === "exclude-remove") return actionExcludeRemove(req, deps);
+  if (req.action === "exclude-list") return { excludeList: await readRuleFile(deps, await excludeFile(deps)) };
+  if (req.action === "gitignore-list") return { gitignoreList: await readRuleFile(deps, gitignoreFile(deps)) };
+  if (req.action === "gitignore-add") return actionGitignoreChange(req, deps, true);
+  if (req.action === "gitignore-remove") return actionGitignoreChange(req, deps, false);
+  if (req.action === "untrack-file") return actionUntrackFile(req, deps);
+  if (req.action === "verify-sparse-safety") return actionVerifySparseSafety(req, deps);
+  if (req.action === "sparse-reapply") return actionSparseReapply(deps);
   return collectStatusFields(deps);
 }
 function validCommitish(c) {
@@ -3479,18 +3621,83 @@ async function actionApplyPatch(req, deps) {
     appliedReverse: String(reverse)
   };
 }
-async function actionExcludeAdd(req, deps) {
-  const path = pathArg(req);
+async function excludeFile(deps) {
   const rel = await out(deps, ["rev-parse", "--git-path", "info/exclude"]);
   if (rel === "") throw fail("GIT_FAILED", "Could not find the exclude file.");
-  const file = deps.resolve(deps.repoDir, rel);
+  return deps.resolve(deps.repoDir, rel);
+}
+function gitignoreFile(deps) {
+  return deps.resolve(deps.repoDir, ".gitignore");
+}
+async function readRuleFile(deps, file) {
+  return stripTrailingNewlines(await deps.readText(file) ?? "");
+}
+async function addRuleLine(deps, file, line, what) {
   const current = await deps.readText(file) ?? "";
-  if (!current.split(/\r?\n/).includes(`/${path}`)) {
-    const base = current === "" || current.endsWith("\n") ? current : current + "\n";
-    if (!await deps.writeText(file, `${base}/${path}
-`)) throw fail("GIT_FAILED", "Could not write the exclude file.");
-  }
+  if (current.split(/\r?\n/).includes(line)) return;
+  const eol = current.includes("\r\n") ? "\r\n" : "\n";
+  const base = current === "" || current.endsWith("\n") ? current : current + eol;
+  if (!await deps.writeText(file, `${base}${line}${eol}`)) throw fail("GIT_FAILED", `Could not write ${what}.`);
+}
+async function removeRuleLines(deps, file, lines, what) {
+  const current = await deps.readText(file);
+  if (current === null) return;
+  const kept = current.split(/(?<=\n)/).filter((l) => !lines.includes(l.replace(/\r?\n$/, "")));
+  const next = kept.join("");
+  if (next === current) return;
+  if (!await deps.writeText(file, next)) throw fail("GIT_FAILED", `Could not write ${what}.`);
+}
+async function actionExcludeAdd(req, deps) {
+  const path = pathArg(req);
+  await addRuleLine(deps, await excludeFile(deps), `/${path}`, "the exclude file");
   return collectStatusFields(deps);
+}
+async function actionExcludeRemove(req, deps) {
+  const path = pathArg(req);
+  await removeRuleLines(deps, await excludeFile(deps), [`/${path}`, path, `/${path}/`, `${path}/`], "the exclude file");
+  return collectStatusFields(deps);
+}
+function validIgnorePattern(p) {
+  if (p === "" || p.length > 512) return false;
+  return !/[\u0000-\u001f\u007f]/.test(p);
+}
+async function actionGitignoreChange(req, deps, add) {
+  const pattern = strArg(req, "pattern");
+  if (!validIgnorePattern(pattern)) throw fail("BAD_REQUEST", "Invalid .gitignore pattern.");
+  if (add) await addRuleLine(deps, gitignoreFile(deps), pattern, ".gitignore");
+  else await removeRuleLines(deps, gitignoreFile(deps), [pattern], ".gitignore");
+  return collectStatusFields(deps);
+}
+async function actionUntrackFile(req, deps) {
+  const path = pathArg(req);
+  refuseIfProtected(path, protectedPathsOf(req));
+  const entries = splitNul((await git(deps, ["ls-files", "-z", "--", path])).stdout);
+  if (!entries.includes(path)) throw fail("BAD_REQUEST", `Not a tracked file: ${path}`);
+  const res = await git(deps, ["update-index", "--force-remove", "--", path]);
+  if (res.code !== 0) throw fail("GIT_FAILED", "git update-index --force-remove failed.", res);
+  return { ...await collectStatusFields(deps), untrackedPath: path };
+}
+async function actionVerifySparseSafety(req, deps) {
+  const protectedPaths = protectedPathsOf(req);
+  if (protectedPaths.length === 0) throw fail("BAD_REQUEST", "No protectedPaths provided.");
+  const status = stripTrailingNewlines(
+    (await git(deps, ["status", "--porcelain=v1", "-uall", "--", ...protectedPaths])).stdout
+  );
+  const staged = stripTrailingNewlines(
+    (await git(deps, ["diff", "--cached", "--name-status", "--", ...protectedPaths])).stdout
+  );
+  return { statusProtected: status, stagedProtected: staged, protectedPaths: protectedPaths.join("\n") };
+}
+async function actionSparseReapply(deps) {
+  if (await out(deps, ["config", "--get", "core.sparseCheckout"]) !== "true") {
+    throw fail("GIT_FAILED", "core.sparseCheckout is not enabled in this repository.");
+  }
+  const res = await git(deps, ["sparse-checkout", "reapply"]);
+  if (res.code !== 0) throw fail("GIT_FAILED", "git sparse-checkout reapply failed.", res);
+  return {
+    reapplyOutput: stripTrailingNewlines(res.stdout),
+    sparseList: await out(deps, ["sparse-checkout", "list"])
+  };
 }
 function validRelPath(p) {
   if (p === "") return false;
@@ -3536,8 +3743,21 @@ async function safetyGate(deps, protectedPaths) {
     stderr: staged
   }).with({ statusProtected: status, stagedProtected: staged });
 }
-function stageAllExceptProtected(deps, protectedPaths) {
-  return git(deps, ["add", "-A", "--", ".", ...protectedPaths.map((p) => `:(exclude)${p}`)]);
+async function stageAllExceptProtected(deps, protectedPaths) {
+  const added = await git(deps, ["add", "-A", "--", ".", ...protectedPaths.map((p) => `:(exclude)${p}`)]);
+  const runtime = deps.runtimeInRepo;
+  if (added.code !== 0 || !validRelPath(runtime)) return added;
+  if (protectedPaths.some((p) => isUnder(runtime, p) || isUnder(p, runtime))) return added;
+  if ((await git(deps, ["ls-files", "-z", "--", runtime])).stdout === "") return added;
+  const dropped = await git(deps, ["rm", "-r", "-q", "--cached", "--ignore-unmatch", "--", runtime]);
+  return dropped.code === 0 ? added : dropped;
+}
+async function excludeRuntimeDir(deps) {
+  if (deps.repoDir === "" || !validRelPath(deps.runtimeInRepo)) return;
+  try {
+    await addRuleLine(deps, await excludeFile(deps), `/${deps.runtimeInRepo}/`, "the exclude file");
+  } catch {
+  }
 }
 async function requireIdentity(deps) {
   const keys = new Set(
@@ -3947,14 +4167,16 @@ function vaultOffset(path, repoDir, vaultDir) {
   return rel.split(path.sep).join("/");
 }
 var DesktopBridge = class {
-  constructor(os, vaultDir, gitOverride, node = nodeParts()) {
+  constructor(os, vaultDir, gitOverride, node = nodeParts(), runtimeInVault = "") {
     this.os = os;
     this.vaultDir = vaultDir;
     this.gitOverride = gitOverride;
     this.node = node;
+    this.runtimeInVault = runtimeInVault;
     this.facts = null;
     this.finding = null;
     this.probing = null;
+    this.runtimeExcluded = false;
   }
   /** False where no process can be started at all (no Node in this app). */
   get available() {
@@ -3964,6 +4186,7 @@ var DesktopBridge = class {
     this.facts = null;
     this.finding = null;
     this.probing = null;
+    this.runtimeExcluded = false;
   }
   /** What has been found so far, without looking for anything. */
   known() {
@@ -4067,6 +4290,7 @@ var DesktopBridge = class {
       gitPath: facts.git.path,
       repoDir: facts.repoDir,
       vaultInRepo: facts.vaultInRepo,
+      runtimeInRepo: this.runtimeInVault === "" ? "" : facts.vaultInRepo === "" ? this.runtimeInVault : `${facts.vaultInRepo}/${this.runtimeInVault}`,
       repoProblem: facts.repoProblem,
       login: () => this.login(),
       loginKnown: () => facts.loginTried === null ? null : facts.login !== null,
@@ -4103,6 +4327,10 @@ var DesktopBridge = class {
       resolve: (base, p) => node.path.resolve(base, p),
       now: () => /* @__PURE__ */ new Date()
     };
+    if (!this.runtimeExcluded && facts.repoDir !== "") {
+      this.runtimeExcluded = true;
+      await excludeRuntimeDir(deps);
+    }
     return runDirect(req, deps);
   }
 };
@@ -9434,15 +9662,15 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
     const path = scope.kind === "group" ? "" : scope.path;
     const targets = () => scope.kind === "folder" || scope.kind === "group" ? this.pathsUnder(path, scope.group) : [path];
     const entries = buildMenuEntries(scope, {
-      menuGitignore: !desktop && this.deviceSettings.menuGitignore,
+      menuGitignore: this.deviceSettings.menuGitignore,
       menuSparse: !desktop && this.deviceSettings.menuSparse,
-      menuExclude: !desktop && this.deviceSettings.menuExclude,
+      menuExclude: this.deviceSettings.menuExclude,
       ignored: single2 && this.isGitignored(path),
       sparseExcluded: single2 && this.isSparseExcluded(path),
       excluded: single2 && this.isExcluded(path),
       // The entry is only honest when the runner can serve it; 0 (never heard
       // from a runner) also stays silent rather than offering a refusal.
-      untrack: !desktop && this.lastRunnerVersion >= 14,
+      untrack: this.lastRunnerVersion >= 14,
       remoteMappable: scope.kind === "file-at-commit" && remoteFileUrl(this.lastRemoteUrl, scope.path, scope.hash) !== null,
       absolutePathAvailable: this.absolutePathOf(".") !== null
     });
@@ -11773,7 +12001,7 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
     if (!import_obsidian17.Platform.isDesktopApp || !(import_obsidian17.Platform.isMacOS || import_obsidian17.Platform.isWin)) return;
     const adapter = this.app.vault.adapter;
     const vaultDir = typeof adapter.getBasePath === "function" ? adapter.getBasePath() : "";
-    const desktop = new DesktopBridge(import_obsidian17.Platform.isWin ? "win32" : "darwin", vaultDir, () => this.store.getValue(DESKTOP_GIT_PATH_KEY) ?? "");
+    const desktop = new DesktopBridge(import_obsidian17.Platform.isWin ? "win32" : "darwin", vaultDir, () => this.store.getValue(DESKTOP_GIT_PATH_KEY) ?? "", void 0, new RuntimePaths(this.app.vault.configDir).root);
     if (vaultDir !== "" && desktop.available) this.desktop = desktop;
   }
   makeTransport() {

@@ -174,55 +174,27 @@ export class NativeGitBridgeSettingTab extends PluginSettingTab {
 
   // ------------------------------------------------------------ definitions
 
-  /** Limit desktop settings to operations the local backend supports. */
+  /**
+   * Show desktop Git discovery first. Omit controls that depend on Android or
+   * Termux.
+   */
   private desktopItems(): SettingDefinitionItem[] {
+    const named = (items: SettingGroupItem[], ...names: string[]): SettingDefinition[] =>
+      names.flatMap((n) => items.filter((i): i is SettingDefinition => "name" in i && i.name === n));
+    const reworded = (items: SettingDefinition[], desc: string): SettingDefinition[] =>
+      items.map((i) => ({ ...i, desc }));
+    const page = (name: string, desc: string, items: SettingDefinitionItem[]): SettingDefinitionPage => ({
+      type: "page",
+      name,
+      desc,
+      items,
+    });
+    const automatic = this.automaticItems();
+    const look = this.notificationItems();
+    const menu = this.menuItems();
+    const advanced = this.advancedItems();
     return [
-      block("This computer", (el) => {
-        el.createEl("p", {
-          cls: "ngb-settings-note",
-          text:
-            "On this computer the plugin starts the git that is already installed and uses a login that already " +
-            "exists. It stores no password and no token. Status, sync, staging, discarding, history, diffs with " +
-            "their per-block buttons and conflict resolution work here; the ignore and sparse rules, setting up " +
-            "a repository and repair work on Android only.",
-        });
-        const found = el.createEl("p", { cls: "ngb-settings-note", text: "Looking for git…" });
-        const desktop = this.plugin.desktop;
-        const show = async (): Promise<void> => {
-          if (desktop === null) return;
-          const facts = await desktop.discover();
-          const lines = [
-            facts.git ? `Git: ${facts.git.path} (version ${facts.git.version})` : "Git: not found.",
-            facts.repoDir
-              ? `Repository: ${facts.repoDir}`
-              : facts.repoProblem
-                ? `Repository: git refuses this folder. ${facts.repoProblem}`
-                : "Repository: this vault is not inside one.",
-            facts.loginTried === null
-              ? "Login: not asked yet. The first fetch finds out."
-              : facts.login
-                ? `Login: ${facts.login.label}.`
-                : "Login: none of the logins on this computer was accepted. Sign in once with Git Credential " +
-                  "Manager or GitHub CLI (gh auth login), then press Look again.",
-          ];
-          found.empty();
-          for (const line of lines) found.createDiv({ text: line });
-        };
-        void show();
-
-        const row = el.createDiv({ cls: "ngb-settings-note" });
-        row.createEl("label", { text: "Path to git, if it was not found: " });
-        const input = row.createEl("input", { type: "text" });
-        input.placeholder = Platform.isWin ? "C:\\Program Files\\Git\\cmd\\git.exe" : "/opt/homebrew/bin/git";
-        input.value = this.plugin.store.getValue(DESKTOP_GIT_PATH_KEY) ?? "";
-        const again = row.createEl("button", { text: "Look again" });
-        again.addEventListener("click", () => {
-          this.plugin.store.setValue(DESKTOP_GIT_PATH_KEY, input.value.trim());
-          desktop?.forget();
-          found.setText("Looking for git…");
-          void show();
-        });
-      }),
+      this.thisComputerBlock(),
       {
         name: "Enable on this computer",
         desc:
@@ -230,8 +202,173 @@ export class NativeGitBridgeSettingTab extends PluginSettingTab {
           "automatic sync. If another Git plugin already syncs this vault, switch one of the two off.",
         control: { type: "toggle", key: "device.enabledOnThisDevice" },
       },
-      ...this.remoteItems(),
+      note(
+        "Everything below is stored on this computer only, except where a row says it is shared: those " +
+          "travel with the vault in data.json."
+      ),
+      page("Automatic", "What the plugin does by itself: on opening, on a timer, when the window loses focus.", [
+        ...named(automatic, "When Obsidian opens"),
+        ...reworded(
+          named(automatic, "Sync when Obsidian goes to the background"),
+          "Queues a sync when the Obsidian window loses focus or is hidden. Nothing is queued when there is " +
+            "nothing local to send, and the minimum interval below still applies."
+        ),
+        ...reworded(
+          named(automatic, "Periodic sync while Obsidian is open (minutes, 0 = off)"),
+          "Every tick first asks what the plugin already knows: edits since the last sync, uncommitted changes, " +
+            "commits the remote does not have. A tick with nothing local to send is skipped without starting git."
+        ),
+        ...named(automatic, "Minimum interval between automatic syncs (minutes)"),
+      ]),
+      page("Commit", "Message templates and what each automatic commit is called.", this.commitMessageItems()),
+      page("Sync", "Which of pull, commit and push this computer may do.", this.remoteItems()),
+      page("Repository rules", "Protected paths, .gitignore and .git/info/exclude.", [
+        this.protectedPathsPage(),
+        this.gitignorePage(),
+        this.excludePage(),
+      ]),
+      page("Views", "The Git panel, the diff pane and the conflict pane.", [
+        {
+          type: "group",
+          heading: "Source control view",
+          items: [
+            ...named(menu, "Rows shown per group", "Delete new files permanently"),
+            ...named(look, "Git signs in the file explorer"),
+            ...reworded(
+              named(look, "Auto-refresh status (seconds)"),
+              "While the Git panel is open, run a status this often to pick up changes made outside Obsidian. " +
+                "0 disables it. Each refresh starts git several times."
+            ),
+          ],
+        },
+        {
+          type: "group",
+          heading: "Diff view",
+          items: [
+            ...named(
+              look,
+              "Wrap long lines",
+              "Show invisible characters in diffs",
+              "Compare changed lines by",
+              "Keep line selection when opening another file",
+              "Diff size limit",
+              "Custom colours in the diff and conflict panes",
+              "Colours (dark theme)",
+              "Colours (light theme)"
+            ),
+          ],
+        },
+        { type: "group", heading: "Conflict view", items: named(look, "Show raw conflict markers") },
+      ]),
+      page("Interface", "The file menu and how results are reported.", [
+        {
+          type: "group",
+          heading: "File context menu",
+          items: [
+            ...named(menu, "Show .gitignore commands", "Show .git exclude commands"),
+            ...named(look, "Name the file above the Git menu"),
+          ],
+        },
+        {
+          type: "group",
+          heading: "Messages",
+          items: [
+            ...named(look, "Show a result window on success"),
+            ...reworded(
+              named(look, "Short messages"),
+              "Where brief informational messages go: Obsidian's own notice, the Git panel, or the log only."
+            ),
+          ],
+        },
+      ]),
+      page("Advanced", "Where git is, how long to wait for it, and the tools for when something is wrong.", [
+        this.gitPathRow(),
+        ...reworded(
+          named(advanced, "Operation timeout (seconds)"),
+          `How long to wait for git before giving up. Default ${DEFAULT_DEVICE_SETTINGS.opTimeoutSeconds}. ` +
+            `Fetch, pull, push and sync never get less than ${MIN_NETWORK_TIMEOUT_SECONDS}s whatever is set here: ` +
+            "those wait for a network, not for git."
+        ),
+        ...named(advanced, "Reset device-local settings"),
+        {
+          type: "group",
+          heading: "Debugging",
+          items: [
+            {
+              name: "Run diagnostics",
+              desc: "What the plugin sees on this computer: git, the repository, the login, the versions. Nothing secret is in it.",
+              action: () => void this.plugin.cmdDiagnostics(),
+            },
+            ...reworded(named(advanced, "Operation log"), "Recent operations, with URLs redacted. Also the 'Open operation log' command."),
+          ],
+        },
+      ]),
     ];
+  }
+
+  /** What was found on this computer: the git, the repository, the login. */
+  private thisComputerBlock(): SettingDefinition {
+    return block("This computer", (el) => {
+      el.createEl("p", {
+        cls: "ngb-settings-note",
+        text:
+          "On this computer the plugin starts the git that is already installed and uses a login that already " +
+          "exists. It stores no password and no token. Hiding folders with the sparse rules, setting up a " +
+          "repository and repair work on Android only.",
+      });
+      const found = el.createEl("p", { cls: "ngb-settings-note", text: "Looking for git…" });
+      const desktop = this.plugin.desktop;
+      if (desktop === null) return;
+      void desktop.discover().then((facts) => {
+        const lines = [
+          facts.git
+            ? `Git: ${facts.git.path} (version ${facts.git.version})`
+            : "Git: not found. Set its path under Advanced.",
+          facts.repoDir
+            ? `Repository: ${facts.repoDir}`
+            : facts.repoProblem
+              ? `Repository: git refuses this folder. ${facts.repoProblem}`
+              : "Repository: this vault is not inside one.",
+          facts.loginTried === null
+            ? "Login: not asked yet. The first fetch finds out."
+            : facts.login
+              ? `Login: ${facts.login.label}.`
+              : "Login: none of the logins on this computer was accepted. Sign in once with Git Credential " +
+                "Manager or GitHub CLI (gh auth login), then press Look again under Advanced.",
+        ];
+        found.empty();
+        for (const line of lines) found.createDiv({ text: line });
+      });
+    });
+  }
+
+  /** The user's own path to git, and the button that makes the plugin look again. */
+  private gitPathRow(): SettingDefinition {
+    return {
+      name: "Custom Git binary path",
+      desc:
+        "Leave empty to let the plugin find git itself. Look again also forgets the login it found, for after " +
+        "you have installed git or signed in.",
+      aliases: ["git path", "git.exe"],
+      render: (setting: Setting) => {
+        let typed = this.plugin.store.getValue(DESKTOP_GIT_PATH_KEY) ?? "";
+        setting.addText((t) =>
+          t
+            .setPlaceholder(Platform.isWin ? "C:\\Program Files\\Git\\cmd\\git.exe" : "/opt/homebrew/bin/git")
+            .setValue(typed)
+            .onChange((v) => {
+              typed = v;
+            })
+        );
+        setting.addButton((b) =>
+          b.setButtonText("Look again").onClick(() => {
+            this.plugin.store.setValue(DESKTOP_GIT_PATH_KEY, typed.trim());
+            this.plugin.desktop?.forget();
+            this.update();
+          })
+        );
+      },
+    };
   }
 
   getSettingDefinitions(): SettingDefinitionItem[] {
@@ -574,6 +711,7 @@ export class NativeGitBridgeSettingTab extends PluginSettingTab {
     // came back from the last change — no round trip to open the page. The
     // "Reload from Termux" row is for a file changed outside the plugin.
     const entries = parseIgnoreEntries(this.plugin.currentGitignoreLines().join("\n"));
+    const reload = this.reloadWording();
     return {
       type: "page",
       name: ".gitignore",
@@ -583,7 +721,7 @@ export class NativeGitBridgeSettingTab extends PluginSettingTab {
         {
           type: "list",
           heading: "Entries",
-          emptyState: "No entries, or the file has not been read yet — Reload from Termux reads it.",
+          emptyState: `No entries, or the file has not been read yet. ${reload.name} reads it.`,
           items: entries.map((e) => ({ name: e })),
           onDelete: (index) => {
             const e = entries[index];
@@ -597,27 +735,24 @@ export class NativeGitBridgeSettingTab extends PluginSettingTab {
               ),
           },
         },
-        {
-          name: "Reload from Termux",
-          desc: "Read the file again through the runner (one round trip). The list above is the copy the last status brought.",
-          action: () => void this.plugin.loadGitignore().then(() => this.update()),
-        },
+        { ...reload, action: () => void this.plugin.loadGitignore().then(() => this.update()) },
       ],
     };
   }
 
   private excludePage(): SettingDefinitionPage {
     const entries = this.plugin.currentExcludeLines();
+    const reload = this.reloadWording();
     return {
       type: "page",
       name: ".git/info/exclude",
-      desc: "Local ignore rules stored inside .git — they never reach the remote or other devices. Managed through the Termux runner.",
+      desc: "Local ignore rules stored inside .git. They never reach the remote or other devices.",
       displayValue: () => `${this.plugin.currentExcludeLines().length} entries · this clone only`,
       items: [
         {
           type: "list",
           heading: "Entries",
-          emptyState: "No entries, or the file has not been read yet. Reload from Termux reads it.",
+          emptyState: `No entries, or the file has not been read yet. ${reload.name} reads it.`,
           items: entries.map((e) => ({ name: e })),
           onDelete: (index) => {
             const e = entries[index];
@@ -633,13 +768,19 @@ export class NativeGitBridgeSettingTab extends PluginSettingTab {
               ),
           },
         },
-        {
-          name: "Reload from Termux",
-          desc: "Read the file again through the runner (one round trip). The list above is the copy the last status brought.",
-          action: () => void this.plugin.refreshExcludeList().then(() => this.update()),
-        },
+        { ...reload, action: () => void this.plugin.refreshExcludeList().then(() => this.update()) },
       ],
     };
+  }
+
+  /** The row that reads a rule file again, worded for whoever does the reading on this device. */
+  private reloadWording(): { name: string; desc: string } {
+    return this.plugin.bridgeKind === "direct"
+      ? { name: "Reload from disk", desc: "Read the file again. The list above is the copy the last status brought." }
+      : {
+          name: "Reload from Termux",
+          desc: "Read the file again through the runner (one round trip). The list above is the copy the last status brought.",
+        };
   }
 
   /** One-line text prompt for the add rows; `onDone` may be async. */

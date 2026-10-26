@@ -6,11 +6,13 @@ import { afterAll, describe, expect, it } from "vitest";
 import { RUNNER_SHIPPED_VERSION } from "../src/constants";
 import {
   DIRECT_ACTIONS,
+  excludeRuntimeDir,
   patchPaths,
   runDirect,
   STATUS_FIELDS,
   trimDiffToHunks,
   validCommitish,
+  validIgnorePattern,
   validRelPath,
   type DirectDeps,
 } from "../src/desktop/directBackend";
@@ -60,6 +62,7 @@ function deps(over: Partial<DirectDeps> = {}): DirectDeps {
     gitPath: "git",
     repoDir: "",
     vaultInRepo: "",
+    runtimeInRepo: "",
     login: async () => null,
     loginKnown: () => null,
     readText: async (p) => {
@@ -117,7 +120,7 @@ describe("what the desktop does not do yet", () => {
         return { code: 0, stdout: "", stderr: "" };
       },
     });
-    for (const action of ["untrack-file", "gitignore-add", "sparse-exclude-add", "repair-refetch", "clone-into-vault"]) {
+    for (const action of ["sparse-exclude-add", "hide-outside-vault", "unstage-protected", "repair-refetch", "clone-into-vault"]) {
       expect(DIRECT_ACTIONS.has(action)).toBe(false);
       const res = await runDirect(req(action), d);
       expect(res.ok).toBe(false);
@@ -850,5 +853,144 @@ describe.skipIf(!haveGit)("discarding and single blocks of a diff against a real
     res = await run("exclude-add", { path: ".trash" });
     expect(readFileSync(exclude, "utf8")).toBe("# local rules\n/old\n/.trash\n");
     expect((await run("exclude-add", { path: "../x" })).error?.code).toBe("BAD_REQUEST");
+  });
+});
+
+describe("validIgnorePattern", () => {
+  it("takes what git takes as a rule and refuses what would damage the file", () => {
+    for (const p of ["*.tmp", "!keep.md", "build/", "/Notes/Private", "з пробілом/*.md"]) expect(validIgnorePattern(p)).toBe(true);
+    for (const p of ["", "a\nb", "a\rb", "a\u0000b", "x".repeat(513)]) expect(validIgnorePattern(p)).toBe(false);
+  });
+});
+
+describe.skipIf(!haveGit)("ignore rules, stop-tracking and the sparse check against a real repository", { timeout: 60_000 }, () => {
+  const root = mkdtempSync(join(tmpdir(), "ngb-direct-rules-"));
+  const repo = join(root, "repo");
+  const g = (...args: string[]): string =>
+    execFileSync("git", ["-c", "user.name=T", "-c", "user.email=t@example.com", ...args], { cwd: repo, encoding: "utf8" });
+  const d = (): DirectDeps => deps({ exec: realExec, repoDir: repo });
+  const protectedPaths = ["Notes/Private"];
+  const statusOf = (data: Record<string, string> | undefined) => parseStatusPorcelainV2(data!["branchInfo"]!);
+  const run = (action: string, args: Record<string, unknown> = {}) => runDirect(req(action, { protectedPaths, ...args }), d());
+  const file = (...parts: string[]): string => join(repo, ...parts);
+  const text = (...parts: string[]): string => readFileSync(file(...parts), "utf8");
+
+  mkdirSync(join(repo, "Notes", "Private"), { recursive: true });
+  g("init", "-q", "-b", "main");
+  g("config", "core.autocrlf", "false");
+  writeFileSync(file("Notes", "a.md"), "a\n");
+  writeFileSync(file("Notes", "[x].md"), "glob\n");
+  writeFileSync(file("Notes", "Private", "p.md"), "p\n");
+  writeFileSync(file(".gitignore"), "*.log\r\nbuild/");
+  g("add", ".");
+  g("commit", "-q", "-m", "first");
+
+  afterAll(() => rmSync(root, { recursive: true, force: true }));
+
+  it("adds a .gitignore rule once, on its own line, in the file's own line endings", async () => {
+    writeFileSync(file("scratch.tmp"), "t\n");
+    let res = await run("gitignore-add", { pattern: "*.tmp" });
+    expect(text(".gitignore")).toBe("*.log\r\nbuild/\r\n*.tmp\r\n");
+    expect(res.data!["gitignoreList"]).toBe("*.log\r\nbuild/\r\n*.tmp");
+    expect(statusOf(res.data).untracked).toEqual([]);
+    res = await run("gitignore-add", { pattern: "*.tmp" });
+    expect(text(".gitignore")).toBe("*.log\r\nbuild/\r\n*.tmp\r\n");
+    expect((await run("gitignore-list")).data).toEqual({ gitignoreList: "*.log\r\nbuild/\r\n*.tmp" });
+    expect((await run("gitignore-add", { pattern: "a\nb" })).error?.code).toBe("BAD_REQUEST");
+  });
+
+  it("removes exactly the rule that was named and leaves the others as they were", async () => {
+    const res = await run("gitignore-remove", { pattern: "*.tmp" });
+    expect(text(".gitignore")).toBe("*.log\r\nbuild/\r\n");
+    expect(statusOf(res.data).untracked).toEqual(["scratch.tmp"]);
+    await run("gitignore-remove", { pattern: "*.lo" });
+    expect(text(".gitignore")).toBe("*.log\r\nbuild/\r\n");
+    rmSync(file("scratch.tmp"));
+    g("checkout", "-q", "--", ".gitignore");
+  });
+
+  it("removes an exclude line in any of the spellings it may have", async () => {
+    const exclude = file(".git", "info", "exclude");
+    writeFileSync(exclude, "# local\n/Drafts\nDrafts/\n/Other\n");
+    const res = await run("exclude-remove", { path: "Drafts" });
+    expect(readFileSync(exclude, "utf8")).toBe("# local\n/Other\n");
+    expect(res.data!["excludeList"]).toBe("# local\n/Other");
+    expect((await run("exclude-list")).data).toEqual({ excludeList: "# local\n/Other" });
+  });
+
+  it("stops tracking one file, keeps it on disk, and never takes a pattern for a name", async () => {
+    // "[x].md" as a pattern would also match a file called "x.md".
+    writeFileSync(file("Notes", "x.md"), "x\n");
+    g("add", "Notes/x.md");
+    g("commit", "-q", "-m", "x");
+    const res = await run("untrack-file", { path: "Notes/[x].md" });
+    expect(res.data!["untrackedPath"]).toBe("Notes/[x].md");
+    expect(text("Notes", "[x].md")).toBe("glob\n");
+    expect(g("ls-files").split("\n")).toContain("Notes/x.md");
+    expect(g("ls-files").split("\n")).not.toContain("Notes/[x].md");
+    expect(statusOf(res.data).staged.map((e) => e.path)).toEqual(["Notes/[x].md"]);
+
+    expect((await run("untrack-file", { path: "Notes" })).error?.code).toBe("BAD_REQUEST");
+    expect((await run("untrack-file", { path: "Notes/none.md" })).error?.code).toBe("BAD_REQUEST");
+    expect((await run("untrack-file", { path: "Notes/Private/p.md" })).error?.code).toBe("SAFETY_BLOCKED");
+    g("reset", "-q", "--hard");
+  });
+
+  it("reports what the gate would look at, and refuses to reapply rules that are not there", async () => {
+    let res = await run("verify-sparse-safety");
+    expect(res.data).toEqual({ statusProtected: "", stagedProtected: "", protectedPaths: "Notes/Private" });
+    writeFileSync(file("Notes", "Private", "new.md"), "n\n");
+    res = await run("verify-sparse-safety");
+    expect(res.data!["statusProtected"]).toBe("?? Notes/Private/new.md");
+    expect((await runDirect(req("verify-sparse-safety"), d())).error?.code).toBe("BAD_REQUEST");
+    rmSync(file("Notes", "Private", "new.md"));
+
+    expect((await run("sparse-reapply")).error?.message).toContain("not enabled");
+    g("sparse-checkout", "set", "--no-cone", "/*", "!/Notes/Private/");
+    res = await run("sparse-reapply");
+    expect(res.ok).toBe(true);
+    expect(res.data!["sparseList"]).toBe("/*\n!/Notes/Private/");
+    expect(existsSync(file("Notes", "Private", "p.md"))).toBe(false);
+  });
+});
+
+describe.skipIf(!haveGit)("the plugin's own queue folder stays out of the repository", { timeout: 60_000 }, () => {
+  const root = mkdtempSync(join(tmpdir(), "ngb-direct-runtime-"));
+  const repo = join(root, "repo");
+  const runtime = ".obsidian/plugins/native-git-bridge/runtime";
+  const g = (...args: string[]): string =>
+    execFileSync("git", ["-c", "user.name=T", "-c", "user.email=t@example.com", ...args], { cwd: repo, encoding: "utf8" });
+  const d = (): DirectDeps => deps({ exec: realExec, repoDir: repo, runtimeInRepo: runtime });
+  const queued = (name: string): string => join(repo, ...runtime.split("/"), "requests", name);
+
+  mkdirSync(join(repo, ...runtime.split("/"), "requests"), { recursive: true });
+  g("init", "-q", "-b", "main");
+  g("config", "user.name", "T");
+  g("config", "user.email", "t@example.com");
+  writeFileSync(join(repo, "note.md"), "one\n");
+  // What an earlier build did: a request file went into a commit.
+  writeFileSync(queued("r-old.json"), "{}\n");
+  g("add", ".");
+  g("commit", "-q", "-m", "first, with a queue file in it");
+
+  afterAll(() => rmSync(root, { recursive: true, force: true }));
+
+  it("writes the exclude line once, and new queue files stop showing as changes", async () => {
+    await excludeRuntimeDir(d());
+    await excludeRuntimeDir(d());
+    const exclude = readFileSync(join(repo, ".git", "info", "exclude"), "utf8");
+    expect(exclude.split("\n").filter((l) => l === `/${runtime}/`)).toHaveLength(1);
+    writeFileSync(queued("r-new.json"), "{}\n");
+    const res = await runDirect(req("status"), d());
+    expect(parseStatusPorcelainV2(res.data!["branchInfo"]!).untracked).toEqual([]);
+  });
+
+  it("a commit takes the old queue file out of the repository and leaves it on disk", async () => {
+    writeFileSync(join(repo, "note.md"), "one\ntwo\n");
+    const res = await runDirect(req("commit", { message: "edit" }), d());
+    expect(res.data).toMatchObject({ committed: "true" });
+    expect(g("ls-files").trim().split("\n")).toEqual(["note.md"]);
+    expect(existsSync(queued("r-old.json"))).toBe(true);
+    expect(g("status", "--porcelain")).toBe("");
   });
 });

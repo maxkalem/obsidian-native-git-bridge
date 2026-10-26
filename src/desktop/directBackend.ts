@@ -34,6 +34,14 @@ export const DIRECT_ACTIONS: ReadonlySet<string> = new Set([
   "reset-all",
   "apply-patch",
   "exclude-add",
+  "exclude-remove",
+  "exclude-list",
+  "gitignore-list",
+  "gitignore-add",
+  "gitignore-remove",
+  "untrack-file",
+  "verify-sparse-safety",
+  "sparse-reapply",
 ]);
 
 export interface DirectDeps {
@@ -43,6 +51,12 @@ export interface DirectDeps {
   repoDir: string;
   /** Where the vault sits below `repoDir`, forward slashes, empty when they are the same folder. */
   vaultInRepo: string;
+  /**
+   * The plugin's own queue folder (requests, results, progress), relative to
+   * the repository; empty when there is none to speak of. It is state of
+   * this computer and must never be committed.
+   */
+  runtimeInRepo: string;
   /** The login source to run network commands with; null leaves git to its configuration. */
   login: () => Promise<LoginSource | null>;
   /**
@@ -161,6 +175,9 @@ const READ_ONLY_ACTIONS: ReadonlySet<string> = new Set([
   "show-file-at-commit",
   "diff-file",
   "push-check",
+  "exclude-list",
+  "gitignore-list",
+  "verify-sparse-safety",
 ]);
 
 /**
@@ -184,7 +201,7 @@ async function dispatch(req: BridgeRequest, deps: DirectDeps): Promise<Record<st
   if (!DIRECT_ACTIONS.has(req.action)) {
     throw fail(
       "UNSUPPORTED",
-      `'${req.action}' is not available on this computer yet. It works on Android; on a desktop this plugin serves the repository's state, fetch, pull, commit, push, sync, staging, discarding, history, diffs and conflict resolution.`
+      `'${req.action}' is not available on this computer yet. It works on Android; on a desktop this plugin serves the repository's state, fetch, pull, commit, push, sync, staging, discarding, history, diffs, conflict resolution, the ignore rules and stop-tracking.`
     );
   }
   if (req.action === "ping") {
@@ -239,6 +256,14 @@ async function dispatch(req: BridgeRequest, deps: DirectDeps): Promise<Record<st
   if (req.action === "reset-all") return actionRestoreEverything(req, deps, true);
   if (req.action === "apply-patch") return actionApplyPatch(req, deps);
   if (req.action === "exclude-add") return actionExcludeAdd(req, deps);
+  if (req.action === "exclude-remove") return actionExcludeRemove(req, deps);
+  if (req.action === "exclude-list") return { excludeList: await readRuleFile(deps, await excludeFile(deps)) };
+  if (req.action === "gitignore-list") return { gitignoreList: await readRuleFile(deps, gitignoreFile(deps)) };
+  if (req.action === "gitignore-add") return actionGitignoreChange(req, deps, true);
+  if (req.action === "gitignore-remove") return actionGitignoreChange(req, deps, false);
+  if (req.action === "untrack-file") return actionUntrackFile(req, deps);
+  if (req.action === "verify-sparse-safety") return actionVerifySparseSafety(req, deps);
+  if (req.action === "sparse-reapply") return actionSparseReapply(deps);
   return collectStatusFields(deps);
 }
 
@@ -661,23 +686,127 @@ async function actionApplyPatch(req: BridgeRequest, deps: DirectDeps): Promise<R
   };
 }
 
+// ---- the two rule files: .git/info/exclude and .gitignore -------------------
+
+async function excludeFile(deps: DirectDeps): Promise<string> {
+  const rel = await out(deps, ["rev-parse", "--git-path", "info/exclude"]);
+  if (rel === "") throw fail("GIT_FAILED", "Could not find the exclude file.");
+  return deps.resolve(deps.repoDir, rel);
+}
+
+function gitignoreFile(deps: DirectDeps): string {
+  return deps.resolve(deps.repoDir, ".gitignore");
+}
+
+async function readRuleFile(deps: DirectDeps, file: string): Promise<string> {
+  return stripTrailingNewlines((await deps.readText(file)) ?? "");
+}
+
+/**
+ * Preserve existing line endings and terminate the last line before appending a
+ * new rule.
+ */
+async function addRuleLine(deps: DirectDeps, file: string, line: string, what: string): Promise<void> {
+  const current = (await deps.readText(file)) ?? "";
+  if (current.split(/\r?\n/).includes(line)) return;
+  const eol = current.includes("\r\n") ? "\r\n" : "\n";
+  const base = current === "" || current.endsWith("\n") ? current : current + eol;
+  if (!(await deps.writeText(file, `${base}${line}${eol}`))) throw fail("GIT_FAILED", `Could not write ${what}.`);
+}
+
+/** Drop every line that is exactly one of `lines`; every other line stays as it is, ending included. */
+async function removeRuleLines(deps: DirectDeps, file: string, lines: readonly string[], what: string): Promise<void> {
+  const current = await deps.readText(file);
+  if (current === null) return;
+  const kept = current.split(/(?<=\n)/).filter((l) => !lines.includes(l.replace(/\r?\n$/, "")));
+  const next = kept.join("");
+  if (next === current) return;
+  if (!(await deps.writeText(file, next))) throw fail("GIT_FAILED", `Could not write ${what}.`);
+}
+
 /**
  * Add a local exclusion before moving files to vault trash so a later git add
  * cannot stage them again.
  */
 async function actionExcludeAdd(req: BridgeRequest, deps: DirectDeps): Promise<Record<string, string>> {
   const path = pathArg(req);
-  const rel = await out(deps, ["rev-parse", "--git-path", "info/exclude"]);
-  if (rel === "") throw fail("GIT_FAILED", "Could not find the exclude file.");
-  const file = deps.resolve(deps.repoDir, rel);
-  const current = (await deps.readText(file)) ?? "";
-  if (!current.split(/\r?\n/).includes(`/${path}`)) {
-    // A file whose last line has no newline would have the new entry glued
-    // onto that line, turning two rules into one that means neither.
-    const base = current === "" || current.endsWith("\n") ? current : current + "\n";
-    if (!(await deps.writeText(file, `${base}/${path}\n`))) throw fail("GIT_FAILED", "Could not write the exclude file.");
-  }
+  await addRuleLine(deps, await excludeFile(deps), `/${path}`, "the exclude file");
   return collectStatusFields(deps);
+}
+
+async function actionExcludeRemove(req: BridgeRequest, deps: DirectDeps): Promise<Record<string, string>> {
+  const path = pathArg(req);
+  // The four spellings one path can have been written in, by this plugin or by hand.
+  await removeRuleLines(deps, await excludeFile(deps), [`/${path}`, path, `/${path}/`, `${path}/`], "the exclude file");
+  return collectStatusFields(deps);
+}
+
+/**
+ * Allow ignore syntax but reject oversized rules, control characters and
+ * embedded line breaks.
+ */
+export function validIgnorePattern(p: string): boolean {
+  if (p === "" || p.length > 512) return false;
+  // eslint-disable-next-line no-control-regex
+  return !/[\u0000-\u001f\u007f]/.test(p);
+}
+
+/**
+ * `.gitignore` is tracked, unlike the exclude file, so a change to it
+ * travels to every other device. The plugin has asked the user by name
+ * before it sends this.
+ */
+async function actionGitignoreChange(req: BridgeRequest, deps: DirectDeps, add: boolean): Promise<Record<string, string>> {
+  const pattern = strArg(req, "pattern");
+  if (!validIgnorePattern(pattern)) throw fail("BAD_REQUEST", "Invalid .gitignore pattern.");
+  if (add) await addRuleLine(deps, gitignoreFile(deps), pattern, ".gitignore");
+  else await removeRuleLines(deps, gitignoreFile(deps), [pattern], ".gitignore");
+  return collectStatusFields(deps);
+}
+
+/**
+ * Stop tracking one file and keep it on disk. The index gets a staged
+ * deletion for the user to commit; the file itself is untouched and becomes
+ * untracked, which is the state an ignore rule can finally act on.
+ */
+async function actionUntrackFile(req: BridgeRequest, deps: DirectDeps): Promise<Record<string, string>> {
+  const path = pathArg(req);
+  refuseIfProtected(path, protectedPathsOf(req));
+  // An exact index entry. A path may hold glob characters and a folder
+  // matches its children; either way git would otherwise answer for
+  // something other than what was named.
+  const entries = splitNul((await git(deps, ["ls-files", "-z", "--", path])).stdout);
+  if (!entries.includes(path)) throw fail("BAD_REQUEST", `Not a tracked file: ${path}`);
+  const res = await git(deps, ["update-index", "--force-remove", "--", path]);
+  if (res.code !== 0) throw fail("GIT_FAILED", "git update-index --force-remove failed.", res);
+  return { ...(await collectStatusFields(deps)), untrackedPath: path };
+}
+
+// ---- sparse checkout: the check and the reapply -----------------------------
+
+/** What the safety gate looks at, reported and not judged. */
+async function actionVerifySparseSafety(req: BridgeRequest, deps: DirectDeps): Promise<Record<string, string>> {
+  const protectedPaths = protectedPathsOf(req);
+  if (protectedPaths.length === 0) throw fail("BAD_REQUEST", "No protectedPaths provided.");
+  const status = stripTrailingNewlines(
+    (await git(deps, ["status", "--porcelain=v1", "-uall", "--", ...protectedPaths])).stdout
+  );
+  const staged = stripTrailingNewlines(
+    (await git(deps, ["diff", "--cached", "--name-status", "--", ...protectedPaths])).stdout
+  );
+  return { statusProtected: status, stagedProtected: staged, protectedPaths: protectedPaths.join("\n") };
+}
+
+async function actionSparseReapply(deps: DirectDeps): Promise<Record<string, string>> {
+  if ((await out(deps, ["config", "--get", "core.sparseCheckout"])) !== "true") {
+    throw fail("GIT_FAILED", "core.sparseCheckout is not enabled in this repository.");
+  }
+  const res = await git(deps, ["sparse-checkout", "reapply"]);
+  if (res.code !== 0) throw fail("GIT_FAILED", "git sparse-checkout reapply failed.", res);
+  return {
+    reapplyOutput: stripTrailingNewlines(res.stdout),
+    sparseList: await out(deps, ["sparse-checkout", "list"]),
+  };
 }
 
 // ---- what the mutating actions share ---------------------------------------
@@ -741,9 +870,31 @@ async function safetyGate(deps: DirectDeps, protectedPaths: readonly string[]): 
   }).with({ statusProtected: status, stagedProtected: staged });
 }
 
-/** Stage everything except the protected paths, which this plugin never stages. */
-function stageAllExceptProtected(deps: DirectDeps, protectedPaths: readonly string[]): Promise<ExecResult> {
-  return git(deps, ["add", "-A", "--", ".", ...protectedPaths.map((p) => `:(exclude)${p}`)]);
+/**
+ * Skip protected paths and the queue. Remove previously tracked queue files from
+ * the index only.
+ */
+async function stageAllExceptProtected(deps: DirectDeps, protectedPaths: readonly string[]): Promise<ExecResult> {
+  const added = await git(deps, ["add", "-A", "--", ".", ...protectedPaths.map((p) => `:(exclude)${p}`)]);
+  const runtime = deps.runtimeInRepo;
+  if (added.code !== 0 || !validRelPath(runtime)) return added;
+  if (protectedPaths.some((p) => isUnder(runtime, p) || isUnder(p, runtime))) return added;
+  if ((await git(deps, ["ls-files", "-z", "--", runtime])).stdout === "") return added;
+  const dropped = await git(deps, ["rm", "-r", "-q", "--cached", "--ignore-unmatch", "--", runtime]);
+  return dropped.code === 0 ? added : dropped;
+}
+
+/**
+ * Exclude the queue locally. Status must still work if the exclude file cannot
+ * be updated.
+ */
+export async function excludeRuntimeDir(deps: DirectDeps): Promise<void> {
+  if (deps.repoDir === "" || !validRelPath(deps.runtimeInRepo)) return;
+  try {
+    await addRuleLine(deps, await excludeFile(deps), `/${deps.runtimeInRepo}/`, "the exclude file");
+  } catch {
+    /* the status shows the folder as untracked, which is the worst of it */
+  }
 }
 
 /** True when git has both a name and an email to commit with. Names of keys only, never values. */

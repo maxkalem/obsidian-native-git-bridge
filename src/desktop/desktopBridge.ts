@@ -1,6 +1,6 @@
 import { redact } from "../ops/OperationLog";
 import type { BridgeRequest, BridgeResult } from "../types";
-import { runDirect, type DirectDeps } from "./directBackend";
+import { excludeRuntimeDir, runDirect, type DirectDeps } from "./directBackend";
 import { nodeExec, nodeRequire, stripTrailingNewlines, type Exec } from "./gitExec";
 import { gitCandidates, locateGit, type DesktopOs, type FoundGit, type LocatorEnv } from "./gitLocator";
 import { loginCandidates, probeLogin, type LoginSource } from "./loginProbe";
@@ -77,13 +77,16 @@ export class DesktopBridge {
   private facts: DesktopFacts | null = null;
   private finding: Promise<DesktopFacts> | null = null;
   private probing: Promise<LoginSource | null> | null = null;
+  private runtimeExcluded = false;
 
   constructor(
     private readonly os: DesktopOs,
     private readonly vaultDir: string,
     /** The user's own git path from the device settings, or "". */
     private readonly gitOverride: () => string,
-    private readonly node: NodeParts | null = nodeParts()
+    private readonly node: NodeParts | null = nodeParts(),
+    /** The plugin's queue folder, relative to the vault, forward slashes; "" when not known. */
+    private readonly runtimeInVault = ""
   ) {}
 
   /** False where no process can be started at all (no Node in this app). */
@@ -95,6 +98,7 @@ export class DesktopBridge {
     this.facts = null;
     this.finding = null;
     this.probing = null;
+    this.runtimeExcluded = false;
   }
 
   /** What has been found so far, without looking for anything. */
@@ -213,6 +217,12 @@ export class DesktopBridge {
       gitPath: facts.git.path,
       repoDir: facts.repoDir,
       vaultInRepo: facts.vaultInRepo,
+      runtimeInRepo:
+        this.runtimeInVault === ""
+          ? ""
+          : facts.vaultInRepo === ""
+            ? this.runtimeInVault
+            : `${facts.vaultInRepo}/${this.runtimeInVault}`,
       repoProblem: facts.repoProblem,
       login: () => this.login(),
       loginKnown: () => (facts.loginTried === null ? null : facts.login !== null),
@@ -250,6 +260,10 @@ export class DesktopBridge {
       resolve: (base, p) => node.path.resolve(base, p),
       now: () => new Date(),
     };
+    if (!this.runtimeExcluded && facts.repoDir !== "") {
+      this.runtimeExcluded = true;
+      await excludeRuntimeDir(deps);
+    }
     return runDirect(req, deps);
   }
 }

@@ -871,7 +871,9 @@ export default class NativeGitBridgePlugin extends Plugin {
 
   /** Turn the shared menu description into real Obsidian menu items. */
   private addMenuEntries(menu: Menu, scope: MenuScope): void {
-    // Hide desktop actions the selected backend cannot serve.
+    // A desktop offers only what its backend serves. Hiding a folder with
+    // the sparse rules is a runner action it does not have yet, and an entry
+    // that can only answer "not available" is worse than no entry.
     const desktop = this.bridgeKind === "direct";
     const single = scope.kind === "file";
     const path = scope.kind === "group" ? "" : scope.path;
@@ -882,15 +884,15 @@ export default class NativeGitBridgePlugin extends Plugin {
         ? this.pathsUnder(path, scope.group)
         : [path];
     const entries = buildMenuEntries(scope, {
-      menuGitignore: !desktop && this.deviceSettings.menuGitignore,
+      menuGitignore: this.deviceSettings.menuGitignore,
       menuSparse: !desktop && this.deviceSettings.menuSparse,
-      menuExclude: !desktop && this.deviceSettings.menuExclude,
+      menuExclude: this.deviceSettings.menuExclude,
       ignored: single && this.isGitignored(path),
       sparseExcluded: single && this.isSparseExcluded(path),
       excluded: single && this.isExcluded(path),
       // The entry is only honest when the runner can serve it; 0 (never heard
       // from a runner) also stays silent rather than offering a refusal.
-      untrack: !desktop && this.lastRunnerVersion >= 14,
+      untrack: this.lastRunnerVersion >= 14,
       remoteMappable:
         scope.kind === "file-at-commit" &&
         remoteFileUrl(this.lastRemoteUrl, scope.path, scope.hash) !== null,
@@ -3701,7 +3703,7 @@ export default class NativeGitBridgePlugin extends Plugin {
     // has no such method, and this branch is never reached there.
     const adapter = this.app.vault.adapter as { getBasePath?: () => string };
     const vaultDir = typeof adapter.getBasePath === "function" ? adapter.getBasePath() : "";
-    const desktop = new DesktopBridge(Platform.isWin ? "win32" : "darwin", vaultDir, () => this.store.getValue(DESKTOP_GIT_PATH_KEY) ?? "");
+    const desktop = new DesktopBridge(Platform.isWin ? "win32" : "darwin", vaultDir, () => this.store.getValue(DESKTOP_GIT_PATH_KEY) ?? "", undefined, new RuntimePaths(this.app.vault.configDir).root);
     if (vaultDir !== "" && desktop.available) this.desktop = desktop;
   }
 
