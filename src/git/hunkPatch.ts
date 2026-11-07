@@ -41,23 +41,26 @@ export function buildHunkPatch(req: HunkPatchRequest): string | null {
   let newCount = 0;
   let changes = 0;
 
+  // A line that ended in a carriage return gets it back: the patch has to
+  // name the file's lines byte for byte.
+  const end = (line: { cr?: true }): string => (line.cr ? "\r" : "");
   hunk.lines.forEach((line, i) => {
     const picked = selected === undefined || selected.has(i);
     if (line.kind === "context") {
-      body.push(` ${line.text}`);
+      body.push(` ${line.text}${end(line)}`);
       oldCount++;
       newCount++;
       return;
     }
     if (line.kind === "delete") {
       if (picked) {
-        body.push(`-${line.text}`);
+        body.push(`-${line.text}${end(line)}`);
         oldCount++;
         changes++;
       } else {
         // The line stays in the result, so it must be present on BOTH sides of
         // the patch. Dropping it instead would make git remove it as well.
-        body.push(` ${line.text}`);
+        body.push(` ${line.text}${end(line)}`);
         oldCount++;
         newCount++;
       }
@@ -65,7 +68,7 @@ export function buildHunkPatch(req: HunkPatchRequest): string | null {
     }
     // insert
     if (picked) {
-      body.push(`+${line.text}`);
+      body.push(`+${line.text}${end(line)}`);
       newCount++;
       changes++;
     }

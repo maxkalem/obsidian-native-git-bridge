@@ -1,6 +1,6 @@
 /*
 Obsidian Native Git Bridge - bundled output.
-Build: 261211.0005759
+Build: 261214.1130458
 */
 "use strict";
 var __defProp = Object.defineProperty;
@@ -27,6 +27,7 @@ __export(main_exports, {
   abortMergeFailure: () => abortMergeFailure,
   compareVersions: () => compareVersions,
   default: () => NativeGitBridgePlugin,
+  describeLockAge: () => describeLockAge,
   failureDetail: () => failureDetail,
   streamAction: () => streamAction
 });
@@ -36,7 +37,7 @@ var import_obsidian17 = require("obsidian");
 // src/constants.ts
 var PLUGIN_ID = "native-git-bridge";
 var PROTOCOL_VERSION = 1;
-var BUILD_STAMP = true ? "261211.0005759" : "dev";
+var BUILD_STAMP = true ? "261214.1130458" : "dev";
 var RUNNER_MIN_VERSION = 12;
 var RUNNER_SHIPPED_VERSION = 18;
 var COMPANION_MIN_VERSION = "0.4.1";
@@ -1705,8 +1706,9 @@ var NativeGitBridgeSettingTab = class extends import_obsidian4.PluginSettingTab 
       ]),
       page("Commit", "Message templates and what each automatic commit is called.", this.commitMessageItems()),
       page("Sync", "Which of pull, commit and push this computer may do.", this.remoteItems()),
-      page("Repository rules", "Protected paths, .gitignore and .git/info/exclude.", [
+      page("Repository rules", "Protected paths, sparse exclusions, .gitignore and .git/info/exclude.", [
         this.protectedPathsPage(),
+        this.sparsePage(),
         this.gitignorePage(),
         this.excludePage()
       ]),
@@ -1747,7 +1749,7 @@ var NativeGitBridgeSettingTab = class extends import_obsidian4.PluginSettingTab 
           type: "group",
           heading: "File context menu",
           items: [
-            ...named(menu, "Show .gitignore commands", "Show .git exclude commands"),
+            ...named(menu, "Show .gitignore commands", "Show sparse commands", "Show .git exclude commands"),
             ...named(look, "Name the file above the Git menu")
           ]
         },
@@ -1772,6 +1774,19 @@ var NativeGitBridgeSettingTab = class extends import_obsidian4.PluginSettingTab 
         ...named(advanced, "Reset device-local settings"),
         {
           type: "group",
+          heading: "Repository",
+          items: [
+            {
+              name: "Repository for this vault",
+              desc: "Create a repository here, clone an existing one into this vault, or set and change the remote.",
+              aliases: ["clone", "init", "remote", "set up repository"],
+              action: () => void this.plugin.cmdSetupRepository()
+            },
+            ...this.footprintItems()
+          ]
+        },
+        {
+          type: "group",
           heading: "Debugging",
           items: [
             {
@@ -1790,7 +1805,7 @@ var NativeGitBridgeSettingTab = class extends import_obsidian4.PluginSettingTab 
     return block("This computer", (el) => {
       el.createEl("p", {
         cls: "ngb-settings-note",
-        text: "On this computer the plugin starts the git that is already installed and uses a login that already exists. It stores no password and no token. Hiding folders with the sparse rules, setting up a repository and repair work on Android only."
+        text: "On this computer the plugin starts the git that is already installed and uses a login that already exists. It stores no password and no token."
       });
       const found = el.createEl("p", { cls: "ngb-settings-note", text: "Looking for git\u2026" });
       const desktop = this.plugin.desktop;
@@ -2085,7 +2100,7 @@ var NativeGitBridgeSettingTab = class extends import_obsidian4.PluginSettingTab 
     return {
       type: "page",
       name: "Sparse checkout exclusions",
-      desc: "Paths hidden from THIS device's working tree (non-cone sparse checkout, applied by git in Termux). Hiding never deletes anything from the repository; removing an exclusion materializes the files again.",
+      desc: "Paths hidden from THIS device's working tree (non-cone sparse checkout). Hiding never deletes anything from the repository; removing an exclusion materializes the files again.",
       displayValue: () => this.plugin.lastKnownSparse() ? `${this.plugin.deviceSettings.derivedProtectedPaths.length} hidden` : "run Status to load",
       items: [
         ...sparse && sparse.enabled === false ? [note("Sparse checkout is not enabled in this repository. Hiding the first path enables it.")] : [],
@@ -2385,7 +2400,7 @@ var NativeGitBridgeSettingTab = class extends import_obsidian4.PluginSettingTab 
   }
   footprintItems() {
     const fp = this.plugin.footprintState();
-    const fpNote = !this.plugin.footprintAvailable() ? "Needs runner v14 on this device. Update the runner in Termux, then run Status once." : fp === null ? "The repository's state has not been read yet this session \u2014 a toggle checks it first, then asks to confirm." : "";
+    const fpNote = !this.plugin.footprintAvailable() ? "Needs runner v14 on this device. Update the runner in Termux, then run Status once." : fp === null && this.plugin.bridgeKind === "direct" ? "The repository's state has not been read yet this session. A toggle checks it first, then asks to confirm." : fp === null ? "The repository's state has not been read yet this session \u2014 a toggle checks it first, then asks to confirm." : "";
     return [
       ...fpNote === "" ? [] : [note(fpNote)],
       {
@@ -3158,8 +3173,37 @@ var DIRECT_ACTIONS = /* @__PURE__ */ new Set([
   "gitignore-remove",
   "untrack-file",
   "verify-sparse-safety",
-  "sparse-reapply"
+  "sparse-reapply",
+  "sparse-exclude-add",
+  "sparse-exclude-remove",
+  "unstage-protected",
+  "hide-outside-vault",
+  "repair-reset-upstream",
+  "repair-drop-backup",
+  "abort-rebase",
+  "continue-rebase",
+  "diagnostics",
+  "identity-drop-global",
+  "init-repo",
+  "set-remote",
+  "adopt-remote",
+  "remote-branches",
+  "clone-into-vault",
+  "maintenance-scan",
+  "maintenance-prune",
+  "maintenance-repack",
+  "repo-shallow",
+  "repo-unshallow",
+  "repo-partial-enable",
+  "repo-partial-disable",
+  "repair-triage",
+  "repair-scan",
+  "repair-fetch-missing",
+  "repair-refetch",
+  "repair-stale-lock",
+  "repair-sparse-definition"
 ]);
+var BOOTSTRAP_ACTIONS = /* @__PURE__ */ new Set(["init-repo", "remote-branches", "clone-into-vault"]);
 var ActionError = class extends Error {
   constructor(info, exitCode = 1) {
     super(info.message);
@@ -3198,6 +3242,8 @@ async function runDirect(req, deps) {
   };
   try {
     const data = await dispatch(req, deps);
+    const nested = nestedLeftOut.get(deps);
+    if (nested !== void 0) data["nestedExcluded"] = nested.join("\n");
     return { ...base, ok: true, exitCode: 0, finishedAt: deps.now().toISOString(), data, error: null };
   } catch (e) {
     const err = e instanceof ActionError ? e : new ActionError({
@@ -3214,6 +3260,7 @@ async function runDirect(req, deps) {
     };
   }
 }
+var nestedLeftOut = /* @__PURE__ */ new WeakMap();
 var READ_ONLY_ACTIONS = /* @__PURE__ */ new Set([
   "ping",
   "status",
@@ -3224,7 +3271,11 @@ var READ_ONLY_ACTIONS = /* @__PURE__ */ new Set([
   "push-check",
   "exclude-list",
   "gitignore-list",
-  "verify-sparse-safety"
+  "verify-sparse-safety",
+  "diagnostics",
+  "remote-branches",
+  "maintenance-scan",
+  "repair-triage"
 ]);
 async function withStatusAfterFailure(req, deps, err) {
   if (deps.repoDir === "" || READ_ONLY_ACTIONS.has(req.action) || !DIRECT_ACTIONS.has(req.action)) return err.data;
@@ -3238,11 +3289,18 @@ async function dispatch(req, deps) {
   if (!DIRECT_ACTIONS.has(req.action)) {
     throw fail(
       "UNSUPPORTED",
-      `'${req.action}' is not available on this computer yet. It works on Android; on a desktop this plugin serves the repository's state, fetch, pull, commit, push, sync, staging, discarding, history, diffs, conflict resolution, the ignore rules and stop-tracking.`
+      `'${req.action}' is not available on this computer. It belongs to the Android setup (Termux and its saved credentials) and has no counterpart on a desktop.`
     );
   }
   if (req.action === "ping") {
     return { pong: "pong", runnerVersion: String(RUNNER_SHIPPED_VERSION), profileId: "" };
+  }
+  if (BOOTSTRAP_ACTIONS.has(req.action)) {
+    const here = { ...deps, repoDir: deps.repoDir !== "" ? deps.repoDir : deps.vaultDir };
+    if (here.repoDir === "") throw fail("REPO_MISSING", "The vault's folder is not known.");
+    if (req.action === "init-repo") return actionInitRepo(req, deps, here);
+    if (req.action === "remote-branches") return actionRemoteBranches(req, here);
+    return actionCloneIntoVault(req, deps, here);
   }
   if (deps.repoDir === "") {
     const why = deps.repoProblem ?? "";
@@ -3296,6 +3354,31 @@ async function dispatch(req, deps) {
   if (req.action === "untrack-file") return actionUntrackFile(req, deps);
   if (req.action === "verify-sparse-safety") return actionVerifySparseSafety(req, deps);
   if (req.action === "sparse-reapply") return actionSparseReapply(deps);
+  if (req.action === "sparse-exclude-add") return actionSparseExclude(req, deps, true);
+  if (req.action === "sparse-exclude-remove") return actionSparseExclude(req, deps, false);
+  if (req.action === "unstage-protected") return actionUnstageProtected(req, deps);
+  if (req.action === "hide-outside-vault") return actionHideOutsideVault(deps);
+  if (req.action === "repair-reset-upstream") return actionResetToUpstream(deps);
+  if (req.action === "repair-drop-backup") return actionDropBackup(req, deps);
+  if (req.action === "abort-rebase") return actionAbortRebase(deps);
+  if (req.action === "continue-rebase") return actionContinueRebase(deps);
+  if (req.action === "diagnostics") return actionDiagnostics(deps);
+  if (req.action === "identity-drop-global") return actionIdentityDropGlobal(deps);
+  if (req.action === "set-remote") return actionSetRemote(req, deps);
+  if (req.action === "adopt-remote") return actionAdoptRemote(req, deps);
+  if (req.action === "maintenance-scan") return actionMaintenanceScan(deps);
+  if (req.action === "maintenance-prune") return actionMaintenancePrune(req, deps);
+  if (req.action === "maintenance-repack") return actionMaintenanceRepack(deps);
+  if (req.action === "repo-shallow") return actionRepoShallow(req, deps);
+  if (req.action === "repo-unshallow") return actionRepoUnshallow(deps);
+  if (req.action === "repo-partial-enable") return actionRepoPartialEnable(deps);
+  if (req.action === "repo-partial-disable") return actionRepoPartialDisable(deps);
+  if (req.action === "repair-triage") return actionRepairTriage(deps);
+  if (req.action === "repair-scan") return actionRepairScan(deps);
+  if (req.action === "repair-fetch-missing") return actionRepairFetchMissing(req, deps);
+  if (req.action === "repair-refetch") return actionRepairRefetch(deps);
+  if (req.action === "repair-stale-lock") return actionRepairStaleLock(deps);
+  if (req.action === "repair-sparse-definition") return actionRepairSparseDefinition(deps);
   return collectStatusFields(deps);
 }
 function validCommitish(c) {
@@ -3339,6 +3422,7 @@ async function actionStageFile(req, deps) {
   } else {
     throw fail("BAD_REQUEST", "Invalid stage mode (must be 'all' or 'update').");
   }
+  await keepNestedReposOut(deps);
   return collectStatusFields(deps);
 }
 async function actionUnstageFile(req, deps) {
@@ -3381,7 +3465,8 @@ async function actionLog(req, deps, forFile) {
   const limit = boundedInt(req.args["limit"], 30, 1, 100, 3);
   const skip = boundedInt(req.args["skip"], 0, 0, 999999, 6);
   const args = forFile ? ["log", "--follow", "--raw", "--numstat", `--max-count=${limit}`, `--skip=${skip}`, LOG_FORMAT, "--", path] : ["log", "--name-status", "--find-renames", `--max-count=${limit}`, `--skip=${skip}`, LOG_FORMAT];
-  const res = await git(deps, args);
+  const born = (await git(deps, ["rev-parse", "--verify", "-q", "HEAD"])).code === 0;
+  const res = born ? await git(deps, args) : { code: 0, stdout: "", stderr: "" };
   if (res.code !== 0) throw fail("GIT_FAILED", "git log failed.", res);
   const log = stripTrailingNewlines(res.stdout);
   return forFile ? { log, path, limit: String(limit), skip: String(skip) } : { log, limit: String(limit), skip: String(skip) };
@@ -3412,6 +3497,7 @@ async function actionShowFileAtCommit(req, deps) {
   return { contentBase64: res.stdout, size: String(size), commit, path };
 }
 var utf8Length = (s) => new TextEncoder().encode(s).length;
+var stripLineFeeds = (s) => s.replace(/\n+$/, "");
 function trimDiffToHunks(diff, limitBytes) {
   if (diff === "") return { kept: "", shown: 0, total: 0, totalBytes: 0 };
   let totalBytes = 0;
@@ -3437,7 +3523,7 @@ function trimDiffToHunks(diff, limitBytes) {
     used += h.size;
     shown++;
   }
-  return { kept: stripTrailingNewlines(kept), shown, total: hunks.length, totalBytes };
+  return { kept: stripLineFeeds(kept), shown, total: hunks.length, totalBytes };
 }
 async function actionDiffFile(req, deps) {
   const path = pathArg(req);
@@ -3461,7 +3547,7 @@ async function actionDiffFile(req, deps) {
   const asked = req.args["maxBytes"];
   const wanted = typeof asked === "number" && Number.isInteger(asked) && asked >= 0 || typeof asked === "string" && /^[0-9]+$/.test(asked) ? Number(asked) : MAX_DIFF_BYTES;
   const limit = Math.min(wanted, FIELD_MAX_BYTES);
-  const trimmed = trimDiffToHunks(stripTrailingNewlines(res.stdout), limit);
+  const trimmed = trimDiffToHunks(stripLineFeeds(res.stdout), limit);
   return {
     diff: trimmed.kept,
     truncated: String(trimmed.shown < trimmed.total),
@@ -3525,6 +3611,7 @@ async function actionDiscardFile(req, deps) {
       if (!validRelPath(f) || !isUnder(f, path)) throw fail("GIT_FAILED", "Could not delete untracked file.");
       await deps.removeFile(deps.resolve(deps.repoDir, f));
     }
+    await deps.pruneEmptyFolders?.(deps.resolve(deps.repoDir, path));
   } else {
     await deps.removeFile(deps.resolve(deps.repoDir, path));
   }
@@ -3630,11 +3717,11 @@ function gitignoreFile(deps) {
   return deps.resolve(deps.repoDir, ".gitignore");
 }
 async function readRuleFile(deps, file) {
-  return stripTrailingNewlines(await deps.readText(file) ?? "");
+  return stripTrailingNewlines((await deps.readText(file) ?? "").replace(/^\uFEFF/, ""));
 }
 async function addRuleLine(deps, file, line, what) {
   const current = await deps.readText(file) ?? "";
-  if (current.split(/\r?\n/).includes(line)) return;
+  if (current.replace(/^\uFEFF/, "").split(/\r?\n/).includes(line)) return;
   const eol = current.includes("\r\n") ? "\r\n" : "\n";
   const base = current === "" || current.endsWith("\n") ? current : current + eol;
   if (!await deps.writeText(file, `${base}${line}${eol}`)) throw fail("GIT_FAILED", `Could not write ${what}.`);
@@ -3642,8 +3729,9 @@ async function addRuleLine(deps, file, line, what) {
 async function removeRuleLines(deps, file, lines, what) {
   const current = await deps.readText(file);
   if (current === null) return;
-  const kept = current.split(/(?<=\n)/).filter((l) => !lines.includes(l.replace(/\r?\n$/, "")));
-  const next = kept.join("");
+  const bom = current.startsWith("\uFEFF") ? "\uFEFF" : "";
+  const kept = current.slice(bom.length).split(/(?<=\n)/).filter((l) => !lines.includes(l.replace(/\r?\n$/, "")));
+  const next = bom + kept.join("");
   if (next === current) return;
   if (!await deps.writeText(file, next)) throw fail("GIT_FAILED", `Could not write ${what}.`);
 }
@@ -3699,6 +3787,940 @@ async function actionSparseReapply(deps) {
     sparseList: await out(deps, ["sparse-checkout", "list"])
   };
 }
+async function sparseWriteVerified(deps, patterns) {
+  const wasEnabled = await out(deps, ["config", "--get", "core.sparseCheckout"]);
+  const wasCone = await out(deps, ["config", "--get", "core.sparseCheckoutCone"]);
+  const rel = await out(deps, ["rev-parse", "--git-path", "info/sparse-checkout"]);
+  if (rel === "") throw fail("GIT_FAILED", "Could not find the sparse-checkout file.");
+  const file = deps.resolve(deps.repoDir, rel);
+  const saved = await deps.readText(file);
+  const res = await deps.exec(
+    deps.gitPath,
+    ["-c", "core.quotePath=false", "-c", "core.pager=cat", "sparse-checkout", "set", "--no-cone", "--stdin"],
+    { cwd: deps.repoDir, env: silentEnv(false), stdin: patterns.join("\n") + "\n" }
+  );
+  if (res.code !== 0) throw fail("GIT_FAILED", "git sparse-checkout set failed.", res);
+  const written = stripTrailingNewlines(await deps.readText(file) ?? "");
+  const lines = written.split(/\r?\n/);
+  const coneNow = await out(deps, ["config", "--get", "core.sparseCheckoutCone"]);
+  if (lines.includes("/*") && !lines.includes("!/*/") && !lines.includes("!/*") && coneNow !== "true") return;
+  if (wasEnabled === "true") {
+    const text = saved ?? "";
+    await deps.writeText(file, text === "" || text.endsWith("\n") ? text : text + "\n");
+    if (wasCone !== "") await git(deps, ["config", "core.sparseCheckoutCone", wasCone]);
+    else await git(deps, ["config", "--unset", "core.sparseCheckoutCone"]);
+    await git(deps, ["sparse-checkout", "reapply"]);
+  } else {
+    await git(deps, ["sparse-checkout", "disable"]);
+    await deps.removeFile(file);
+  }
+  throw new ActionError({
+    code: "GIT_FAILED",
+    message: "git sparse-checkout wrote a pattern set that would hide the wrong files; the previous state was restored and nothing changed. It wrote what is listed below.",
+    stdout: written,
+    stderr: ""
+  });
+}
+function exclusionSpellings(path) {
+  return [`!/${path}`, `!/${path}/`, `!${path}`, `!${path}/`];
+}
+async function refuseConeSparse(deps) {
+  if (await out(deps, ["config", "--get", "core.sparseCheckoutCone"]) === "true") {
+    throw fail(
+      "GIT_FAILED",
+      "This repository uses cone-mode sparse checkout; per-path exclusions need pattern (non-cone) mode."
+    );
+  }
+}
+async function actionSparseExclude(req, deps, add) {
+  const path = pathArg(req);
+  const enabled = await out(deps, ["config", "--get", "core.sparseCheckout"]) === "true";
+  if (!add && !enabled) {
+    throw fail("GIT_FAILED", "Sparse checkout is not enabled in this repository, so there is no exclusion to remove.");
+  }
+  await refuseConeSparse(deps);
+  const current = enabled ? (await out(deps, ["sparse-checkout", "list"])).split(/\r?\n/).filter((l) => l !== "") : ["/*"];
+  const spellings = exclusionSpellings(path);
+  if (add) {
+    const staged = await out(deps, ["diff", "--cached", "--name-only", "--", path]);
+    if (staged !== "") {
+      throw new ActionError({
+        code: "GIT_FAILED",
+        message: `Cannot hide '${path}': staged changes exist under it, and hiding it would strand them in the index. Commit or unstage the paths listed below first.`,
+        stdout: staged,
+        stderr: ""
+      });
+    }
+    if (!current.some((l) => spellings.includes(l))) await sparseWriteVerified(deps, [...current, `!/${path}`]);
+    return { ...await collectStatusFields(deps), sparseExcluded: path };
+  }
+  const kept = current.filter((l) => !spellings.includes(l));
+  if (kept.length !== current.length) await sparseWriteVerified(deps, kept);
+  return { ...await collectStatusFields(deps), sparseUnexcluded: path };
+}
+async function actionHideOutsideVault(deps) {
+  await refuseConeSparse(deps);
+  if (deps.vaultInRepo === "") {
+    throw fail("BAD_REQUEST", "The vault is not a folder inside this repository, so there is nothing outside it to hide.");
+  }
+  const keep = deps.vaultInRepo.split("/")[0] ?? "";
+  const enabled = await out(deps, ["config", "--get", "core.sparseCheckout"]) === "true";
+  const patterns = enabled ? (await out(deps, ["sparse-checkout", "list"])).split(/\r?\n/).filter((l) => l !== "") : ["/*"];
+  const hidden = [];
+  const stagedUnder = [];
+  for (const dir of splitNul((await git(deps, ["ls-tree", "-d", "-z", "--name-only", "HEAD"])).stdout)) {
+    if (dir === keep || !validRelPath(dir)) continue;
+    if (await out(deps, ["diff", "--cached", "--name-only", "--", dir]) !== "") {
+      stagedUnder.push(dir);
+      continue;
+    }
+    if (!patterns.some((l) => exclusionSpellings(dir).includes(l))) {
+      patterns.push(`!/${dir}`);
+      hidden.push(dir);
+    }
+  }
+  if (stagedUnder.length > 0) {
+    throw new ActionError({
+      code: "GIT_FAILED",
+      message: "Cannot hide the folders outside the vault: staged changes exist under the ones listed below, and hiding them would strand those changes in the index. Commit or unstage them first.",
+      stdout: stagedUnder.join("\n"),
+      stderr: ""
+    });
+  }
+  if (hidden.length > 0) await sparseWriteVerified(deps, patterns);
+  const file = await excludeFile(deps);
+  const excluded = [];
+  const untracked = splitNul((await git(deps, ["ls-files", "--others", "--exclude-standard", "--directory", "-z"])).stdout);
+  for (const entry2 of untracked) {
+    const isDir = entry2.endsWith("/");
+    const name = isDir ? entry2.slice(0, -1) : entry2;
+    if (name.includes("/") || name === keep || !validRelPath(name)) continue;
+    await addRuleLine(deps, file, isDir ? `/${name}/` : `/${name}`, "the exclude file");
+    excluded.push(name);
+  }
+  return {
+    ...await collectStatusFields(deps),
+    hiddenOutside: hidden.join("\n"),
+    excludedOutside: excluded.join("\n"),
+    vaultTopFolder: keep,
+    excludeList: await readRuleFile(deps, file)
+  };
+}
+async function actionUnstageProtected(req, deps) {
+  const protectedPaths = protectedPathsOf(req);
+  if (protectedPaths.length === 0) throw fail("BAD_REQUEST", "No protectedPaths provided.");
+  const raw = req.args["paths"];
+  const paths = Array.isArray(raw) ? raw.filter((p) => typeof p === "string" && p !== "") : [];
+  if (paths.length === 0) throw fail("BAD_REQUEST", "No paths provided.");
+  const accepted = [];
+  const unmerged = [];
+  for (const path of paths) {
+    if (!validRelPath(path)) throw fail("BAD_REQUEST", "Invalid file path.");
+    if (!protectedPaths.some((p) => isUnder(path, p))) {
+      throw fail(
+        "BAD_REQUEST",
+        `Not a protected sparse path: ${path}. This action only clears protected paths out of the index.`
+      );
+    }
+    const entries = splitNul((await git(deps, ["ls-files", "--cached", "-z", "--", path])).stdout);
+    if (!entries.includes(path)) continue;
+    if (await out(deps, ["ls-files", "-u", "--", path]) !== "") {
+      unmerged.push(path);
+      continue;
+    }
+    if (await existsAtCommit(deps, "HEAD", path)) {
+      throw fail(
+        "SAFETY_BLOCKED",
+        `${path} is tracked in HEAD. Removing it from the index here would stage a deletion of committed content; resolve that one with git in a terminal.`
+      );
+    }
+    accepted.push(path);
+  }
+  if (accepted.length > 0) {
+    const res = await git(deps, ["update-index", "--force-remove", "--", ...accepted]);
+    if (res.code !== 0) throw fail("GIT_FAILED", "git update-index --force-remove failed.", res);
+  }
+  if (unmerged.length > 0) {
+    const res = await git(deps, ["reset", "-q", "--", ...unmerged]);
+    if (res.code !== 0) {
+      throw fail("GIT_FAILED", "git reset (restore the committed version of a conflicted protected path) failed.", res);
+    }
+  }
+  return {
+    ...await collectStatusFields(deps),
+    unstagedProtected: accepted.join("\n"),
+    unstagedProtectedCount: String(accepted.length),
+    resolvedProtected: unmerged.join("\n"),
+    resolvedProtectedCount: String(unmerged.length)
+  };
+}
+async function rebaseInProgress(deps) {
+  for (const name of ["rebase-merge", "rebase-apply"]) {
+    const p = await out(deps, ["rev-parse", "--git-path", name]);
+    if (p !== "" && await deps.kindOf(deps.resolve(deps.repoDir, p)) === "dir") return true;
+  }
+  return false;
+}
+function backupStamp(now) {
+  return now.toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z");
+}
+async function actionResetToUpstream(deps) {
+  if (await mergeInProgress(deps)) throw fail("CONFLICT", "A merge is in progress. Resolve or abort it first.");
+  if (await rebaseInProgress(deps)) throw fail("CONFLICT", "A rebase is in progress. Finish or abort it first.");
+  const branch = await out(deps, ["symbolic-ref", "--short", "-q", "HEAD"]);
+  if (branch === "") throw fail("GIT_FAILED", "Detached HEAD; there is no branch to rebuild.");
+  if ((await git(deps, ["rev-parse", "--verify", "--quiet", "@{upstream}"])).code !== 0) {
+    throw fail("GIT_FAILED", "This branch has no upstream, so there is no remote state to rebuild on.");
+  }
+  const oldHead = await out(deps, ["rev-parse", "HEAD"]);
+  const backup = `ngb-rescue-${backupStamp(deps.now())}`;
+  if ((await git(deps, ["update-ref", `refs/heads/${backup}`, "HEAD"])).code !== 0) {
+    throw fail("GIT_FAILED", "Could not write the backup branch; nothing was changed.");
+  }
+  const res = await git(deps, ["reset", "--mixed", "@{upstream}"]);
+  if (res.code !== 0) {
+    await git(deps, ["update-ref", "-d", `refs/heads/${backup}`]);
+    throw fail("GIT_FAILED", "git reset failed; the branch was not moved.", res);
+  }
+  await reapplySparseIfEnabled(deps, "after the reset");
+  return {
+    ...await collectStatusFields(deps),
+    backupRef: backup,
+    oldHead,
+    newHead: await out(deps, ["rev-parse", "HEAD"])
+  };
+}
+async function actionDropBackup(req, deps) {
+  const ref = strArg(req, "ref");
+  if (!/^ngb-rescue-[0-9TZ]{6,32}$/.test(ref)) throw fail("BAD_REQUEST", "Not a repair backup branch.");
+  if (await out(deps, ["symbolic-ref", "--short", "-q", "HEAD"]) === ref) {
+    throw fail("GIT_FAILED", "The backup branch is checked out; switch away from it first.");
+  }
+  if ((await git(deps, ["rev-parse", "--verify", "--quiet", `refs/heads/${ref}`])).code !== 0) {
+    throw fail("GIT_FAILED", "There is no backup branch by that name; it may already be deleted.");
+  }
+  const res = await git(deps, ["branch", "-D", ref]);
+  if (res.code !== 0) throw fail("GIT_FAILED", "Could not delete the backup branch.", res);
+  return { ...await collectStatusFields(deps), droppedRef: ref };
+}
+async function actionAbortRebase(deps) {
+  if (!await rebaseInProgress(deps)) throw fail("BAD_REQUEST", "No rebase in progress; nothing to abort.");
+  const res = await git(deps, ["rebase", "--abort"]);
+  if (res.code !== 0) throw fail("GIT_FAILED", "git rebase --abort failed.", res);
+  return collectStatusFields(deps);
+}
+async function actionContinueRebase(deps) {
+  if (!await rebaseInProgress(deps)) throw fail("BAD_REQUEST", "No rebase in progress; nothing to continue.");
+  const unmerged = new Set(
+    (await out(deps, ["ls-files", "-u"])).split(/\r?\n/).map((l) => l.slice(l.indexOf("	") + 1)).filter((p) => p !== "")
+  ).size;
+  if (unmerged > 0) {
+    throw fail("CONFLICT", `${unmerged} file(s) are still conflicted. Resolve them first, then continue.`);
+  }
+  const res = await deps.exec(deps.gitPath, ["-c", "core.quotePath=false", "-c", "core.pager=cat", "rebase", "--continue"], {
+    cwd: deps.repoDir,
+    env: { ...silentEnv(false), GIT_EDITOR: "true" }
+  });
+  if (res.code !== 0) throw fail("GIT_FAILED", "git rebase --continue failed.", res);
+  return collectStatusFields(deps);
+}
+function secretInAddress(url) {
+  const userinfo = /^https?:\/\/([^/@]*)@/.exec(url)?.[1];
+  if (userinfo === void 0) return false;
+  if (userinfo.includes(":")) return true;
+  if (/^(ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|glpat-)/.test(userinfo)) return true;
+  return userinfo.length > 39;
+}
+async function actionDiagnostics(deps) {
+  const rawUrl = await out(deps, ["remote", "get-url", "origin"]);
+  const known = deps.loginKnown();
+  const login = known === null ? "login not asked yet" : known ? "a login on this computer was accepted" : "no login accepted";
+  const authMethod = secretInAddress(rawUrl) ? "https (credentials embedded in the address; move them to a credential helper)" : /^https?:\/\/[^/]*@/.test(rawUrl) ? `https (the address names an account; ${login})` : /^https?:\/\//.test(rawUrl) ? `https (${login})` : /^(git@|ssh:\/\/)/.test(rawUrl) ? "ssh" : rawUrl === "" ? "no remote" : "other";
+  let skip = 0;
+  for (const line of (await out(deps, ["ls-files", "-v"])).split("\n")) if (line.startsWith("S ")) skip++;
+  const patterns = (await out(deps, ["sparse-checkout", "list"])).split(/\r?\n/).filter((l) => l !== "").length;
+  return {
+    gitVersion: await out(deps, ["--version"]),
+    repoRoot: await out(deps, ["rev-parse", "--show-toplevel"]) || "unknown",
+    insideWorkTree: await out(deps, ["rev-parse", "--is-inside-work-tree"]) || "false",
+    sparseEnabled: await out(deps, ["config", "--get", "core.sparseCheckout"]),
+    sparseCone: await out(deps, ["config", "--get", "core.sparseCheckoutCone"]),
+    sparsePatternCount: String(patterns),
+    skipWorktreeCount: String(skip),
+    remoteUrl: redactRemoteUrl(rawUrl),
+    safeDirectory: (await out(deps, ["config", "--global", "--get-all", "safe.directory"])).split(/\r?\n/).join(" "),
+    authMethod,
+    runtimeDir: deps.runtimeInRepo,
+    runnerVersion: String(RUNNER_SHIPPED_VERSION)
+  };
+}
+async function actionIdentityDropGlobal(deps) {
+  const local = new Set(
+    (await out(deps, ["config", "--local", "--name-only", "--get-regexp", "^user\\.(name|email)$"])).split(/\r?\n/).map((k) => k.trim().toLowerCase()).filter((k) => k !== "")
+  );
+  if (local.size !== 2) {
+    throw fail(
+      "GIT_FAILED",
+      "This repository has no local identity, so the global one is what lets commits happen. Set the local identity first; then the global one can be removed."
+    );
+  }
+  await git(deps, ["config", "--global", "--unset-all", "user.name"]);
+  await git(deps, ["config", "--global", "--unset-all", "user.email"]);
+  return { ...await collectStatusFields(deps), identityDroppedGlobal: "true" };
+}
+var MAX_URL_LENGTH = 2048;
+var INVALID_URL = "Invalid remote URL. Use https://host/owner/repo.git, ssh://host/path, git@host:owner/repo.git or file:///absolute/path. A URL with a password in it is refused: keep credentials in a credential helper or an SSH key.";
+function validRemoteUrl(u) {
+  if (u === "" || u.length > MAX_URL_LENGTH || u.startsWith("-")) return false;
+  if (!/^[!-~]+$/.test(u)) return false;
+  if (/^[A-Za-z][A-Za-z0-9+.-]*:\/\/[^/@]*:[^/@]*@/.test(u)) return false;
+  if (/^https:\/\/[^/@]+@/i.test(u)) return false;
+  if (u.startsWith("https://") || u.startsWith("ssh://") || u.startsWith("file:///")) return true;
+  return /^[A-Za-z0-9._-]+@[A-Za-z0-9._-]+:[^ ]+$/.test(u);
+}
+function validBranchName(b) {
+  if (b === "" || b.length > 100) return false;
+  if (!/^[A-Za-z0-9][A-Za-z0-9._/-]*$/.test(b)) return false;
+  return !(b.includes("..") || b.endsWith(".lock") || b.endsWith("/") || b.includes("//"));
+}
+async function writeFirstExcludes(here) {
+  await excludeRuntimeDir(here);
+  try {
+    await addRuleLine(here, await excludeFile(here), ".trash/", "the exclude file");
+  } catch {
+  }
+}
+async function actionInitRepo(req, deps, here) {
+  const branch = strArg(req, "branch", "main");
+  const initial = req.args["initialCommit"] === true;
+  const stageExisting = req.args["stageExisting"] === true;
+  const protectedPaths = stageExisting ? protectedPathsOf(req) : [];
+  if (!validBranchName(branch)) throw fail("BAD_REQUEST", "Invalid branch name.");
+  if (deps.repoDir !== "") {
+    throw fail(
+      "REPO_EXISTS",
+      deps.repoDir === deps.vaultDir ? "This vault is already a git repository; refusing to re-initialise it." : "This vault already lies inside a git repository; creating another one inside it is not done from here."
+    );
+  }
+  let res = await git(here, ["init", "-b", branch]);
+  if (res.code !== 0) {
+    res = await git(here, ["init"]);
+    if (res.code !== 0) throw fail("GIT_FAILED", "git init failed.", res);
+    await git(here, ["symbolic-ref", "HEAD", `refs/heads/${branch}`]);
+  }
+  await writeFirstExcludes(here);
+  const partial = async (message, from) => fail("GIT_FAILED", `The repository was created (${branch}). ${message}`, from).with({
+    ...await collectStatusFields(here),
+    initialised: "true",
+    branch,
+    committed: "false"
+  });
+  let committed = false;
+  if (initial) {
+    try {
+      await requireIdentity(here);
+    } catch {
+      throw await partial(
+        "The first commit was not made: git user.name and user.email are not configured. Set both in a terminal, then commit from the plugin."
+      );
+    }
+    const message = messageOf(req) || "Initial commit (native git bridge)";
+    if (message.length > 1e3) throw await partial("The commit message is longer than 1000 characters.");
+    const added = await stageAllExceptProtected(here, []);
+    if (added.code !== 0) throw await partial("Staging the vault's files failed.", added);
+    if (await stagedChangesExist(here)) {
+      const made = await git(here, ["commit", "-m", message]);
+      if (made.code !== 0) throw await partial("The first commit failed.", made);
+      committed = true;
+    }
+  }
+  let stagedExisting = false;
+  if (stageExisting && !initial) stagedExisting = (await stageAllExceptProtected(here, protectedPaths)).code === 0;
+  return {
+    ...await collectStatusFields(here),
+    initialised: "true",
+    branch,
+    committed: String(committed),
+    excludedOutside: "",
+    stagedExisting: String(stagedExisting)
+  };
+}
+async function actionSetRemote(req, deps) {
+  const url = strArg(req, "url");
+  if (!validRemoteUrl(url)) throw fail("BAD_REQUEST", INVALID_URL);
+  const existing = await out(deps, ["remote", "get-url", "origin"]);
+  const res = existing !== "" ? await git(deps, ["remote", "set-url", "origin", url]) : await git(deps, ["remote", "add", "origin", url]);
+  if (res.code !== 0) throw fail("GIT_FAILED", existing !== "" ? "git remote set-url failed." : "git remote add failed.", res);
+  const listed = await gitNet(deps, ["ls-remote", "--heads", "origin"], 30);
+  const reachable = listed.code === 0;
+  const remoteBranches = reachable ? listed.stdout.split(/\r?\n/).map((l) => /refs\/heads\/(.+)$/.exec(l)?.[1] ?? "").filter((b) => b !== "").join("\n") : "";
+  const localCommits = (await git(deps, ["rev-parse", "--verify", "-q", "HEAD"])).code === 0;
+  return {
+    ...await collectStatusFields(deps),
+    remoteSet: "true",
+    previousRemote: redactRemoteUrl(existing),
+    remoteReachable: String(reachable),
+    remoteBranches,
+    localCommits: String(localCommits)
+  };
+}
+async function actionRemoteBranches(req, here) {
+  const url = strArg(req, "url");
+  if (!validRemoteUrl(url)) throw fail("BAD_REQUEST", INVALID_URL);
+  const res = await gitNet(here, ["ls-remote", "--symref", "--", url, "HEAD", "refs/heads/*"], 60);
+  if (res.code !== 0) throw fail("GIT_FAILED", "Could not list the remote's branches.", res);
+  const lines = res.stdout.split(/\r?\n/);
+  const branches = lines.map((l) => /^[0-9a-f]+\s+refs\/heads\/(.+)$/.exec(l)?.[1] ?? "").filter((b) => b !== "");
+  const head = lines.map((l) => /^ref: refs\/heads\/(.+)\s+HEAD$/.exec(l)?.[1] ?? "").find((b) => b !== "") ?? "";
+  return { branches: branches.join("\n"), defaultBranch: head };
+}
+async function remoteBranchNames(deps) {
+  return (await out(deps, ["for-each-ref", "--format=%(refname)", "refs/remotes/origin"])).split(/\r?\n/).filter((r) => r !== "" && r !== "refs/remotes/origin/HEAD").map((r) => r.replace(/^refs\/remotes\/origin\//, ""));
+}
+async function pickRemoteBranch(deps, wanted) {
+  const names = await remoteBranchNames(deps);
+  if (wanted !== "") return names.includes(wanted) ? wanted : null;
+  for (const b of ["main", "master"]) if (names.includes(b)) return b;
+  return names.length === 1 ? names[0] ?? null : null;
+}
+async function materializeFromRef(deps, ref) {
+  const res = await git(deps, ["reset", "-q", ref]);
+  if (res.code !== 0) throw fail("GIT_FAILED", "Linking the working tree to the repository failed.", res);
+  const missing = (await git(deps, ["ls-files", "-z", "--deleted"])).stdout;
+  if (missing === "") return "";
+  const wrote = await deps.exec(deps.gitPath, ["-c", "core.quotePath=false", "checkout-index", "-z", "--stdin", "-u"], {
+    cwd: deps.repoDir,
+    env: silentEnv(false),
+    stdin: missing
+  });
+  return wrote.code === 0 ? "" : redact(stripTrailingNewlines(wrote.stderr)) || "some files could not be written";
+}
+async function onlyDiffering(deps, collisions) {
+  if (collisions.length === 0) return [];
+  const changed = new Set(splitNul((await git(deps, ["diff", "--name-only", "-z"])).stdout));
+  return collisions.filter((c) => changed.has(c));
+}
+async function collisionsWith(deps, ref) {
+  const all = splitNul((await git(deps, ["ls-tree", "-r", "-z", "--name-only", ref])).stdout);
+  const collisions = [];
+  for (const f of all) if (await deps.kindOf(deps.resolve(deps.repoDir, f)) !== "none") collisions.push(f);
+  return { collisions, all };
+}
+async function actionAdoptRemote(req, deps) {
+  const wanted = strArg(req, "branch");
+  if (wanted !== "" && !validBranchName(wanted)) throw fail("BAD_REQUEST", "Invalid branch name.");
+  if (await out(deps, ["remote", "get-url", "origin"]) === "") {
+    throw fail("GIT_FAILED", "This repository has no 'origin' remote yet; set one first.");
+  }
+  if ((await git(deps, ["rev-parse", "--verify", "-q", "HEAD"])).code === 0) {
+    throw fail(
+      "GIT_FAILED",
+      "This repository already has commits of its own, so it cannot simply take the remote's history: the two are unrelated. Either start again in an empty vault and clone, or resolve it deliberately in a terminal (git pull --allow-unrelated-histories, or reset onto the remote branch and lose the local commits)."
+    );
+  }
+  const fetched = await gitNet(deps, ["fetch", "--prune", "origin"], req.timeoutSeconds);
+  if (fetched.code !== 0) throw fail("GIT_FAILED", "git fetch failed.", fetched);
+  const names = await remoteBranchNames(deps);
+  if (names.length === 0) return { ...await collectStatusFields(deps), adopted: "false", empty: "true" };
+  const picked = await pickRemoteBranch(deps, wanted);
+  if (picked === null) throw fail("BAD_REQUEST", `Which branch? The remote has: ${names.join(" ")}`);
+  const ref = `refs/remotes/origin/${picked}`;
+  const { collisions } = await collisionsWith(deps, ref);
+  await git(deps, ["symbolic-ref", "HEAD", `refs/heads/${picked}`]);
+  const unwritten = await materializeFromRef(deps, ref);
+  await git(deps, ["branch", `--set-upstream-to=origin/${picked}`, picked]);
+  const differing = await onlyDiffering(deps, collisions);
+  const data = { ...await collectStatusFields(deps), adopted: "true", branch: picked, collisions: differing.join("\n") };
+  if (unwritten !== "") {
+    throw new ActionError({
+      code: "GIT_FAILED",
+      message: "The history is in place, but some files could not be written into the working tree. They are listed as deleted in the panel; 'discard' restores them.",
+      stdout: "",
+      stderr: unwritten
+    }).with(data);
+  }
+  return data;
+}
+var CLONE_TIMEOUT_SECONDS = 3600;
+async function actionCloneIntoVault(req, deps, here) {
+  const url = strArg(req, "url");
+  const branch = strArg(req, "branch");
+  const replace = req.args["replaceExisting"] === true;
+  const stageExisting = req.args["stageExisting"] === true;
+  const resume = req.args["resume"] === true;
+  const fresh = req.args["fresh"] === true;
+  const protectedPaths = stageExisting ? protectedPathsOf(req) : [];
+  if (!validRemoteUrl(url)) throw fail("BAD_REQUEST", INVALID_URL);
+  if (branch !== "" && !validBranchName(branch)) throw fail("BAD_REQUEST", "Invalid branch name.");
+  if (deps.repoDir !== "" && deps.repoDir !== deps.vaultDir) {
+    throw fail("REPO_EXISTS", "This vault lies inside a git repository; cloning another one into it is not done from here.");
+  }
+  if (deps.repoDir !== "" && !replace) {
+    throw fail("REPO_EXISTS", "This vault is already a git repository; refusing to clone over it.");
+  }
+  if (deps.runtimeDir === "") throw fail("GIT_FAILED", "Could not create a working directory for the clone.");
+  const filter = strArg(req, "filter");
+  if (filter !== "" && filter !== "blob:none") throw fail("BAD_REQUEST", "Invalid filter (only blob:none).");
+  const rawDepth = req.args["depth"];
+  const depth = rawDepth === void 0 || rawDepth === null || rawDepth === "" ? "" : String(rawDepth);
+  if (depth !== "" && !/^[0-9]+$/.test(depth)) throw fail("BAD_REQUEST", "Invalid depth.");
+  const tmp = deps.resolve(deps.runtimeDir, "clone-tmp");
+  const tmpRepo = deps.resolve(tmp, "repo");
+  const inTmp = { ...here, repoDir: tmpRepo };
+  const downloaded = async () => await here.kindOf(deps.resolve(tmpRepo, ".git")) === "dir";
+  let have = "none";
+  if (await downloaded() && await out(inTmp, ["config", "--get", "remote.origin.url"]) === url) {
+    if ((await git(inTmp, ["rev-parse", "--verify", "-q", "HEAD"])).code === 0) have = "finished";
+    else if (resume && !fresh) have = "resume";
+    else if (!fresh) {
+      throw new ActionError({
+        code: "CLONE_UNFINISHED",
+        message: "A download for this remote was started and did not finish. It can be continued (what arrived complete is kept) or started over."
+      }).with({ unfinishedKb: "0" });
+    }
+  }
+  if (have === "none") {
+    await deps.removeTree(tmp);
+    const args = ["clone", "--no-checkout", "--origin", "origin"];
+    if (branch !== "") args.push("--branch", branch);
+    if (filter !== "") args.push("--filter=blob:none");
+    if (depth !== "") args.push("--depth", depth);
+    args.push("--", url, tmpRepo);
+    const res = await gitNet(here, args, CLONE_TIMEOUT_SECONDS);
+    if (res.code !== 0) {
+      await deps.removeTree(tmp);
+      throw fail("GIT_FAILED", "git clone failed. Nothing was written into the vault.", res);
+    }
+  } else if (have === "resume") {
+    const args = ["fetch", "origin"];
+    if (filter !== "") args.push("--filter=blob:none");
+    if (depth !== "") args.push("--depth", depth);
+    const res = await gitNet(inTmp, args, CLONE_TIMEOUT_SECONDS);
+    if (res.code !== 0) throw fail("GIT_FAILED", "git clone failed. Nothing was written into the vault.", res);
+    await git(inTmp, ["remote", "set-head", "origin", "--auto"]);
+    const want = branch !== "" ? branch : (await out(inTmp, ["symbolic-ref", "-q", "refs/remotes/origin/HEAD"])).replace(/^refs\/remotes\/origin\//, "");
+    if (want !== "" && (await git(inTmp, ["show-ref", "--verify", "-q", `refs/remotes/origin/${want}`])).code === 0) {
+      await git(inTmp, ["update-ref", `refs/heads/${want}`, `refs/remotes/origin/${want}`]);
+      await git(inTmp, ["symbolic-ref", "HEAD", `refs/heads/${want}`]);
+      await git(inTmp, ["config", `branch.${want}.remote`, "origin"]);
+      await git(inTmp, ["config", `branch.${want}.merge`, `refs/heads/${want}`]);
+    }
+  }
+  if (!await downloaded()) {
+    await deps.removeTree(tmp);
+    throw fail("GIT_FAILED", "The clone produced no repository.");
+  }
+  const gitDir = deps.resolve(here.repoDir, ".git");
+  let previousGit = "";
+  if (await here.kindOf(gitDir) !== "none") {
+    if (!replace) {
+      await deps.removeTree(tmp);
+      throw fail("REPO_EXISTS", "A repository appeared in this vault while the clone was running; nothing was changed.");
+    }
+    const name = `previous-git-${backupStamp(deps.now())}`;
+    const aside = deps.resolve(deps.runtimeDir, name);
+    const commits = Number(await out(here, ["rev-list", "--count", "--all"])) || 0;
+    const oldBranch = await out(here, ["symbolic-ref", "--short", "-q", "HEAD"]) || "(detached)";
+    const lastCommit = await out(here, ["log", "-1", "--format=%h %cs %s"]);
+    const sizes = await out(here, ["count-objects", "-v"]);
+    const sizeKb = (Number(/^size: (\d+)/m.exec(sizes)?.[1]) || 0) + (Number(/^size-pack: (\d+)/m.exec(sizes)?.[1]) || 0);
+    if (await here.kindOf(aside) !== "none" || !await deps.rename(gitDir, aside)) {
+      await deps.removeTree(tmp);
+      throw fail("GIT_FAILED", "The existing repository could not be moved aside; nothing was changed.");
+    }
+    await deps.writeText(
+      `${aside}.json`,
+      JSON.stringify({ dir: name, createdAt: deps.now().toISOString(), sizeKb, commits, branch: oldBranch, lastCommit })
+    );
+    previousGit = name;
+  }
+  if (!await deps.rename(deps.resolve(tmpRepo, ".git"), gitDir)) {
+    await deps.removeTree(tmp);
+    if (previousGit !== "" && await deps.rename(deps.resolve(deps.runtimeDir, previousGit), gitDir)) {
+      await deps.removeFile(`${deps.resolve(deps.runtimeDir, previousGit)}.json`);
+    }
+    throw fail("GIT_FAILED", "Could not move the cloned repository into the vault.");
+  }
+  await deps.removeTree(tmp);
+  await git(here, ["config", "core.bare", "false"]);
+  await writeFirstExcludes(here);
+  let headBranch = await out(here, ["symbolic-ref", "--short", "-q", "HEAD"]);
+  let fromRef = "HEAD";
+  if ((await git(here, ["rev-parse", "--verify", "-q", "HEAD"])).code !== 0) {
+    const names = await remoteBranchNames(here);
+    if (names.length === 0) {
+      return { ...await collectStatusFields(here), cloned: "true", branch: headBranch, empty: "true", collisions: "" };
+    }
+    const picked = await pickRemoteBranch(here, branch);
+    if (picked === null) {
+      throw fail(
+        "GIT_FAILED",
+        `The repository is in the vault, but its default branch could not be determined: ${names.join(" ")}. Choose one in a terminal with: git checkout <branch>`
+      ).with({ ...await collectStatusFields(here), cloned: "true", branch: "", collisions: "" });
+    }
+    headBranch = picked;
+    await git(here, ["symbolic-ref", "HEAD", `refs/heads/${picked}`]);
+    fromRef = `refs/remotes/origin/${picked}`;
+  }
+  const { collisions, all } = await collisionsWith(here, fromRef);
+  const configDir = deps.runtimeInRepo.replace(/\/plugins\/[^/]+\/runtime$/, "");
+  const configDirTracked = configDir !== "" && configDir !== deps.runtimeInRepo && all.some((f) => isUnder(f, configDir));
+  const unwritten = await materializeFromRef(here, fromRef);
+  const differing = await onlyDiffering(here, collisions);
+  if ((await git(here, ["rev-parse", "--abbrev-ref", "@{upstream}"])).code !== 0) {
+    await git(here, ["branch", `--set-upstream-to=origin/${headBranch}`, headBranch]);
+  }
+  let stagedExisting = false;
+  if (stageExisting) stagedExisting = (await stageAllExceptProtected(here, protectedPaths)).code === 0;
+  const data = {
+    ...await collectStatusFields(here),
+    cloned: "true",
+    branch: headBranch,
+    collisions: differing.join("\n"),
+    configDirTracked: String(configDirTracked),
+    previousGit,
+    stagedExisting: String(stagedExisting)
+  };
+  if (unwritten !== "") {
+    throw new ActionError({
+      code: "GIT_FAILED",
+      message: "The repository is in the vault, but some of its files could not be written into the working tree. They are listed as deleted in the panel; 'discard' restores them.",
+      stdout: "",
+      stderr: unwritten
+    }).with(data);
+  }
+  return data;
+}
+async function gitVersionNumber(deps) {
+  const m = /(\d+)\.(\d+)/.exec(await out(deps, ["--version"]));
+  return m ? Number(m[1]) * 100 + Number(m[2]) : 0;
+}
+async function packDir(deps) {
+  const rel = await out(deps, ["rev-parse", "--git-path", "objects/pack"]);
+  return rel === "" ? "" : deps.resolve(deps.repoDir, rel);
+}
+async function packedKb(deps) {
+  return Number(/^size-pack: (\d+)/m.exec(await out(deps, ["count-objects", "-v"]))?.[1]) || 0;
+}
+async function unpushedCommits(deps) {
+  return Number(await out(deps, ["rev-list", "--count", "--branches", "--not", "--remotes"])) || 0;
+}
+var isLeftover = (name) => name.startsWith("tmp_") || name.startsWith(".tmp-");
+var asListing = (files) => [...files].sort((a, b) => b.size - a.size).map((f) => `${f.size}	${f.name}`).join("\n");
+async function actionMaintenanceScan(deps) {
+  const counted = await git(deps, ["count-objects", "-v"]);
+  if (counted.code !== 0) throw fail("GIT_FAILED", "git count-objects failed.", counted);
+  const dir = await packDir(deps);
+  const packs = dir === "" ? [] : await deps.listFiles(dir);
+  let blobBytes = 0;
+  const sizes = await git(deps, ["cat-file", "--batch-all-objects", "--batch-check=%(objecttype) %(objectsize:disk)"]);
+  for (const line of sizes.stdout.split("\n")) if (line.startsWith("blob ")) blobBytes += Number(line.slice(5)) || 0;
+  return {
+    ...await collectStatusFields(deps),
+    countObjects: stripTrailingNewlines(counted.stdout),
+    packFiles: asListing(packs),
+    blobDiskKb: String(Math.floor(blobBytes / 1024))
+  };
+}
+async function actionMaintenancePrune(req, deps) {
+  const expire = strArg(req, "expire", "2.weeks.ago");
+  if (expire !== "2.weeks.ago" && expire !== "now") throw fail("BAD_REQUEST", "Invalid expire: use 2.weeks.ago or now.");
+  const dir = await packDir(deps);
+  const leftovers = dir === "" ? [] : (await deps.listFiles(dir)).filter((f) => isLeftover(f.name));
+  for (const f of leftovers) await deps.removeFile(deps.resolve(dir, f.name));
+  const res = await git(deps, ["prune", `--expire=${expire}`]);
+  if (res.code !== 0) throw fail("GIT_FAILED", "git prune failed.", res);
+  return {
+    ...await collectStatusFields(deps),
+    countObjects: await out(deps, ["count-objects", "-v"]),
+    removedTmp: asListing(leftovers)
+  };
+}
+async function actionMaintenanceRepack(deps) {
+  const args = ["repack", "-a", "-d"];
+  let filter = "none";
+  if (await out(deps, ["config", "--get", "remote.origin.partialclonefilter"]) !== "") {
+    const unpushed = await unpushedCommits(deps);
+    if (unpushed > 0) filter = `kept (unpushed commits: ${unpushed})`;
+    else if (await gitVersionNumber(deps) >= 242) {
+      args.push("--filter=blob:none");
+      filter = "blob:none";
+    } else filter = "unsupported";
+  }
+  const res = await git(deps, args);
+  if (res.code !== 0) throw fail("GIT_FAILED", "git repack failed.", res);
+  return {
+    ...await collectStatusFields(deps),
+    countObjects: await out(deps, ["count-objects", "-v"]),
+    repackFilter: filter
+  };
+}
+async function actionRepoShallow(req, deps) {
+  const raw = req.args["depth"];
+  const text = typeof raw === "number" ? String(raw) : typeof raw === "string" ? raw : "";
+  if (!/^[0-9]+$/.test(text)) throw fail("BAD_REQUEST", "Invalid depth.");
+  const depth = Number(text);
+  if (depth < 1 || depth > 1e5) throw fail("BAD_REQUEST", "Depth out of range (1..100000).");
+  const res = await gitNet(deps, ["fetch", `--depth=${depth}`, "origin"], CLONE_TIMEOUT_SECONDS);
+  if (res.code !== 0) throw fail("GIT_FAILED", "git fetch --depth failed.", res);
+  await git(deps, ["reflog", "expire", "--expire=now", "--all"]);
+  return { ...await collectStatusFields(deps), shallowDepth: String(depth) };
+}
+async function actionRepoUnshallow(deps) {
+  const res = await gitNet(deps, ["fetch", "--unshallow", "origin"], CLONE_TIMEOUT_SECONDS);
+  if (res.code !== 0) throw fail("GIT_FAILED", "git fetch --unshallow failed.", res);
+  return collectStatusFields(deps);
+}
+async function actionRepoPartialEnable(deps) {
+  if (await out(deps, ["remote", "get-url", "origin"]) === "") {
+    throw fail("BAD_REQUEST", "Partial clone needs an 'origin' remote to promise the missing content.");
+  }
+  await git(deps, ["config", "remote.origin.promisor", "true"]);
+  await git(deps, ["config", "remote.origin.partialclonefilter", "blob:none"]);
+  await git(deps, ["config", "extensions.partialClone", "origin"]);
+  await git(deps, ["config", "core.repositoryformatversion", "1"]);
+  const version = await gitVersionNumber(deps);
+  let shed = false;
+  let prefetched = false;
+  if (await unpushedCommits(deps) === 0 && version >= 242) {
+    const before = await packedKb(deps);
+    const repacked = (await git(deps, ["repack", "-a", "-d", "--filter=blob:none"])).code === 0;
+    shed = repacked && await packedKb(deps) < before;
+  }
+  if (version >= 249) prefetched = (await gitNet(deps, ["backfill", "--sparse"], CLONE_TIMEOUT_SECONDS)).code === 0;
+  return { ...await collectStatusFields(deps), partialShed: String(shed), partialPrefetched: String(prefetched) };
+}
+async function missingObjects(deps) {
+  let n = 0;
+  for (const line of (await git(deps, ["rev-list", "--objects", "--missing=print", "--all"])).stdout.split("\n")) {
+    if (line.startsWith("?")) n++;
+  }
+  return n;
+}
+async function actionRepoPartialDisable(deps) {
+  if (await missingObjects(deps) > 0) {
+    const res = await gitNet(deps, ["fetch", "--refetch", "origin"], CLONE_TIMEOUT_SECONDS);
+    if (res.code !== 0) {
+      throw fail(
+        "GIT_FAILED",
+        "Could not fetch the promised content back (needs git 2.41+ and the network); leaving partial clone enabled.",
+        res
+      );
+    }
+    if (await missingObjects(deps) > 0) {
+      throw fail("GIT_FAILED", "Content is still missing after the refetch; leaving partial clone enabled rather than hiding that.");
+    }
+  }
+  await git(deps, ["config", "--unset", "remote.origin.promisor"]);
+  await git(deps, ["config", "--unset", "remote.origin.partialclonefilter"]);
+  await git(deps, ["config", "--unset", "extensions.partialClone"]);
+  await git(deps, ["config", "core.repositoryformatversion", "0"]);
+  const dir = await packDir(deps);
+  if (dir !== "") {
+    for (const f of await deps.listFiles(dir)) if (f.name.endsWith(".promisor")) await deps.removeFile(deps.resolve(dir, f.name));
+  }
+  return collectStatusFields(deps);
+}
+async function fsckFindings(deps) {
+  const res = await git(deps, ["fsck", "--connectivity-only", "--no-reflogs", "--no-progress"]);
+  return `${res.stdout}
+${res.stderr}`.split(/\r?\n/).filter((l) => /missing|unable to read|broken link|^error/.test(l) && !/^(dangling|notice:)/.test(l)).slice(0, 40).join("\n");
+}
+function missingFromFindings(findings) {
+  return findings.split("\n").filter((l) => /missing|broken link|unable to read|[Cc]ould not read/.test(l)).join("\n");
+}
+async function repairVerify(deps) {
+  const findings = await fsckFindings(deps);
+  return { ...await collectStatusFields(deps), fsckMissing: missingFromFindings(findings), fsckRemaining: findings };
+}
+var HEX_FOLDERS = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, "0"));
+async function actionRepairScan(deps) {
+  const objects = deps.resolve(deps.repoDir, await out(deps, ["rev-parse", "--git-path", "objects"]));
+  const emptied = [];
+  for (const folder of [...HEX_FOLDERS, "pack"]) {
+    const dir = deps.resolve(objects, folder);
+    for (const f of await deps.listFiles(dir)) {
+      if (f.size !== 0) continue;
+      await deps.removeFile(deps.resolve(dir, f.name));
+      emptied.push(`${folder}/${f.name}`);
+    }
+  }
+  let graphDropped = false;
+  const graphFile = deps.resolve(deps.repoDir, await out(deps, ["rev-parse", "--git-path", "objects/info/commit-graph"]));
+  const graphDir = deps.resolve(deps.repoDir, await out(deps, ["rev-parse", "--git-path", "objects/info/commit-graphs"]));
+  if (await deps.kindOf(graphFile) !== "none" || await deps.kindOf(graphDir) === "dir") {
+    const shallow = await out(deps, ["rev-parse", "--is-shallow-repository"]) === "true";
+    if (shallow || (await git(deps, ["commit-graph", "verify"])).code !== 0) {
+      await deps.removeFile(graphFile);
+      await deps.removeTree(graphDir);
+      graphDropped = true;
+    }
+  }
+  const hasUpstream = (await git(deps, ["rev-parse", "--verify", "--quiet", "@{upstream}"])).code === 0;
+  const ahead = hasUpstream ? Number(await out(deps, ["rev-list", "--count", "@{upstream}..HEAD"])) || 0 : 0;
+  const verified = await repairVerify(deps);
+  return {
+    ...verified,
+    removedObjects: emptied.join("\n"),
+    removedCount: String(emptied.length),
+    commitGraphDropped: String(graphDropped),
+    aheadCount: String(ahead),
+    hasUpstream: String(hasUpstream),
+    countObjects: await out(deps, ["count-objects", "-v"]),
+    cacheTreeBroken: String((verified["fsckRemaining"] ?? "").includes("cache-tree"))
+  };
+}
+async function promisorMarkers(deps) {
+  const dir = await packDir(deps);
+  return dir === "" ? [] : (await deps.listFiles(dir)).filter((f) => f.name.endsWith(".promisor")).map((f) => f.name);
+}
+async function actionRepairFetchMissing(req, deps) {
+  const raw = req.args["oids"];
+  const oids = Array.isArray(raw) ? raw.filter((o) => o !== "") : [];
+  if (oids.length === 0) throw fail("BAD_REQUEST", "No object ids to fetch.");
+  if (oids.length > 64) throw fail("BAD_REQUEST", "Too many object ids in one request (max 64).");
+  if (!oids.every((o) => typeof o === "string" && /^[0-9a-f]{40}$/.test(o))) {
+    throw fail("BAD_REQUEST", "Invalid object id in request.");
+  }
+  if (await out(deps, ["remote", "get-url", "origin"]) === "") {
+    throw fail("GIT_FAILED", "This repository has no 'origin' remote, so nothing can be fetched back.");
+  }
+  const already = await out(deps, ["config", "--get", "extensions.partialclone"]);
+  const format = await out(deps, ["config", "--get", "core.repositoryformatversion"]) || "0";
+  const markersBefore = await promisorMarkers(deps);
+  if (already === "") {
+    await git(deps, ["config", "core.repositoryformatversion", "1"]);
+    await git(deps, ["config", "extensions.partialclone", "origin"]);
+    await git(deps, ["config", "remote.origin.promisor", "true"]);
+    await git(deps, ["config", "remote.origin.partialclonefilter", "blob:none"]);
+  }
+  try {
+    for (const oid of new Set(oids)) await gitNet(deps, ["cat-file", "-t", oid], CLONE_TIMEOUT_SECONDS);
+  } finally {
+    if (already === "") {
+      await git(deps, ["config", "--unset", "extensions.partialclone"]);
+      await git(deps, ["config", "--unset", "remote.origin.promisor"]);
+      await git(deps, ["config", "--unset", "remote.origin.partialclonefilter"]);
+      await git(deps, ["config", "core.repositoryformatversion", format]);
+      const dir = await packDir(deps);
+      for (const m of await promisorMarkers(deps)) if (!markersBefore.includes(m)) await deps.removeFile(deps.resolve(dir, m));
+    }
+  }
+  let recovered = 0;
+  for (const oid of new Set(oids)) if ((await git(deps, ["cat-file", "-e", oid])).code === 0) recovered++;
+  return {
+    ...await repairVerify(deps),
+    recoveredCount: String(recovered),
+    ...recovered > 0 ? { recoveredBy: "targeted" } : {}
+  };
+}
+async function actionRepairRefetch(deps) {
+  if (await out(deps, ["remote", "get-url", "origin"]) === "") {
+    throw fail("GIT_FAILED", "This repository has no 'origin' remote, so nothing can be fetched back.");
+  }
+  const res = await gitNet(deps, ["fetch", "--refetch", "--prune", "origin"], CLONE_TIMEOUT_SECONDS);
+  if (res.code !== 0) {
+    throw fail("GIT_FAILED", "The history could not be downloaded again: the fetch failed.", res).with(await repairVerify(deps));
+  }
+  return { ...await repairVerify(deps), recoveredBy: "refetch" };
+}
+async function indexLock(deps) {
+  const rel = await out(deps, ["rev-parse", "--git-path", "index.lock"]) || ".git/index.lock";
+  const path = deps.resolve(deps.repoDir, rel);
+  const dir = deps.resolve(path, "..");
+  return { dir, name: "index.lock", path };
+}
+async function actionRepairStaleLock(deps) {
+  const lock = await indexLock(deps);
+  const existed = await deps.kindOf(lock.path) !== "none";
+  if (existed) await deps.removeFile(lock.path);
+  const removed = existed && await deps.kindOf(lock.path) === "none";
+  return {
+    ...await collectStatusFields(deps),
+    lockExisted: String(existed),
+    lockRemoved: String(removed),
+    killedProcesses: ""
+  };
+}
+function isGitProcessName(name) {
+  return /^git(\.exe)?$/i.test(name);
+}
+var INDEX_WRITERS = /* @__PURE__ */ new Set([
+  "add",
+  "am",
+  "apply",
+  "checkout",
+  "cherry-pick",
+  "commit",
+  "merge",
+  "mv",
+  "pull",
+  "read-tree",
+  "rebase",
+  "reset",
+  "restore",
+  "revert",
+  "rm",
+  "sparse-checkout",
+  "stash",
+  "status",
+  "switch",
+  "update-index"
+]);
+var GIT_OPTIONS_WITH_VALUE = /* @__PURE__ */ new Set(["-c", "-C", "--git-dir", "--work-tree", "--namespace", "--exec-path"]);
+function lockingGitCommand(commandLine) {
+  const words = commandLine.match(/"[^"]*"|\S+/g) ?? [];
+  const at = words.findIndex((w) => isGitProcessName(w.replace(/^"|"$/g, "").split(/[\\/]/).pop() ?? ""));
+  if (at < 0) return null;
+  for (let i = at + 1; i < words.length; i++) {
+    const w = (words[i] ?? "").replace(/^"|"$/g, "");
+    if (GIT_OPTIONS_WITH_VALUE.has(w)) {
+      i++;
+      continue;
+    }
+    if (w.startsWith("-")) continue;
+    return INDEX_WRITERS.has(w) ? w : null;
+  }
+  return null;
+}
+async function actionRepairTriage(deps) {
+  const lock = await indexLock(deps);
+  const found = (await deps.listFiles(lock.dir)).find((f) => f.name === lock.name);
+  const running = found === void 0 || deps.gitProcesses === void 0 ? [] : await deps.gitProcesses();
+  const age = found?.mtimeMs === void 0 ? "" : String(Math.max(0, Math.floor((deps.now().getTime() - found.mtimeMs) / 1e3)));
+  const previous = deps.runtimeDir === "" ? [] : (await deps.listFiles(deps.runtimeDir)).map((f) => /^(previous-git-\d{8}T\d{6}Z)\.json$/.exec(f.name)?.[1] ?? "").filter((n) => n !== "").sort();
+  return {
+    ...await collectStatusFields(deps),
+    lockExists: String(found !== void 0),
+    lockAgeSeconds: found === void 0 ? "" : age,
+    // Only git commands that write the index are listed on a desktop:
+    // nothing else could hold the lock, and this plugin stops nothing.
+    liveProcesses: running.join("\n"),
+    liveGit: String(running.length > 0),
+    previousGitDirs: previous.join("\n")
+  };
+}
+async function actionRepairSparseDefinition(deps) {
+  await refuseConeSparse(deps);
+  if (await out(deps, ["config", "--get", "core.sparseCheckout"]) !== "true") {
+    return { sparseRepaired: "false", sparseNote: "Sparse checkout is disabled; there is no definition to repair." };
+  }
+  const current = (await out(deps, ["sparse-checkout", "list"])).split(/\r?\n/).filter((l) => l !== "");
+  const foreign = current.filter((l) => !l.startsWith("!") && l !== "/*");
+  if (foreign.length > 0 || current.includes("!/*")) {
+    throw new ActionError({
+      code: "GIT_FAILED",
+      message: "The sparse definition contains patterns this plugin did not write (a hand-made include list, for example). Rebuilding it would destroy them, so nothing was changed. The current definition is listed below; edit .git/info/sparse-checkout in a terminal if it is wrong.",
+      stdout: current.join("\n"),
+      stderr: ""
+    });
+  }
+  const file = deps.resolve(deps.repoDir, await out(deps, ["rev-parse", "--git-path", "info/sparse-checkout"]));
+  const saved = await deps.readText(file);
+  if (saved !== null) await deps.writeText(`${file}.ngb-prev`, saved);
+  await sparseWriteVerified(deps, ["/*", ...current.filter((l) => l.startsWith("!") && l !== "!/*/")]);
+  return { ...await collectStatusFields(deps), sparseRepaired: "true", sparseBackup: `${file}.ngb-prev` };
+}
 function validRelPath(p) {
   if (p === "") return false;
   if (/^[/~:]/.test(p) || p.includes("\\")) return false;
@@ -3745,12 +4767,46 @@ async function safetyGate(deps, protectedPaths) {
 }
 async function stageAllExceptProtected(deps, protectedPaths) {
   const added = await git(deps, ["add", "-A", "--", ".", ...protectedPaths.map((p) => `:(exclude)${p}`)]);
+  if (added.code === 0) await keepNestedReposOut(deps);
   const runtime = deps.runtimeInRepo;
   if (added.code !== 0 || !validRelPath(runtime)) return added;
   if (protectedPaths.some((p) => isUnder(runtime, p) || isUnder(p, runtime))) return added;
   if ((await git(deps, ["ls-files", "-z", "--", runtime])).stdout === "") return added;
   const dropped = await git(deps, ["rm", "-r", "-q", "--cached", "--ignore-unmatch", "--", runtime]);
   return dropped.code === 0 ? added : dropped;
+}
+async function keepNestedReposOut(deps) {
+  const raw = splitNul((await git(deps, ["diff", "--cached", "--raw", "-z", "--no-renames", "--diff-filter=A"])).stdout);
+  const links = [];
+  for (let i = 0; i + 1 < raw.length; i += 2) {
+    const path = raw[i + 1] ?? "";
+    if (/^:\d+ 160000 /.test(raw[i] ?? "") && validRelPath(path)) links.push(path);
+  }
+  if (links.length === 0) return [];
+  const declared = new Set(
+    (await out(deps, ["config", "-f", ".gitmodules", "--get-regexp", "^submodule\\..*\\.path$"])).split(/\r?\n/).map((l) => l.slice(l.indexOf(" ") + 1))
+  );
+  const nested = links.filter((p) => !declared.has(p));
+  if (nested.length === 0) return [];
+  const res = await git(deps, ["update-index", "--force-remove", "--", ...nested]);
+  if (res.code !== 0) throw fail("GIT_FAILED", "Could not take a nested repository back out of the index.", res);
+  const file = await excludeFile(deps);
+  for (const p of nested) await addRuleLine(deps, file, `/${p}/`, "the exclude file");
+  nestedLeftOut.set(deps, [...nestedLeftOut.get(deps) ?? [], ...nested]);
+  return nested;
+}
+async function excludeFromOuterRepo(deps, outerDir, rel, configRel) {
+  if (!validRelPath(rel)) return;
+  try {
+    const inOuter = (args) => deps.exec(deps.gitPath, ["-c", "core.quotePath=false", ...args], { cwd: outerDir, env: silentEnv(false) });
+    const where = await inOuter(["rev-parse", "--git-path", "info/exclude"]);
+    if (where.code !== 0) return;
+    const file = deps.resolve(outerDir, stripTrailingNewlines(where.stdout));
+    const tracked = (await inOuter(["ls-files", "-z", "--", `:(literal)${rel}/`])).stdout !== "";
+    const lines = !tracked ? [`/${rel}/`] : validRelPath(configRel) && isUnder(configRel, rel) ? [`/${rel}/.git/`, `/${configRel}/`] : [`/${rel}/.git/`];
+    for (const line of lines) await addRuleLine(deps, file, line, "the exclude file");
+  } catch {
+  }
 }
 async function excludeRuntimeDir(deps) {
   if (deps.repoDir === "" || !validRelPath(deps.runtimeInRepo)) return;
@@ -4001,7 +5057,7 @@ async function collectStatusFields(deps) {
     mergeInProgress2 = true;
     mergeMsg = stripTrailingNewlines(await deps.readText(mergeMsgPath) ?? "");
   }
-  const rebaseInProgress = rebaseMerge !== "" && await deps.kindOf(rebaseMerge) === "dir" || rebaseApply !== "" && await deps.kindOf(rebaseApply) === "dir";
+  const rebaseInProgress2 = rebaseMerge !== "" && await deps.kindOf(rebaseMerge) === "dir" || rebaseApply !== "" && await deps.kindOf(rebaseApply) === "dir";
   let sparseEnabled = "";
   let sparseCone = "";
   let partialFilter = "";
@@ -4050,7 +5106,9 @@ async function collectStatusFields(deps) {
       (await git(deps, ["ls-files", "--others", "--exclude-standard", "-z", "--", ...dirs])).stdout
     ).join("\n");
   }
-  const gitignoreList = stripTrailingNewlines(await deps.readText(deps.resolve(deps.repoDir, ".gitignore")) ?? "");
+  const gitignoreList = stripTrailingNewlines(
+    (await deps.readText(deps.resolve(deps.repoDir, ".gitignore")) ?? "").replace(/^\uFEFF/, "")
+  );
   const excludeList = excludePath === "" ? "" : stripTrailingNewlines(await deps.readText(excludePath) ?? "");
   const shallow = shallowPath !== "" && await deps.kindOf(shallowPath) === "file";
   const rescueBranches = await out(deps, ["for-each-ref", "--format=%(refname:short)", "refs/heads/ngb-rescue-*"]);
@@ -4076,7 +5134,7 @@ async function collectStatusFields(deps) {
     untrackedChildren,
     mergeInProgress: String(mergeInProgress2),
     mergeMsg,
-    rebaseInProgress: String(rebaseInProgress),
+    rebaseInProgress: String(rebaseInProgress2),
     userNameScopes: nameScopes.join("\n"),
     userEmailScopes: emailScopes.join("\n"),
     credHelperScopes: helperScopes.join("\n")
@@ -4160,6 +5218,32 @@ function nodeParts() {
   } catch {
     return null;
   }
+}
+function elapsed(seconds) {
+  const s = Math.max(0, Math.floor(seconds));
+  const two = (n) => String(n).padStart(2, "0");
+  const days = Math.floor(s / 86400);
+  const hours = Math.floor(s % 86400 / 3600);
+  const rest = `${two(Math.floor(s % 3600 / 60))}:${two(s % 60)}`;
+  return days > 0 ? `${days}-${two(hours)}:${rest}` : hours > 0 ? `${two(hours)}:${rest}` : rest;
+}
+var WINDOWS_GIT_PROCESS_QUERY = `Get-CimInstance Win32_Process -Filter "Name like 'git%'" | ForEach-Object { "$($_.ProcessId)\`t$($_.CreationDate.ToUniversalTime().ToString('o'))\`t$(([string]$_.CommandLine) -replace '\\s+',' ')" }`;
+function parseGitProcesses(os, listing, now) {
+  const found = [];
+  for (const line of listing.split(/\r?\n/)) {
+    if (os === "win32") {
+      const [pid = "", started = "", command = ""] = line.split("	");
+      const writing2 = /^\d+$/.test(pid) ? lockingGitCommand(command) : null;
+      if (writing2 === null) continue;
+      const since = Date.parse(started);
+      found.push(`${pid} git ${writing2}${Number.isNaN(since) ? "" : ` ${elapsed((now.getTime() - since) / 1e3)}`}`);
+      continue;
+    }
+    const m = /^\s*(\d+)\s+(\S+)\s+(.+)$/.exec(line);
+    const writing = m ? lockingGitCommand(m[3] ?? "") : null;
+    if (m && writing !== null) found.push(`${m[1]} git ${writing} ${m[2]}`);
+  }
+  return found;
 }
 function vaultOffset(path, repoDir, vaultDir) {
   const rel = path.relative(path.resolve(repoDir), path.resolve(vaultDir));
@@ -4268,6 +5352,25 @@ var DesktopBridge = class {
       this.probing = null;
     }
   }
+  /**
+   * When this repository sits inside another one, tell the outer one to
+   * leave it alone. The outer is looked for from the folder above this
+   * repository; most vaults have none, and then this costs one failed git.
+   */
+  async excludeFromOuter(deps, facts) {
+    const node = this.node;
+    if (node === null || facts.git === null) return;
+    const parent = node.path.dirname(facts.repoDir);
+    if (parent === facts.repoDir) return;
+    const top = await node.exec(facts.git.path, ["rev-parse", "--show-toplevel"], { cwd: parent });
+    if (top.code !== 0) return;
+    const outer = node.path.resolve(stripTrailingNewlines(top.stdout));
+    const rel = vaultOffset(node.path, outer, facts.repoDir);
+    if (rel === "") return;
+    const configDir = this.runtimeInVault.split("/")[0] ?? "";
+    const configRel = configDir === "" ? "" : vaultOffset(node.path, outer, node.path.resolve(this.vaultDir, configDir));
+    await excludeFromOuterRepo(deps, outer, rel, configRel);
+  }
   async run(req) {
     const facts = await this.discover();
     const node = this.node;
@@ -4291,6 +5394,61 @@ var DesktopBridge = class {
       repoDir: facts.repoDir,
       vaultInRepo: facts.vaultInRepo,
       runtimeInRepo: this.runtimeInVault === "" ? "" : facts.vaultInRepo === "" ? this.runtimeInVault : `${facts.vaultInRepo}/${this.runtimeInVault}`,
+      vaultDir: this.vaultDir,
+      runtimeDir: this.runtimeInVault === "" ? "" : node.path.resolve(this.vaultDir, this.runtimeInVault),
+      rename: async (from, to) => {
+        try {
+          await node.fs.promises.rename(from, to);
+          return true;
+        } catch {
+          return false;
+        }
+      },
+      removeTree: async (p) => {
+        try {
+          await node.fs.promises.rm(p, { force: true, recursive: true });
+        } catch {
+        }
+      },
+      pruneEmptyFolders: async (top) => {
+        const prune = async (dir) => {
+          let names;
+          try {
+            names = await node.fs.promises.readdir(dir);
+          } catch {
+            return;
+          }
+          for (const name of names) {
+            const child = node.path.resolve(dir, name);
+            try {
+              if ((await node.fs.promises.stat(child)).isDirectory()) await prune(child);
+            } catch {
+            }
+          }
+          try {
+            await node.fs.promises.rmdir(dir);
+          } catch {
+          }
+        };
+        await prune(top);
+      },
+      listFiles: async (dir) => {
+        const found = [];
+        try {
+          for (const name of await node.fs.promises.readdir(dir)) {
+            const st = await node.fs.promises.stat(node.path.resolve(dir, name));
+            if (st.isFile()) found.push({ name, size: st.size, mtimeMs: st.mtimeMs });
+          }
+        } catch {
+        }
+        return found;
+      },
+      gitProcesses: async () => {
+        const listed = this.os === "win32" ? await node.exec("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", WINDOWS_GIT_PROCESS_QUERY], {
+          timeoutMs: 2e4
+        }) : await node.exec("ps", ["-axo", "pid=,etime=,command="], { timeoutMs: 15e3 });
+        return listed.code === 0 ? parseGitProcesses(this.os, listed.stdout, /* @__PURE__ */ new Date()) : [];
+      },
       repoProblem: facts.repoProblem,
       login: () => this.login(),
       loginKnown: () => facts.loginTried === null ? null : facts.login !== null,
@@ -4330,8 +5488,11 @@ var DesktopBridge = class {
     if (!this.runtimeExcluded && facts.repoDir !== "") {
       this.runtimeExcluded = true;
       await excludeRuntimeDir(deps);
+      await this.excludeFromOuter(deps, facts);
     }
-    return runDirect(req, deps);
+    const result = await runDirect(req, deps);
+    if (req.action === "init-repo" || req.action === "clone-into-vault") this.forget();
+    return result;
   }
 };
 
@@ -4383,7 +5544,9 @@ ${stdout ?? ""}`;
     // GitHub, over https and over ssh.
     /Permission to \S+ denied to /i.test(s) || /The requested URL returned error: 403/i.test(s) || /marked as read[- ]only/i.test(s) || /repository was archived so it is read-only/i.test(s) || // GitLab and Gitea.
     /You are not allowed to push code/i.test(s) || /not allowed to (push|upload) /i.test(s) || // Branch protection on any of them.
-    /protected branch hook declined/i.test(s) || /GH006: Protected branch update failed/i.test(s) || /remote: (error: )?(access denied|forbidden|write access to repository not granted)/i.test(s)
+    /protected branch hook declined/i.test(s) || /GH006: Protected branch update failed/i.test(s) || /remote: (error: )?(access denied|forbidden|write access to repository not granted)/i.test(s) || // A server that does not take pushes at all (git's own daemon without
+    // receive-pack, a read-only mirror).
+    /remote error: (access denied|service not enabled)/i.test(s) || /does not appear to be a git repository[\s\S]*receive-pack/i.test(s) || /unable to create temporary object directory|insufficient permission for adding an object/i.test(s)
   );
 }
 
@@ -4484,7 +5647,7 @@ var DiagnosticsModal = class extends import_obsidian5.Modal {
       }
     };
     renderKv("Plugin (this device)", this.report.pluginSide);
-    if (this.report.runnerSide) renderKv("Termux runner", this.report.runnerSide);
+    if (this.report.runnerSide) renderKv(this.report.runnerSideTitle ?? "Termux runner", this.report.runnerSide);
     else
       c.createEl("p", {
         cls: "ngb-settings-note",
@@ -5293,7 +6456,7 @@ var StatusView = class extends import_obsidian9.ItemView {
     });
     head.createSpan({
       cls: "ngb-sv-state",
-      text: loaded ? stateLabel(d.state) : working ? stateLabel("syncing") : "not checked yet"
+      text: loaded ? stateLabel(d.state, d.bridge) : working ? stateLabel("syncing", d.bridge) : "not checked yet"
     });
     if (loaded) {
       head.createSpan({
@@ -5695,7 +6858,7 @@ function displayName(path) {
   const label2 = base === "" ? trimmed || path : base;
   return isDir ? `${label2}/` : label2;
 }
-function stateLabel(state) {
+function stateLabel(state, bridge = "") {
   switch (state) {
     case "clean":
       return "Clean";
@@ -5704,7 +6867,7 @@ function stateLabel(state) {
     case "syncing":
       return "Working\u2026";
     case "waiting":
-      return "Waiting for Termux";
+      return bridge === "git on this computer" ? "Waiting for git" : "Waiting for Termux";
     case "conflict":
       return "Conflict";
     case "error":
@@ -6019,28 +7182,29 @@ function buildHunkPatch(req) {
   let oldCount = 0;
   let newCount = 0;
   let changes = 0;
+  const end = (line) => line.cr ? "\r" : "";
   hunk.lines.forEach((line, i) => {
     const picked = selected === void 0 || selected.has(i);
     if (line.kind === "context") {
-      body.push(` ${line.text}`);
+      body.push(` ${line.text}${end(line)}`);
       oldCount++;
       newCount++;
       return;
     }
     if (line.kind === "delete") {
       if (picked) {
-        body.push(`-${line.text}`);
+        body.push(`-${line.text}${end(line)}`);
         oldCount++;
         changes++;
       } else {
-        body.push(` ${line.text}`);
+        body.push(` ${line.text}${end(line)}`);
         oldCount++;
         newCount++;
       }
       return;
     }
     if (picked) {
-      body.push(`+${line.text}`);
+      body.push(`+${line.text}${end(line)}`);
       newCount++;
       changes++;
     }
@@ -6791,18 +7955,20 @@ function parseUnifiedDiff(diff, unit = "word") {
     }
     if (hunk === null) continue;
     if (line.startsWith("\\")) continue;
+    const cr = raw.endsWith("\r") ? { cr: true } : {};
     if (line.startsWith("+")) {
-      hunk.lines.push({ kind: "insert", text: line.slice(1), oldNumber: null, newNumber: newNo++ });
+      hunk.lines.push({ kind: "insert", text: line.slice(1), oldNumber: null, newNumber: newNo++, ...cr });
       if (newLeft > 0) newLeft--;
     } else if (line.startsWith("-")) {
-      hunk.lines.push({ kind: "delete", text: line.slice(1), oldNumber: oldNo++, newNumber: null });
+      hunk.lines.push({ kind: "delete", text: line.slice(1), oldNumber: oldNo++, newNumber: null, ...cr });
       if (oldLeft > 0) oldLeft--;
     } else if (line.startsWith(" ") || line === "") {
       hunk.lines.push({
         kind: "context",
         text: line.slice(1),
         oldNumber: oldNo++,
-        newNumber: newNo++
+        newNumber: newNo++,
+        ...cr
       });
       if (oldLeft > 0) oldLeft--;
       if (newLeft > 0) newLeft--;
@@ -9353,6 +10519,8 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
     /** In-memory caches so the file context menu can decide add-vs-remove synchronously. */
     this.gitignoreLines = [];
     this.excludeLines = [];
+    /** True while one status is being taken in, so its parts do not each redraw the settings. */
+    this.absorbingStatus = false;
     /** Sets of no-longer-hidden protected paths already asked about this session. */
     this.sparseReconcileOffered = /* @__PURE__ */ new Set();
     /** ngb-rescue branches as of the last status; what the palette command offers. */
@@ -9657,13 +10825,12 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
   }
   /** Turn the shared menu description into real Obsidian menu items. */
   addMenuEntries(menu, scope) {
-    const desktop = this.bridgeKind === "direct";
     const single2 = scope.kind === "file";
     const path = scope.kind === "group" ? "" : scope.path;
     const targets = () => scope.kind === "folder" || scope.kind === "group" ? this.pathsUnder(path, scope.group) : [path];
     const entries = buildMenuEntries(scope, {
       menuGitignore: this.deviceSettings.menuGitignore,
-      menuSparse: !desktop && this.deviceSettings.menuSparse,
+      menuSparse: this.deviceSettings.menuSparse,
       menuExclude: this.deviceSettings.menuExclude,
       ignored: single2 && this.isGitignored(path),
       sparseExcluded: single2 && this.isSparseExcluded(path),
@@ -10913,6 +12080,7 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
    * the setup window's buttons into Create / Clone.
    */
   async vaultHasRepository() {
+    if (this.bridgeKind === "direct" && this.desktop !== null) return (await this.desktop.discover()).repoDir !== "";
     const gitDir = this.vaultPathOf(".git");
     if (gitDir === null) return !this.repoMissingReported;
     try {
@@ -10965,8 +12133,13 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
    * action each, decided from what this vault actually is right now.
    */
   async cmdSetupRepository() {
+    if (this.bridgeKind === "direct") {
+      if (!await this.setupPrecondition()) return;
+      await this.cmdSetupRepositoryAdvanced();
+      return;
+    }
     if (!import_obsidian17.Platform.isAndroidApp) {
-      new import_obsidian17.Notice("Native Git Bridge works on Android only (it delegates git to Termux).");
+      new import_obsidian17.Notice("Native Git Bridge works on Android, and on macOS and Windows where git is installed.");
       return;
     }
     if (this.deviceSettings.authToken === "" || !await this.vaultHasRepository()) {
@@ -10979,7 +12152,8 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
   async cmdSetupRepositoryAdvanced() {
     const s = this.deviceSettings;
     const hasRepo = await this.vaultHasRepository();
-    const paired = s.authToken !== "";
+    const desktop = this.bridgeKind === "direct";
+    const paired = desktop || s.authToken !== "";
     const lines = [];
     const actions = [];
     const layout = paired ? describeRootOffset(this.rootOffset) : "";
@@ -10987,7 +12161,7 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
     const subject = place === "this vault" ? "This vault" : `The repository folder ${this.rootOffset.kind === "repo-in-vault" ? this.rootOffset.offset : ""}/`;
     lines.push(
       hasRepo ? `${subject} is a git repository.` : `${subject} is NOT a git repository yet.`,
-      `Paired with Termux: ${paired ? `yes (${s.profileId || "profile unknown"})` : "no"}`,
+      ...desktop ? [] : [`Paired with Termux: ${paired ? `yes (${s.profileId || "profile unknown"})` : "no"}`],
       ...layout ? [layout] : [],
       ""
     );
@@ -11009,7 +12183,7 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
         `\u2022 Start fresh \u2014 create an empty repository in ${place} and, if you want, commit what ${place === "this vault" ? "the vault" : "that folder"} already contains. You can add a remote afterwards.`,
         `\u2022 Clone an existing one \u2014 ${place === "this vault" ? "the vault" : "the folder"} keeps the files it already has; anything that exists on both sides is reported and you decide, nothing is overwritten silently.`,
         "",
-        "Credentials never come through the plugin. Set them up once in Termux (a credential helper, an SSH key, or `gh auth login`) \u2014 see docs/setup.md."
+        desktop ? "Credentials never come through the plugin. It uses a login this computer already has: Git Credential Manager, the keychain, an SSH key, or `gh auth login`." : "Credentials never come through the plugin. Set them up once in Termux (a credential helper, an SSH key, or `gh auth login`) \u2014 see docs/setup.md."
       );
       actions.push(
         { label: "Create a repository here", cta: true, keepOpen: true, onClick: () => this.promptInitRepo() },
@@ -11042,8 +12216,15 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
    * a runner, and the guided setup is the only place that can fix that.
    */
   async setupPrecondition() {
+    if (this.bridgeKind === "direct") {
+      if (!this.deviceSettings.enabledOnThisDevice) {
+        new import_obsidian17.Notice("Native Git Bridge is switched off on this computer. Switch it on in the plugin's settings first.");
+        return false;
+      }
+      return true;
+    }
     if (!import_obsidian17.Platform.isAndroidApp) {
-      new import_obsidian17.Notice("Native Git Bridge works on Android only (it delegates git to Termux).");
+      new import_obsidian17.Notice("Native Git Bridge works on Android, and on macOS and Windows where git is installed.");
       return false;
     }
     if (this.deviceSettings.authToken === "") {
@@ -11354,7 +12535,7 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
       replaceExisting,
       credsConfigured: this.lastStatus?.credsConfigured ?? null
     });
-    if (route === "termux") return this.runCloneViaTermux(args);
+    if (route === "termux" && this.bridgeKind !== "direct") return this.runCloneViaTermux(args);
     await this.sendClone(args);
   }
   /** One clone round trip and its three answers: done, needs the terminal, or unfinished from before. */
@@ -11363,7 +12544,7 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
     if (!result) return;
     if (!result.ok) {
       if (result.error?.code === "CLONE_UNFINISHED") return this.offerCloneResume(args, result);
-      if (needsTermuxCredentials(result.error?.stderr, result.error?.stdout)) {
+      if (this.bridgeKind !== "direct" && needsTermuxCredentials(result.error?.stderr, result.error?.stdout)) {
         return this.offerCloneViaTermux(args, result);
       }
       return this.renderMutationError("Native Git: clone failed", result);
@@ -11864,6 +13045,20 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
           action,
           `Request ${req.id} timed out after ${req.timeoutSeconds}s (cancel flag written to prevent late execution).`
         );
+        if (this.bridgeKind === "direct") {
+          new ResultModal(
+            this.app,
+            `Native Git: ${action} did not finish`,
+            [
+              `git did not finish within ${req.timeoutSeconds} seconds and was stopped.`,
+              "Nothing is left running. With a command that talks to the remote this usually means the remote did not answer: no connection, or a server that accepted the connection and then went quiet.",
+              "Refresh the panel to see what state the repository is in, then try again. The time allowed is under Advanced in the settings."
+            ],
+            { isError: true }
+          ).open();
+          this.lastVerdict = `${action} timed out after ${req.timeoutSeconds}s`;
+          return null;
+        }
         await this.cmdSelfCheck(true);
         if (this.lastCompanionAckMs > ackBaseline) {
           this.log.add(
@@ -12858,13 +14053,32 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
     this.absorbExcludeList(result.data?.excludeList);
     return this.excludeLines;
   }
-  /** The two ignore lists as one comparable value. */
+  /**
+   * Everything the rule pages of the settings tab are built from, as one
+   * comparable value: the two ignore lists, whether sparse checkout is on,
+   * and the paths it hides.
+   */
   ruleListsStamp() {
-    return JSON.stringify([this.gitignoreLines, this.excludeLines]);
+    return JSON.stringify([
+      this.gitignoreLines,
+      this.excludeLines,
+      this.lastStatus?.sparse?.enabled ?? null,
+      this.deviceSettings.derivedProtectedPaths
+    ]);
+  }
+  /**
+   * Rebuild affected settings when values change while the desktop window is
+   * open.
+   */
+  refreshRulePagesIfChanged(before) {
+    if (this.absorbingStatus) return;
+    if (this.ruleListsStamp() !== before) this.settingTab?.update();
   }
   absorbExcludeList(raw) {
     if (raw === void 0) return;
+    const before = this.ruleListsStamp();
     this.excludeLines = parseIgnoreEntries(raw);
+    this.refreshRulePagesIfChanged(before);
   }
   isExcluded(path) {
     return ignoreEntryMatches(this.excludeLines, path);
@@ -12914,7 +14128,7 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
   }
   absorbGitignoreList(raw) {
     if (typeof raw !== "string") return;
-    this.gitignoreLines = raw.split(/\r?\n/);
+    this.gitignoreLines = raw.replace(/^\uFEFF/, "").split(/\r?\n/);
   }
   isGitignored(path) {
     return ignoreEntryMatches(parseIgnoreEntries(this.gitignoreLines.join("\n")), path);
@@ -13349,6 +14563,13 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
   /** Parse the status fields every mutating action returns and refresh UI. */
   absorbStatusData(d) {
     if (typeof d.remoteUrl === "string") this.lastRemoteUrl = d.remoteUrl;
+    if (typeof d.nestedExcluded === "string" && d.nestedExcluded !== "") {
+      const folders = d.nestedExcluded.split("\n");
+      this.log.add("info", "exclude-add", `Nested repositories excluded on this device: ${folders.join(", ")}`);
+      this.notify(
+        folders.length === 1 ? `'${folders[0]}' is a repository of its own and was left out of this one (added to .git/info/exclude).` : `${folders.length} folders are repositories of their own and were left out of this one (added to .git/info/exclude).`
+      );
+    }
     this.rootOffset = parseRootOffset({
       vaultInRepo: d.vaultInRepo,
       repoInVault: d.repoInVault
@@ -13367,9 +14588,17 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
       }
     }
     const rulesBefore = this.ruleListsStamp();
+    this.absorbingStatus = true;
+    try {
+      this.absorbStatusParts(d);
+    } finally {
+      this.absorbingStatus = false;
+    }
+    this.refreshRulePagesIfChanged(rulesBefore);
+  }
+  absorbStatusParts(d) {
     this.absorbGitignoreList(d.gitignoreList);
     this.absorbExcludeList(d.excludeList);
-    if (this.ruleListsStamp() !== rulesBefore) this.settingTab?.update();
     if (d.branchInfo) this.repoMissingReported = false;
     if (typeof d.rescueBranches === "string") this.offerRescueCleanup(d.rescueBranches);
     if (!d.branchInfo) return;
@@ -13549,7 +14778,7 @@ ${err?.stderr ?? ""}`, err?.stdout);
     const reason = summarizeGitError(err?.stderr, err?.stdout);
     const termux = this.bridgeKind === "companion";
     const corrupt = termux && looksLikeObjectCorruption(err?.stderr, err?.stdout);
-    const staleLock = termux && !corrupt && looksLikeStaleLock(err?.stderr, err?.stdout);
+    const staleLock = !corrupt && looksLikeStaleLock(err?.stderr, err?.stdout);
     const identity = termux && !corrupt && !staleLock && needsGitIdentity(`${err?.message ?? ""}
 ${err?.stderr ?? ""}`, err?.stdout);
     const ownership = termux && !corrupt && !staleLock && !identity && looksLikeDubiousOwnership(`${err?.message ?? ""}
@@ -13567,7 +14796,7 @@ ${err?.stderr ?? ""}`, err?.stdout);
     if (staleLock) {
       lines.push(
         "",
-        "A leftover lock file is blocking git: a process the system killed mid-write leaves .git/index.lock behind, and every operation fails on it until the file is removed. The button below stops Termux's processes (so nothing can be holding the lock) and deletes it."
+        "A lock file is blocking git: a process that was stopped mid-write leaves .git/index.lock behind, and every operation fails on it until the file is removed. The button below first checks how old the lock is and whether a git is still running, and asks before it removes anything."
       );
     }
     if (identity) {
@@ -13604,7 +14833,7 @@ ${err?.stderr ?? ""}`, err?.stdout);
       return [{ label: "Repair the repository", cta: true, onClick: () => void this.cmdRepairObjects() }];
     }
     if (cause.staleLock) {
-      return [{ label: "Delete the stale lock\u2026", cta: true, onClick: () => this.cmdRepairStaleLock() }];
+      return [{ label: "Check and remove the lock\u2026", cta: true, onClick: () => this.cmdRepairStaleLock() }];
     }
     if (cause.identity) {
       return [{ label: "Set the git identity\u2026", cta: true, keepOpen: true, onClick: () => this.cmdSetGitIdentity() }];
@@ -13650,14 +14879,34 @@ ${err?.stderr ?? ""}`, err?.stdout);
       new import_obsidian17.Notice("No lock file is there \u2014 it may have been released already.");
       return;
     }
-    if (plan.kind === "corpse") {
+    const desktop = this.bridgeKind === "direct";
+    const age = describeLockAge(d.lockAgeSeconds);
+    const removeWithoutStopping = async () => {
       const result = await this.runOperation("repair-stale-lock", { skipKill: true });
       if (!result) return;
       if (!result.ok) return this.renderMutationError("Native Git: unlock failed", result);
       this.absorbStatusData(result.data ?? {});
       new import_obsidian17.Notice(
-        result.data?.lockRemoved === "true" ? "Stale lock removed \u2014 nothing was holding it, so nothing was stopped. Run the operation again." : "No lock file was there \u2014 it may have been released already. Run the operation again."
+        result.data?.lockRemoved === "true" ? "Lock removed. Nothing was stopped. Run the operation again." : "No lock file was there \u2014 it may have been released already. Run the operation again."
       );
+    };
+    if (plan.kind === "corpse") {
+      new ConfirmModal(
+        this.app,
+        {
+          title: "Remove the leftover git lock?",
+          body: [
+            `.git/index.lock was written ${age}.`,
+            desktop ? "No git command that writes the index is running on this computer, so nothing is holding it: it was left by a git that was stopped mid-write." : "Nothing else is running in Termux, so nothing is holding it: it was left by a git that Android stopped mid-write.",
+            "Removing it stops nothing and changes no file of yours. After that, run the operation again."
+          ],
+          confirmLabel: "Remove the lock",
+          icon: "lock-open"
+        },
+        (ok) => {
+          if (ok) void removeWithoutStopping();
+        }
+      ).open();
       return;
     }
     if (plan.kind === "running") {
@@ -13672,7 +14921,7 @@ ${procs.join("\n")}`
         {
           isError: true,
           actions: [
-            {
+            desktop ? { label: "Remove the lock anyway\u2026", onClick: () => this.confirmDesktopLockRemoval(procs, age, removeWithoutStopping) } : {
               label: "Stop Termux & delete anyway\u2026",
               onClick: () => this.confirmStaleLockKill(procs)
             }
@@ -13681,14 +14930,40 @@ ${procs.join("\n")}`
       ).open();
       return;
     }
-    this.confirmStaleLockKill(procs);
+    if (desktop) return this.confirmDesktopLockRemoval(procs, age, removeWithoutStopping);
+    this.confirmStaleLockKill(procs, age);
+  }
+  /**
+   * A desktop never stops another program. When a git is still running, the
+   * window names it and leaves the decision with the user: close what
+   * started it, or remove the lock knowing a write may be under way.
+   */
+  confirmDesktopLockRemoval(procs, age, remove) {
+    new ConfirmModal(
+      this.app,
+      {
+        title: "A git process is still running",
+        body: [
+          `.git/index.lock was written ${age}, and a git command that writes the index is running on this computer (process, command, how long):`,
+          ...procs.slice(0, 8),
+          "It may be working in another repository, or it may be the one holding this lock. Close the Git client or terminal that started it and check again; that is the safe way.",
+          "Removing the lock while a git is writing here can leave the repository damaged. Nothing is stopped by this plugin."
+        ],
+        confirmLabel: "Remove the lock anyway",
+        icon: "lock-open",
+        danger: true
+      },
+      (ok) => {
+        if (ok) void remove();
+      }
+    ).open();
   }
   /**
    * The kill half, always behind this confirmation: it stops
    * every Termux process — an open terminal session included — and the
    * window has to say so, every time.
    */
-  confirmStaleLockKill(procs) {
+  confirmStaleLockKill(procs, age = "") {
     new ConfirmModal(
       this.app,
       {
@@ -13696,7 +14971,8 @@ ${procs.join("\n")}`
         body: [
           ".git/index.lock guards the repository while one git process writes. A process Android killed leaves it behind, and every operation then fails with 'another git process seems to be running'.",
           "To make the removal safe, EVERY Termux process is stopped first \u2014 including a terminal session, if one is open \u2014 and the runner arrives in a fresh Termux started by the trigger. Only then is the lock file deleted.",
-          procs.length > 0 ? `What stops now: ${procs.join(", ")}.` : "Do not run this while a download you started in Termux is still visibly working."
+          ...age === "" ? [] : [`The lock was written ${age}.`],
+          procs.length > 0 ? `What is running in Termux and stops now (process, then how long it has run): ${procs.join(", ")}. A session that has sat there for hours is a forgotten one; one started a minute ago is somebody at work.` : "Do not run this while a download you started in Termux is still visibly working."
         ],
         confirmLabel: "Stop Termux & delete the lock",
         icon: "lock-open",
@@ -16283,9 +17559,12 @@ ${(d.fsckMissing ?? "").trim()}` : "still missing: nothing"
     report.pluginSide["Plugin version"] = this.manifest.version;
     report.pluginSide["Platform"] = import_obsidian17.Platform.isAndroidApp ? "Android app" : import_obsidian17.Platform.isMobile ? "mobile" : "desktop";
     report.pluginSide["Enabled on this device"] = String(s.enabledOnThisDevice);
-    report.pluginSide["Termux integration"] = String(s.termuxIntegrationEnabled);
-    report.pluginSide["Pairing token set"] = s.authToken ? "yes" : "no";
-    report.pluginSide["Profile for this vault"] = s.profileId || "(none yet)";
+    const viaTermux = this.bridgeKind !== "direct";
+    if (viaTermux) {
+      report.pluginSide["Termux integration"] = String(s.termuxIntegrationEnabled);
+      report.pluginSide["Pairing token set"] = s.authToken ? "yes" : "no";
+      report.pluginSide["Profile for this vault"] = s.profileId || "(none yet)";
+    }
     report.pluginSide["Repository root"] = describeRootOffset(this.rootOffset) || "the vault root";
     report.pluginSide["Protected paths (manual)"] = s.protectedPaths.join(", ") || "(none)";
     report.pluginSide["Protected paths (derived from sparse)"] = (s.autoProtectSparse ? s.derivedProtectedPaths.join(", ") : "(auto-protect off)") || "(none)";
@@ -16305,11 +17584,7 @@ ${(d.fsckMissing ?? "").trim()}` : "still missing: nothing"
       if (!facts.git) report.problems.push("No git was found on this computer.");
     }
     if (this.store.isVolatile) report.problems.push("Device-local storage is unavailable; settings will not persist.");
-    if (!s.authToken) report.problems.push("No pairing token configured.");
-    if (this.effectiveProtectedPaths().length === 0)
-      report.problems.push(
-        "No protected sparse paths (neither manual nor derived from sparse exclusions). Fine for full checkouts; risky if this repo uses sparse checkout."
-      );
+    if (viaTermux && !s.authToken) report.problems.push("No pairing token configured.");
     if (import_obsidian17.Platform.isAndroidApp) {
       if (this.isObsidianGitActiveOnDevice()) {
         report.problems.push(
@@ -16317,23 +17592,35 @@ ${(d.fsckMissing ?? "").trim()}` : "still missing: nothing"
         );
       }
     }
-    if (s.enabledOnThisDevice && s.termuxIntegrationEnabled && s.authToken) {
+    if (s.enabledOnThisDevice && (viaTermux ? s.termuxIntegrationEnabled && s.authToken : true)) {
       const result = await this.runOperation("diagnostics");
       if (result?.ok && result.data) {
         report.runnerSide = {};
+        if (!viaTermux) report.runnerSideTitle = "Git on this computer";
         for (const [k, v] of Object.entries(result.data)) report.runnerSide[k] = v;
+        if (/embedded/.test(result.data.authMethod ?? "")) {
+          report.problems.push(
+            "The remote's address has a password or a token in it, stored as plain text in .git/config. Set the address again without it and let a credential helper keep the login."
+          );
+        }
         const rv = Number(result.data.runnerVersion ?? result.runnerVersion ?? 1);
         if (!Number.isNaN(rv) && rv < RUNNER_MIN_VERSION) {
           report.problems.push(
             `Termux runner is version ${rv}, this plugin needs ${RUNNER_MIN_VERSION}. ${RUNNER_OUTDATED_HINT}`
           );
         }
-        if (result.data.sparseEnabled?.trim() !== "true") {
+        if (viaTermux && result.data.sparseEnabled?.trim() !== "true") {
           report.problems.push("core.sparseCheckout is not 'true' in the repository.");
         }
       } else if (result && !result.ok) {
         report.problems.push(`Runner diagnostics failed: ${result.error?.message ?? "unknown error"}`);
       }
+    }
+    const sparseOn = report.runnerSide !== void 0 ? report.runnerSide["sparseEnabled"]?.trim() === "true" : this.lastKnownSparse()?.enabled ?? null;
+    if (this.effectiveProtectedPaths().length === 0 && sparseOn !== false) {
+      report.problems.push(
+        sparseOn === true ? "This repository uses sparse checkout and no path is protected (neither manual nor derived from the sparse exclusions). A hidden folder could be committed as a deletion." : "No protected sparse paths, and whether this repository uses sparse checkout is not known yet. Run Status once."
+      );
     }
     new DiagnosticsModal(this.app, report).open();
   }
@@ -16372,4 +17659,12 @@ function getLocalStorageBackend() {
   } catch {
     return null;
   }
+}
+function describeLockAge(seconds) {
+  const n = seconds === void 0 || seconds === "" ? NaN : Number(seconds);
+  if (!Number.isFinite(n) || n < 0) return "at a time that could not be read";
+  if (n < 90) return `${Math.round(n)} seconds ago`;
+  if (n < 5400) return `${Math.round(n / 60)} minutes ago`;
+  if (n < 172800) return `${Math.round(n / 3600)} hours ago`;
+  return `${Math.round(n / 86400)} days ago`;
 }

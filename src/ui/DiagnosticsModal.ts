@@ -3,6 +3,8 @@ import { App, Modal } from "obsidian";
 export interface DiagnosticsReport {
   pluginSide: Record<string, string>;
   runnerSide?: Record<string, string>;
+  /** Who answered `runnerSide`; "Termux runner" when absent. On a desktop it is git itself. */
+  runnerSideTitle?: string;
   problems: string[];
 }
 
@@ -35,7 +37,7 @@ export class DiagnosticsModal extends Modal {
       }
     };
     renderKv("Plugin (this device)", this.report.pluginSide);
-    if (this.report.runnerSide) renderKv("Termux runner", this.report.runnerSide);
+    if (this.report.runnerSide) renderKv(this.report.runnerSideTitle ?? "Termux runner", this.report.runnerSide);
     else
       c.createEl("p", {
         cls: "ngb-settings-note",

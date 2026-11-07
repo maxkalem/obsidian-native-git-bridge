@@ -15,6 +15,8 @@ function pluginStub(kind: "direct" | "companion"): unknown {
     currentGitignoreLines: () => [],
     currentExcludeLines: () => [],
     lastKnownSparse: () => null,
+    footprintState: () => null,
+    footprintAvailable: () => true,
   };
 }
 
@@ -70,7 +72,12 @@ describe("the settings tab on a desktop", () => {
       "Recently typed messages to remember",
     ]);
     expect(rows(pageOf("Sync").items)).toEqual(["Allow pull", "Allow commit", "Allow push"]);
-    expect(rows(pageOf("Repository rules").items)).toEqual(["Protected paths", ".gitignore", ".git/info/exclude"]);
+    expect(rows(pageOf("Repository rules").items)).toEqual([
+      "Protected paths",
+      "Sparse checkout exclusions",
+      ".gitignore",
+      ".git/info/exclude",
+    ]);
     expect(pageOf("Views").items!.map((g) => g.heading)).toEqual(["Source control view", "Diff view", "Conflict view"]);
     expect(rows(pageOf("Views").items)).toEqual([
       "Rows shown per group",
@@ -89,6 +96,7 @@ describe("the settings tab on a desktop", () => {
     ]);
     expect(rows(pageOf("Interface").items)).toEqual([
       "Show .gitignore commands",
+      "Show sparse commands",
       "Show .git exclude commands",
       "Name the file above the Git menu",
       "Show a result window on success",
@@ -98,6 +106,10 @@ describe("the settings tab on a desktop", () => {
       "Custom Git binary path",
       "Operation timeout (seconds)",
       "Reset device-local settings",
+      "Repository for this vault",
+      "Shallow history",
+      "Shallow depth",
+      "Partial clone (blob:none)",
       "Run diagnostics",
       "Operation log",
     ]);
@@ -105,7 +117,7 @@ describe("the settings tab on a desktop", () => {
 
   it("offers nothing that only Android has", () => {
     const all = JSON.stringify(defs, (_k, v) => (typeof v === "function" ? undefined : v));
-    for (const word of ["Termux", "companion", "Pairing", "sparse commands", "Shallow", "Partial clone", "Wi-Fi", "battery"]) {
+    for (const word of ["Termux", "companion", "Pairing", "Wi-Fi", "battery"]) {
       expect(all).not.toContain(word);
     }
   });

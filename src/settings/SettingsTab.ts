@@ -222,8 +222,9 @@ export class NativeGitBridgeSettingTab extends PluginSettingTab {
       ]),
       page("Commit", "Message templates and what each automatic commit is called.", this.commitMessageItems()),
       page("Sync", "Which of pull, commit and push this computer may do.", this.remoteItems()),
-      page("Repository rules", "Protected paths, .gitignore and .git/info/exclude.", [
+      page("Repository rules", "Protected paths, sparse exclusions, .gitignore and .git/info/exclude.", [
         this.protectedPathsPage(),
+        this.sparsePage(),
         this.gitignorePage(),
         this.excludePage(),
       ]),
@@ -265,7 +266,7 @@ export class NativeGitBridgeSettingTab extends PluginSettingTab {
           type: "group",
           heading: "File context menu",
           items: [
-            ...named(menu, "Show .gitignore commands", "Show .git exclude commands"),
+            ...named(menu, "Show .gitignore commands", "Show sparse commands", "Show .git exclude commands"),
             ...named(look, "Name the file above the Git menu"),
           ],
         },
@@ -292,6 +293,19 @@ export class NativeGitBridgeSettingTab extends PluginSettingTab {
         ...named(advanced, "Reset device-local settings"),
         {
           type: "group",
+          heading: "Repository",
+          items: [
+            {
+              name: "Repository for this vault",
+              desc: "Create a repository here, clone an existing one into this vault, or set and change the remote.",
+              aliases: ["clone", "init", "remote", "set up repository"],
+              action: () => void this.plugin.cmdSetupRepository(),
+            },
+            ...this.footprintItems(),
+          ],
+        },
+        {
+          type: "group",
           heading: "Debugging",
           items: [
             {
@@ -313,8 +327,7 @@ export class NativeGitBridgeSettingTab extends PluginSettingTab {
         cls: "ngb-settings-note",
         text:
           "On this computer the plugin starts the git that is already installed and uses a login that already " +
-          "exists. It stores no password and no token. Hiding folders with the sparse rules, setting up a " +
-          "repository and repair work on Android only.",
+          "exists. It stores no password and no token.",
       });
       const found = el.createEl("p", { cls: "ngb-settings-note", text: "Looking for git…" });
       const desktop = this.plugin.desktop;
@@ -681,7 +694,7 @@ export class NativeGitBridgeSettingTab extends PluginSettingTab {
     return {
       type: "page",
       name: "Sparse checkout exclusions",
-      desc: "Paths hidden from THIS device's working tree (non-cone sparse checkout, applied by git in Termux). Hiding never deletes anything from the repository; removing an exclusion materializes the files again.",
+      desc: "Paths hidden from THIS device's working tree (non-cone sparse checkout). Hiding never deletes anything from the repository; removing an exclusion materializes the files again.",
       displayValue: () => (this.plugin.lastKnownSparse() ? `${this.plugin.deviceSettings.derivedProtectedPaths.length} hidden` : "run Status to load"),
       items: [
         ...(sparse && sparse.enabled === false ? [note("Sparse checkout is not enabled in this repository. Hiding the first path enables it.")] : []),
@@ -1070,7 +1083,9 @@ export class NativeGitBridgeSettingTab extends PluginSettingTab {
     const fp = this.plugin.footprintState();
     const fpNote = !this.plugin.footprintAvailable()
       ? "Needs runner v14 on this device. Update the runner in Termux, then run Status once."
-      : fp === null
+      : fp === null && this.plugin.bridgeKind === "direct"
+        ? "The repository's state has not been read yet this session. A toggle checks it first, then asks to confirm."
+        : fp === null
         ? "The repository's state has not been read yet this session — a toggle checks it first, then asks to confirm."
         : "";
     return [

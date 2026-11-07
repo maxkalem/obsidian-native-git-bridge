@@ -85,3 +85,16 @@ describe("looksLikePushDenied", () => {
     expect(looksLikePushDenied(text)).toBe(false);
   });
 });
+
+describe("a server that takes no pushes at all", () => {
+  it("reads git's own daemon refusing the push as a denial", () => {
+    expect(looksLikePushDenied("fatal: remote error: access denied or repository not exported: /ngb-qa.git")).toBe(true);
+    expect(looksLikePushDenied("fatal: remote error: service not enabled: /ngb-qa.git")).toBe(true);
+    expect(looksLikePushDenied("remote: error: insufficient permission for adding an object to repository database ./objects")).toBe(true);
+  });
+
+  it("does not read an unreachable server or a rejected non-fast-forward as one", () => {
+    expect(looksLikePushDenied("fatal: unable to access 'https://example.com/r.git/': Could not resolve host: example.com")).toBe(false);
+    expect(looksLikePushDenied("! [rejected] main -> main (fetch first)")).toBe(false);
+  });
+});

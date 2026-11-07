@@ -514,7 +514,38 @@ say "-- Refreshing the package index (network; a dead mirror can take a while)..
 GIT_BEFORE="$(git --version 2>/dev/null | awk '{print $3}')"
 say "-- Installing/upgrading git, jq, openssh..."
 ( set -o pipefail; pkg install -y git jq openssh 2>&1 | apt_filter ) || fail "pkg install failed"
+# Upgrade Git to the newest available version without upgrading unrelated
+# packages.
+git_pkg_version() { # $1 = Installed | Candidate
+  apt-cache policy git 2>/dev/null | awk -v want="$1:" '$1 == want { print $2; exit }'
+}
+ensure_newest_git() {
+  local installed candidate
+  installed="$(git_pkg_version Installed)"
+  candidate="$(git_pkg_version Candidate)"
+  # Nothing to compare (apt-cache missing, or no candidate in the index): the
+  # version check below still judges what is installed.
+  case "$candidate" in ''|'(none)') return 0 ;; esac
+  [ "$installed" = "$candidate" ] && return 0
+  say "-- git package $installed is installed, $candidate is available: upgrading..."
+  ( set -o pipefail; apt-get install -y --only-upgrade git 2>&1 | apt_filter ) || true
+  installed="$(git_pkg_version Installed)"
+  if [ "$installed" != "$candidate" ]; then
+    saybad "!! git stays at package $installed although $candidate is available."
+    saybad "   Something holds it back (a held package, or packages that need a full"
+    saybad "   upgrade first). Run 'pkg upgrade' in Termux, then this installer again."
+    return 1
+  fi
+  return 0
+}
+GIT_NEWEST=unknown
+if [ -n "$(git_pkg_version Candidate)" ] && [ "$(git_pkg_version Candidate)" != "(none)" ]; then
+  if ensure_newest_git; then GIT_NEWEST=yes; else GIT_NEWEST=no; fi
+fi
 GIT_VERSION="$(git --version 2>/dev/null | awk '{print $3}')"
+if [ "$GIT_NEWEST" = "yes" ]; then
+  say "-- git is the newest version this Termux offers."
+fi
 if [ -n "$GIT_BEFORE" ] && [ "$GIT_BEFORE" != "$GIT_VERSION" ]; then
   say "-- git $GIT_BEFORE -> ${NGB_GREEN}$GIT_VERSION${NGB_OFF}"
 else

@@ -42,7 +42,38 @@ export const DIRECT_ACTIONS: ReadonlySet<string> = new Set([
   "untrack-file",
   "verify-sparse-safety",
   "sparse-reapply",
+  "sparse-exclude-add",
+  "sparse-exclude-remove",
+  "unstage-protected",
+  "hide-outside-vault",
+  "repair-reset-upstream",
+  "repair-drop-backup",
+  "abort-rebase",
+  "continue-rebase",
+  "diagnostics",
+  "identity-drop-global",
+  "init-repo",
+  "set-remote",
+  "adopt-remote",
+  "remote-branches",
+  "clone-into-vault",
+  "maintenance-scan",
+  "maintenance-prune",
+  "maintenance-repack",
+  "repo-shallow",
+  "repo-unshallow",
+  "repo-partial-enable",
+  "repo-partial-disable",
+  "repair-triage",
+  "repair-scan",
+  "repair-fetch-missing",
+  "repair-refetch",
+  "repair-stale-lock",
+  "repair-sparse-definition",
 ]);
+
+/** Actions that can run where there is no repository yet: they are how one comes to be. */
+const BOOTSTRAP_ACTIONS: ReadonlySet<string> = new Set(["init-repo", "remote-branches", "clone-into-vault"]);
 
 export interface DirectDeps {
   exec: Exec;
@@ -57,6 +88,28 @@ export interface DirectDeps {
    * this computer and must never be committed.
    */
   runtimeInRepo: string;
+  /** The vault's folder, absolute. A repository that does not exist yet is created here. */
+  vaultDir: string;
+  /** The plugin's queue folder, absolute; empty when not known. A clone is downloaded inside it first. */
+  runtimeDir: string;
+  /** Move a file or a folder; false when that failed. Both ends are on the same disk. */
+  rename: (from: string, to: string) => Promise<boolean>;
+  /** Delete a folder with everything in it; a folder that is not there is not an error. */
+  removeTree: (absolutePath: string) => Promise<void>;
+  /**
+   * Remove the folders below and including this one that hold nothing at
+   * all, deepest first. A folder with anything in it, a file git ignores
+   * included, stays. Optional: where it is absent, empty folders stay.
+   */
+  pruneEmptyFolders?: (absolutePath: string) => Promise<void>;
+  /** The files directly in a folder, with their sizes in bytes; empty when the folder cannot be read. */
+  listFiles: (absolutePath: string) => Promise<{ name: string; size: number; mtimeMs?: number }[]>;
+  /**
+   * The git commands running on this computer right now that write the
+   * index, one "pid git <command> <how long>" per entry; empty when there
+   * are none or it cannot be told. Asked only when a lock has to be judged.
+   */
+  gitProcesses?: () => Promise<string[]>;
   /** The login source to run network commands with; null leaves git to its configuration. */
   login: () => Promise<LoginSource | null>;
   /**
@@ -146,6 +199,8 @@ export async function runDirect(req: BridgeRequest, deps: DirectDeps): Promise<B
   };
   try {
     const data = await dispatch(req, deps);
+    const nested = nestedLeftOut.get(deps);
+    if (nested !== undefined) data["nestedExcluded"] = nested.join("\n");
     return { ...base, ok: true, exitCode: 0, finishedAt: deps.now().toISOString(), data, error: null };
   } catch (e) {
     const err =
@@ -166,6 +221,13 @@ export async function runDirect(req: BridgeRequest, deps: DirectDeps): Promise<B
   }
 }
 
+/**
+ * Folders one request left out of the index because each is a repository of
+ * its own. Kept beside the request's `deps`, which is made anew for every
+ * request, so the answer can name them whichever action did the staging.
+ */
+const nestedLeftOut = new WeakMap<DirectDeps, string[]>();
+
 /** Actions that change nothing, so a failure of theirs leaves the panel's picture true. */
 const READ_ONLY_ACTIONS: ReadonlySet<string> = new Set([
   "ping",
@@ -178,6 +240,10 @@ const READ_ONLY_ACTIONS: ReadonlySet<string> = new Set([
   "exclude-list",
   "gitignore-list",
   "verify-sparse-safety",
+  "diagnostics",
+  "remote-branches",
+  "maintenance-scan",
+  "repair-triage",
 ]);
 
 /**
@@ -201,11 +267,20 @@ async function dispatch(req: BridgeRequest, deps: DirectDeps): Promise<Record<st
   if (!DIRECT_ACTIONS.has(req.action)) {
     throw fail(
       "UNSUPPORTED",
-      `'${req.action}' is not available on this computer yet. It works on Android; on a desktop this plugin serves the repository's state, fetch, pull, commit, push, sync, staging, discarding, history, diffs, conflict resolution, the ignore rules and stop-tracking.`
+      `'${req.action}' is not available on this computer. It belongs to the Android setup (Termux and its saved credentials) and has no counterpart on a desktop.`
     );
   }
   if (req.action === "ping") {
     return { pong: "pong", runnerVersion: String(RUNNER_SHIPPED_VERSION), profileId: "" };
+  }
+  if (BOOTSTRAP_ACTIONS.has(req.action)) {
+    // These three work in the vault's folder whether or not it is a
+    // repository yet, so git is started there.
+    const here: DirectDeps = { ...deps, repoDir: deps.repoDir !== "" ? deps.repoDir : deps.vaultDir };
+    if (here.repoDir === "") throw fail("REPO_MISSING", "The vault's folder is not known.");
+    if (req.action === "init-repo") return actionInitRepo(req, deps, here);
+    if (req.action === "remote-branches") return actionRemoteBranches(req, here);
+    return actionCloneIntoVault(req, deps, here);
   }
   if (deps.repoDir === "") {
     const why = deps.repoProblem ?? "";
@@ -264,6 +339,31 @@ async function dispatch(req: BridgeRequest, deps: DirectDeps): Promise<Record<st
   if (req.action === "untrack-file") return actionUntrackFile(req, deps);
   if (req.action === "verify-sparse-safety") return actionVerifySparseSafety(req, deps);
   if (req.action === "sparse-reapply") return actionSparseReapply(deps);
+  if (req.action === "sparse-exclude-add") return actionSparseExclude(req, deps, true);
+  if (req.action === "sparse-exclude-remove") return actionSparseExclude(req, deps, false);
+  if (req.action === "unstage-protected") return actionUnstageProtected(req, deps);
+  if (req.action === "hide-outside-vault") return actionHideOutsideVault(deps);
+  if (req.action === "repair-reset-upstream") return actionResetToUpstream(deps);
+  if (req.action === "repair-drop-backup") return actionDropBackup(req, deps);
+  if (req.action === "abort-rebase") return actionAbortRebase(deps);
+  if (req.action === "continue-rebase") return actionContinueRebase(deps);
+  if (req.action === "diagnostics") return actionDiagnostics(deps);
+  if (req.action === "identity-drop-global") return actionIdentityDropGlobal(deps);
+  if (req.action === "set-remote") return actionSetRemote(req, deps);
+  if (req.action === "adopt-remote") return actionAdoptRemote(req, deps);
+  if (req.action === "maintenance-scan") return actionMaintenanceScan(deps);
+  if (req.action === "maintenance-prune") return actionMaintenancePrune(req, deps);
+  if (req.action === "maintenance-repack") return actionMaintenanceRepack(deps);
+  if (req.action === "repo-shallow") return actionRepoShallow(req, deps);
+  if (req.action === "repo-unshallow") return actionRepoUnshallow(deps);
+  if (req.action === "repo-partial-enable") return actionRepoPartialEnable(deps);
+  if (req.action === "repo-partial-disable") return actionRepoPartialDisable(deps);
+  if (req.action === "repair-triage") return actionRepairTriage(deps);
+  if (req.action === "repair-scan") return actionRepairScan(deps);
+  if (req.action === "repair-fetch-missing") return actionRepairFetchMissing(req, deps);
+  if (req.action === "repair-refetch") return actionRepairRefetch(deps);
+  if (req.action === "repair-stale-lock") return actionRepairStaleLock(deps);
+  if (req.action === "repair-sparse-definition") return actionRepairSparseDefinition(deps);
   return collectStatusFields(deps);
 }
 
@@ -326,6 +426,7 @@ async function actionStageFile(req: BridgeRequest, deps: DirectDeps): Promise<Re
   } else {
     throw fail("BAD_REQUEST", "Invalid stage mode (must be 'all' or 'update').");
   }
+  await keepNestedReposOut(deps);
   return collectStatusFields(deps);
 }
 
@@ -378,7 +479,10 @@ async function actionLog(req: BridgeRequest, deps: DirectDeps, forFile: boolean)
   const args = forFile
     ? ["log", "--follow", "--raw", "--numstat", `--max-count=${limit}`, `--skip=${skip}`, LOG_FORMAT, "--", path]
     : ["log", "--name-status", "--find-renames", `--max-count=${limit}`, `--skip=${skip}`, LOG_FORMAT];
-  const res = await git(deps, args);
+  // A repository nobody has committed to yet has no history, which is an
+  // empty list and not a failure: git itself answers that case with an error.
+  const born = (await git(deps, ["rev-parse", "--verify", "-q", "HEAD"])).code === 0;
+  const res = born ? await git(deps, args) : { code: 0, stdout: "", stderr: "" };
   if (res.code !== 0) throw fail("GIT_FAILED", "git log failed.", res);
   const log = stripTrailingNewlines(res.stdout);
   return forFile
@@ -419,6 +523,12 @@ async function actionShowFileAtCommit(req: BridgeRequest, deps: DirectDeps): Pro
 const utf8Length = (s: string): number => new TextEncoder().encode(s).length;
 
 /**
+ * Strip only trailing line feeds. Other whitespace can be part of the patch
+ * context.
+ */
+const stripLineFeeds = (s: string): string => s.replace(/\n+$/, "");
+
+/**
  * Keep whole hunks of a unified diff up to a budget in bytes, the runner's
  * `trim_diff_to_hunks`. A hunk cut in the middle cannot be staged or applied
  * and only makes every reader put up with a broken tail.
@@ -451,7 +561,7 @@ export function trimDiffToHunks(
     used += h.size;
     shown++;
   }
-  return { kept: stripTrailingNewlines(kept), shown, total: hunks.length, totalBytes };
+  return { kept: stripLineFeeds(kept), shown, total: hunks.length, totalBytes };
 }
 
 async function actionDiffFile(req: BridgeRequest, deps: DirectDeps): Promise<Record<string, string>> {
@@ -483,7 +593,7 @@ async function actionDiffFile(req: BridgeRequest, deps: DirectDeps): Promise<Rec
       ? Number(asked)
       : MAX_DIFF_BYTES;
   const limit = Math.min(wanted, FIELD_MAX_BYTES);
-  const trimmed = trimDiffToHunks(stripTrailingNewlines(res.stdout), limit);
+  const trimmed = trimDiffToHunks(stripLineFeeds(res.stdout), limit);
   return {
     diff: trimmed.kept,
     truncated: String(trimmed.shown < trimmed.total),
@@ -567,6 +677,9 @@ async function actionDiscardFile(req: BridgeRequest, deps: DirectDeps): Promise<
       if (!validRelPath(f) || !isUnder(f, path)) throw fail("GIT_FAILED", "Could not delete untracked file.");
       await deps.removeFile(deps.resolve(deps.repoDir, f));
     }
+    // git does not see an empty folder, so the panel would say the folder
+    // is gone while Obsidian's file list still shows its shell.
+    await deps.pruneEmptyFolders?.(deps.resolve(deps.repoDir, path));
   } else {
     await deps.removeFile(deps.resolve(deps.repoDir, path));
   }
@@ -699,7 +812,7 @@ function gitignoreFile(deps: DirectDeps): string {
 }
 
 async function readRuleFile(deps: DirectDeps, file: string): Promise<string> {
-  return stripTrailingNewlines((await deps.readText(file)) ?? "");
+  return stripTrailingNewlines(((await deps.readText(file)) ?? "").replace(/^\uFEFF/, ""));
 }
 
 /**
@@ -708,7 +821,8 @@ async function readRuleFile(deps: DirectDeps, file: string): Promise<string> {
  */
 async function addRuleLine(deps: DirectDeps, file: string, line: string, what: string): Promise<void> {
   const current = (await deps.readText(file)) ?? "";
-  if (current.split(/\r?\n/).includes(line)) return;
+  // A byte-order mark in front of the first line is not part of its rule.
+  if (current.replace(/^\uFEFF/, "").split(/\r?\n/).includes(line)) return;
   const eol = current.includes("\r\n") ? "\r\n" : "\n";
   const base = current === "" || current.endsWith("\n") ? current : current + eol;
   if (!(await deps.writeText(file, `${base}${line}${eol}`))) throw fail("GIT_FAILED", `Could not write ${what}.`);
@@ -718,8 +832,14 @@ async function addRuleLine(deps: DirectDeps, file: string, line: string, what: s
 async function removeRuleLines(deps: DirectDeps, file: string, lines: readonly string[], what: string): Promise<void> {
   const current = await deps.readText(file);
   if (current === null) return;
-  const kept = current.split(/(?<=\n)/).filter((l) => !lines.includes(l.replace(/\r?\n$/, "")));
-  const next = kept.join("");
+  // The byte-order mark some editors put in front of the file belongs to
+  // the file, not to its first rule: it is set aside and put back.
+  const bom = current.startsWith("\uFEFF") ? "\uFEFF" : "";
+  const kept = current
+    .slice(bom.length)
+    .split(/(?<=\n)/)
+    .filter((l) => !lines.includes(l.replace(/\r?\n$/, "")));
+  const next = bom + kept.join("");
   if (next === current) return;
   if (!(await deps.writeText(file, next))) throw fail("GIT_FAILED", `Could not write ${what}.`);
 }
@@ -809,6 +929,1236 @@ async function actionSparseReapply(deps: DirectDeps): Promise<Record<string, str
   };
 }
 
+/**
+ * Write a list of sparse patterns and prove the write. After `git
+ * sparse-checkout set` the file is read back and three things must hold:
+ * the include-everything base `/*` is there, neither `!/*/` nor `!/*` is
+ * (either one hides far more than was asked), and cone mode is off. If one
+ * fails, git wrote something other than what was asked: the previous file
+ * and settings are put back, or sparse is switched off again when it was
+ * off before, and the action fails quoting what git wrote. No second write.
+ */
+async function sparseWriteVerified(deps: DirectDeps, patterns: readonly string[]): Promise<void> {
+  const wasEnabled = await out(deps, ["config", "--get", "core.sparseCheckout"]);
+  const wasCone = await out(deps, ["config", "--get", "core.sparseCheckoutCone"]);
+  const rel = await out(deps, ["rev-parse", "--git-path", "info/sparse-checkout"]);
+  if (rel === "") throw fail("GIT_FAILED", "Could not find the sparse-checkout file.");
+  const file = deps.resolve(deps.repoDir, rel);
+  const saved = await deps.readText(file);
+  const res = await deps.exec(
+    deps.gitPath,
+    ["-c", "core.quotePath=false", "-c", "core.pager=cat", "sparse-checkout", "set", "--no-cone", "--stdin"],
+    { cwd: deps.repoDir, env: silentEnv(false), stdin: patterns.join("\n") + "\n" }
+  );
+  if (res.code !== 0) throw fail("GIT_FAILED", "git sparse-checkout set failed.", res);
+  const written = stripTrailingNewlines((await deps.readText(file)) ?? "");
+  const lines = written.split(/\r?\n/);
+  const coneNow = await out(deps, ["config", "--get", "core.sparseCheckoutCone"]);
+  if (lines.includes("/*") && !lines.includes("!/*/") && !lines.includes("!/*") && coneNow !== "true") return;
+
+  if (wasEnabled === "true") {
+    const text = saved ?? "";
+    await deps.writeText(file, text === "" || text.endsWith("\n") ? text : text + "\n");
+    if (wasCone !== "") await git(deps, ["config", "core.sparseCheckoutCone", wasCone]);
+    else await git(deps, ["config", "--unset", "core.sparseCheckoutCone"]);
+    await git(deps, ["sparse-checkout", "reapply"]);
+  } else {
+    await git(deps, ["sparse-checkout", "disable"]);
+    await deps.removeFile(file);
+  }
+  throw new ActionError({
+    code: "GIT_FAILED",
+    message:
+      "git sparse-checkout wrote a pattern set that would hide the wrong files; the previous state was restored and nothing changed. It wrote what is listed below.",
+    stdout: written,
+    stderr: "",
+  });
+}
+
+/** The four spellings an exclusion of one path can have been written in. */
+function exclusionSpellings(path: string): string[] {
+  return [`!/${path}`, `!/${path}/`, `!${path}`, `!${path}/`];
+}
+
+async function refuseConeSparse(deps: DirectDeps): Promise<void> {
+  if ((await out(deps, ["config", "--get", "core.sparseCheckoutCone"])) === "true") {
+    throw fail(
+      "GIT_FAILED",
+      "This repository uses cone-mode sparse checkout; per-path exclusions need pattern (non-cone) mode."
+    );
+  }
+}
+
+/**
+ * Start with an include-all rule when enabling sparse checkout so the first
+ * exclusion hides only the selected path.
+ */
+async function actionSparseExclude(req: BridgeRequest, deps: DirectDeps, add: boolean): Promise<Record<string, string>> {
+  const path = pathArg(req);
+  const enabled = (await out(deps, ["config", "--get", "core.sparseCheckout"])) === "true";
+  if (!add && !enabled) {
+    throw fail("GIT_FAILED", "Sparse checkout is not enabled in this repository, so there is no exclusion to remove.");
+  }
+  await refuseConeSparse(deps);
+  const current = enabled ? (await out(deps, ["sparse-checkout", "list"])).split(/\r?\n/).filter((l) => l !== "") : ["/*"];
+  const spellings = exclusionSpellings(path);
+  if (add) {
+    // Hiding a path that holds staged content strands it: the files leave
+    // the disk and their index entries stay, a state nothing on the panel
+    // can act on. Refusing here stops it arising.
+    const staged = await out(deps, ["diff", "--cached", "--name-only", "--", path]);
+    if (staged !== "") {
+      throw new ActionError({
+        code: "GIT_FAILED",
+        message: `Cannot hide '${path}': staged changes exist under it, and hiding it would strand them in the index. Commit or unstage the paths listed below first.`,
+        stdout: staged,
+        stderr: "",
+      });
+    }
+    if (!current.some((l) => spellings.includes(l))) await sparseWriteVerified(deps, [...current, `!/${path}`]);
+    return { ...(await collectStatusFields(deps)), sparseExcluded: path };
+  }
+  const kept = current.filter((l) => !spellings.includes(l));
+  if (kept.length !== current.length) await sparseWriteVerified(deps, kept);
+  return { ...(await collectStatusFields(deps)), sparseUnexcluded: path };
+}
+
+/**
+ * For a vault below the repository root, hide unrelated top-level folders on
+ * this device. Keep root files.
+ */
+async function actionHideOutsideVault(deps: DirectDeps): Promise<Record<string, string>> {
+  await refuseConeSparse(deps);
+  if (deps.vaultInRepo === "") {
+    throw fail("BAD_REQUEST", "The vault is not a folder inside this repository, so there is nothing outside it to hide.");
+  }
+  const keep = deps.vaultInRepo.split("/")[0] ?? "";
+  const enabled = (await out(deps, ["config", "--get", "core.sparseCheckout"])) === "true";
+  const patterns = enabled ? (await out(deps, ["sparse-checkout", "list"])).split(/\r?\n/).filter((l) => l !== "") : ["/*"];
+  const hidden: string[] = [];
+  const stagedUnder: string[] = [];
+  // Top-level folders of the last commit. A repository without one has
+  // nothing tracked to hide, and only the exclude half applies.
+  for (const dir of splitNul((await git(deps, ["ls-tree", "-d", "-z", "--name-only", "HEAD"])).stdout)) {
+    if (dir === keep || !validRelPath(dir)) continue;
+    if ((await out(deps, ["diff", "--cached", "--name-only", "--", dir])) !== "") {
+      stagedUnder.push(dir);
+      continue;
+    }
+    if (!patterns.some((l) => exclusionSpellings(dir).includes(l))) {
+      patterns.push(`!/${dir}`);
+      hidden.push(dir);
+    }
+  }
+  if (stagedUnder.length > 0) {
+    throw new ActionError({
+      code: "GIT_FAILED",
+      message:
+        "Cannot hide the folders outside the vault: staged changes exist under the ones listed below, and hiding them would strand those changes in the index. Commit or unstage them first.",
+      stdout: stagedUnder.join("\n"),
+      stderr: "",
+    });
+  }
+  if (hidden.length > 0) await sparseWriteVerified(deps, patterns);
+
+  const file = await excludeFile(deps);
+  const excluded: string[] = [];
+  const untracked = splitNul((await git(deps, ["ls-files", "--others", "--exclude-standard", "--directory", "-z"])).stdout);
+  for (const entry of untracked) {
+    const isDir = entry.endsWith("/");
+    const name = isDir ? entry.slice(0, -1) : entry;
+    // Top-level entries only, and never the folder that leads to the vault.
+    if (name.includes("/") || name === keep || !validRelPath(name)) continue;
+    await addRuleLine(deps, file, isDir ? `/${name}/` : `/${name}`, "the exclude file");
+    excluded.push(name);
+  }
+  return {
+    ...(await collectStatusFields(deps)),
+    hiddenOutside: hidden.join("\n"),
+    excludedOutside: excluded.join("\n"),
+    vaultTopFolder: keep,
+    excludeList: await readRuleFile(deps, file),
+  };
+}
+
+/**
+ * Validate all paths before unstaging protected entries. Leave the files on
+ * disk.
+ */
+async function actionUnstageProtected(req: BridgeRequest, deps: DirectDeps): Promise<Record<string, string>> {
+  const protectedPaths = protectedPathsOf(req);
+  if (protectedPaths.length === 0) throw fail("BAD_REQUEST", "No protectedPaths provided.");
+  const raw = req.args["paths"];
+  const paths = Array.isArray(raw) ? raw.filter((p): p is string => typeof p === "string" && p !== "") : [];
+  if (paths.length === 0) throw fail("BAD_REQUEST", "No paths provided.");
+  const accepted: string[] = [];
+  const unmerged: string[] = [];
+  for (const path of paths) {
+    if (!validRelPath(path)) throw fail("BAD_REQUEST", "Invalid file path.");
+    if (!protectedPaths.some((p) => isUnder(path, p))) {
+      throw fail(
+        "BAD_REQUEST",
+        `Not a protected sparse path: ${path}. This action only clears protected paths out of the index.`
+      );
+    }
+    const entries = splitNul((await git(deps, ["ls-files", "--cached", "-z", "--", path])).stdout);
+    if (!entries.includes(path)) continue;
+    if ((await out(deps, ["ls-files", "-u", "--", path])) !== "") {
+      unmerged.push(path);
+      continue;
+    }
+    if (await existsAtCommit(deps, "HEAD", path)) {
+      throw fail(
+        "SAFETY_BLOCKED",
+        `${path} is tracked in HEAD. Removing it from the index here would stage a deletion of committed content; resolve that one with git in a terminal.`
+      );
+    }
+    accepted.push(path);
+  }
+  if (accepted.length > 0) {
+    const res = await git(deps, ["update-index", "--force-remove", "--", ...accepted]);
+    if (res.code !== 0) throw fail("GIT_FAILED", "git update-index --force-remove failed.", res);
+  }
+  if (unmerged.length > 0) {
+    const res = await git(deps, ["reset", "-q", "--", ...unmerged]);
+    if (res.code !== 0) {
+      throw fail("GIT_FAILED", "git reset (restore the committed version of a conflicted protected path) failed.", res);
+    }
+  }
+  return {
+    ...(await collectStatusFields(deps)),
+    unstagedProtected: accepted.join("\n"),
+    unstagedProtectedCount: String(accepted.length),
+    resolvedProtected: unmerged.join("\n"),
+    resolvedProtectedCount: String(unmerged.length),
+  };
+}
+
+// ---- leaving local-only states: commits that cannot be pushed, a rebase -------
+
+async function rebaseInProgress(deps: DirectDeps): Promise<boolean> {
+  for (const name of ["rebase-merge", "rebase-apply"]) {
+    const p = await out(deps, ["rev-parse", "--git-path", name]);
+    if (p !== "" && (await deps.kindOf(deps.resolve(deps.repoDir, p))) === "dir") return true;
+  }
+  return false;
+}
+
+/** The timestamp the runner puts into a backup branch's name: 20261211T101500Z. */
+function backupStamp(now: Date): string {
+  return now.toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z");
+}
+
+/**
+ * Back up the old branch tip before resetting the index and branch to the
+ * upstream. Local files remain as uncommitted changes.
+ */
+async function actionResetToUpstream(deps: DirectDeps): Promise<Record<string, string>> {
+  if (await mergeInProgress(deps)) throw fail("CONFLICT", "A merge is in progress. Resolve or abort it first.");
+  if (await rebaseInProgress(deps)) throw fail("CONFLICT", "A rebase is in progress. Finish or abort it first.");
+  const branch = await out(deps, ["symbolic-ref", "--short", "-q", "HEAD"]);
+  if (branch === "") throw fail("GIT_FAILED", "Detached HEAD; there is no branch to rebuild.");
+  if ((await git(deps, ["rev-parse", "--verify", "--quiet", "@{upstream}"])).code !== 0) {
+    throw fail("GIT_FAILED", "This branch has no upstream, so there is no remote state to rebuild on.");
+  }
+  const oldHead = await out(deps, ["rev-parse", "HEAD"]);
+  const backup = `ngb-rescue-${backupStamp(deps.now())}`;
+  if ((await git(deps, ["update-ref", `refs/heads/${backup}`, "HEAD"])).code !== 0) {
+    throw fail("GIT_FAILED", "Could not write the backup branch; nothing was changed.");
+  }
+  const res = await git(deps, ["reset", "--mixed", "@{upstream}"]);
+  if (res.code !== 0) {
+    await git(deps, ["update-ref", "-d", `refs/heads/${backup}`]);
+    throw fail("GIT_FAILED", "git reset failed; the branch was not moved.", res);
+  }
+  // The reset cleared the marks that keep hidden files out of the status.
+  // Put the sparse state back before anything reads it, or every hidden
+  // file shows as deleted.
+  await reapplySparseIfEnabled(deps, "after the reset");
+  return {
+    ...(await collectStatusFields(deps)),
+    backupRef: backup,
+    oldHead,
+    newHead: await out(deps, ["rev-parse", "HEAD"]),
+  };
+}
+
+/**
+ * Delete a backup branch the reset above left, and only that: the name
+ * pattern is the allow-list, so this cannot serve as a general branch delete.
+ */
+async function actionDropBackup(req: BridgeRequest, deps: DirectDeps): Promise<Record<string, string>> {
+  const ref = strArg(req, "ref");
+  if (!/^ngb-rescue-[0-9TZ]{6,32}$/.test(ref)) throw fail("BAD_REQUEST", "Not a repair backup branch.");
+  if ((await out(deps, ["symbolic-ref", "--short", "-q", "HEAD"])) === ref) {
+    throw fail("GIT_FAILED", "The backup branch is checked out; switch away from it first.");
+  }
+  if ((await git(deps, ["rev-parse", "--verify", "--quiet", `refs/heads/${ref}`])).code !== 0) {
+    throw fail("GIT_FAILED", "There is no backup branch by that name; it may already be deleted.");
+  }
+  const res = await git(deps, ["branch", "-D", ref]);
+  if (res.code !== 0) throw fail("GIT_FAILED", "Could not delete the backup branch.", res);
+  return { ...(await collectStatusFields(deps)), droppedRef: ref };
+}
+
+/**
+ * The two exits from an unfinished rebase. Nothing in this plugin starts
+ * one: it can only be here because it was started in a terminal or another
+ * Git client.
+ */
+async function actionAbortRebase(deps: DirectDeps): Promise<Record<string, string>> {
+  if (!(await rebaseInProgress(deps))) throw fail("BAD_REQUEST", "No rebase in progress; nothing to abort.");
+  const res = await git(deps, ["rebase", "--abort"]);
+  if (res.code !== 0) throw fail("GIT_FAILED", "git rebase --abort failed.", res);
+  return collectStatusFields(deps);
+}
+
+async function actionContinueRebase(deps: DirectDeps): Promise<Record<string, string>> {
+  if (!(await rebaseInProgress(deps))) throw fail("BAD_REQUEST", "No rebase in progress; nothing to continue.");
+  // Refused while anything is unmerged: git would open an editor to ask,
+  // and there is no terminal here for it to open one in.
+  const unmerged = new Set(
+    (await out(deps, ["ls-files", "-u"]))
+      .split(/\r?\n/)
+      .map((l) => l.slice(l.indexOf("\t") + 1))
+      .filter((p) => p !== "")
+  ).size;
+  if (unmerged > 0) {
+    throw fail("CONFLICT", `${unmerged} file(s) are still conflicted. Resolve them first, then continue.`);
+  }
+  // GIT_EDITOR=true accepts the message git already prepared and never prompts.
+  const res = await deps.exec(deps.gitPath, ["-c", "core.quotePath=false", "-c", "core.pager=cat", "rebase", "--continue"], {
+    cwd: deps.repoDir,
+    env: { ...silentEnv(false), GIT_EDITOR: "true" },
+  });
+  if (res.code !== 0) throw fail("GIT_FAILED", "git rebase --continue failed.", res);
+  return collectStatusFields(deps);
+}
+
+/** A username alone can be a token. Report only the result of the URL check. */
+export function secretInAddress(url: string): boolean {
+  const userinfo = /^https?:\/\/([^/@]*)@/.exec(url)?.[1];
+  if (userinfo === undefined) return false;
+  if (userinfo.includes(":")) return true;
+  if (/^(ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|glpat-)/.test(userinfo)) return true;
+  // Account names are short. Whatever is longer than any of them is a key.
+  return userinfo.length > 39;
+}
+
+/**
+ * What git itself says about this repository, for the diagnostics window.
+ * Names and counts only: no value of a credential helper is read, and the
+ * remote's address goes out without whatever login it may carry.
+ */
+async function actionDiagnostics(deps: DirectDeps): Promise<Record<string, string>> {
+  const rawUrl = await out(deps, ["remote", "get-url", "origin"]);
+  const known = deps.loginKnown();
+  const login = known === null ? "login not asked yet" : known ? "a login on this computer was accepted" : "no login accepted";
+  const authMethod = secretInAddress(rawUrl)
+    ? "https (credentials embedded in the address; move them to a credential helper)"
+    : /^https?:\/\/[^/]*@/.test(rawUrl)
+      ? `https (the address names an account; ${login})`
+      : /^https?:\/\//.test(rawUrl)
+      ? `https (${login})`
+      : /^(git@|ssh:\/\/)/.test(rawUrl)
+        ? "ssh"
+        : rawUrl === ""
+          ? "no remote"
+          : "other";
+  let skip = 0;
+  for (const line of (await out(deps, ["ls-files", "-v"])).split("\n")) if (line.startsWith("S ")) skip++;
+  const patterns = (await out(deps, ["sparse-checkout", "list"])).split(/\r?\n/).filter((l) => l !== "").length;
+  return {
+    gitVersion: await out(deps, ["--version"]),
+    repoRoot: (await out(deps, ["rev-parse", "--show-toplevel"])) || "unknown",
+    insideWorkTree: (await out(deps, ["rev-parse", "--is-inside-work-tree"])) || "false",
+    sparseEnabled: await out(deps, ["config", "--get", "core.sparseCheckout"]),
+    sparseCone: await out(deps, ["config", "--get", "core.sparseCheckoutCone"]),
+    sparsePatternCount: String(patterns),
+    skipWorktreeCount: String(skip),
+    remoteUrl: redactRemoteUrl(rawUrl),
+    safeDirectory: (await out(deps, ["config", "--global", "--get-all", "safe.directory"])).split(/\r?\n/).join(" "),
+    authMethod,
+    runtimeDir: deps.runtimeInRepo,
+    runnerVersion: String(RUNNER_SHIPPED_VERSION),
+  };
+}
+
+/**
+ * Require a repository-local identity before removing the global one. The
+ * removal affects other repositories too.
+ */
+async function actionIdentityDropGlobal(deps: DirectDeps): Promise<Record<string, string>> {
+  const local = new Set(
+    (await out(deps, ["config", "--local", "--name-only", "--get-regexp", "^user\\.(name|email)$"]))
+      .split(/\r?\n/)
+      .map((k) => k.trim().toLowerCase())
+      .filter((k) => k !== "")
+  );
+  if (local.size !== 2) {
+    throw fail(
+      "GIT_FAILED",
+      "This repository has no local identity, so the global one is what lets commits happen. Set the local identity first; then the global one can be removed."
+    );
+  }
+  await git(deps, ["config", "--global", "--unset-all", "user.name"]);
+  await git(deps, ["config", "--global", "--unset-all", "user.email"]);
+  return { ...(await collectStatusFields(deps)), identityDroppedGlobal: "true" };
+}
+
+// ---- giving a vault a repository: create, point at a remote, clone ----------
+
+const MAX_URL_LENGTH = 2048;
+const INVALID_URL =
+  "Invalid remote URL. Use https://host/owner/repo.git, ssh://host/path, git@host:owner/repo.git or file:///absolute/path. " +
+  "A URL with a password in it is refused: keep credentials in a credential helper or an SSH key.";
+
+/**
+ * Accept only the runner's supported URL forms. Reject option prefixes, embedded
+ * credentials and external transport helpers.
+ */
+export function validRemoteUrl(u: string): boolean {
+  if (u === "" || u.length > MAX_URL_LENGTH || u.startsWith("-")) return false;
+  if (!/^[!-~]+$/.test(u)) return false;
+  if (/^[A-Za-z][A-Za-z0-9+.-]*:\/\/[^/@]*:[^/@]*@/.test(u)) return false;
+  if (/^https:\/\/[^/@]+@/i.test(u)) return false;
+  if (u.startsWith("https://") || u.startsWith("ssh://") || u.startsWith("file:///")) return true;
+  return /^[A-Za-z0-9._-]+@[A-Za-z0-9._-]+:[^ ]+$/.test(u);
+}
+
+/** The runner's `valid_branch_name`: a safe subset of git's own rules. */
+export function validBranchName(b: string): boolean {
+  if (b === "" || b.length > 100) return false;
+  if (!/^[A-Za-z0-9][A-Za-z0-9._/-]*$/.test(b)) return false;
+  return !(b.includes("..") || b.endsWith(".lock") || b.endsWith("/") || b.includes("//"));
+}
+
+/** The exclude lines a repository gets the moment it exists: the queue folder and Obsidian's trash. */
+async function writeFirstExcludes(here: DirectDeps): Promise<void> {
+  await excludeRuntimeDir(here);
+  try {
+    await addRuleLine(here, await excludeFile(here), ".trash/", "the exclude file");
+  } catch {
+    /* as for the queue folder: the worst of it is an untracked folder in the panel */
+  }
+}
+
+/**
+ * Initialization may succeed even if a later setup step fails. Report the
+ * existing repository accurately.
+ */
+async function actionInitRepo(req: BridgeRequest, deps: DirectDeps, here: DirectDeps): Promise<Record<string, string>> {
+  const branch = strArg(req, "branch", "main");
+  const initial = req.args["initialCommit"] === true;
+  const stageExisting = req.args["stageExisting"] === true;
+  const protectedPaths = stageExisting ? protectedPathsOf(req) : [];
+  if (!validBranchName(branch)) throw fail("BAD_REQUEST", "Invalid branch name.");
+  if (deps.repoDir !== "") {
+    throw fail(
+      "REPO_EXISTS",
+      deps.repoDir === deps.vaultDir
+        ? "This vault is already a git repository; refusing to re-initialise it."
+        : "This vault already lies inside a git repository; creating another one inside it is not done from here."
+    );
+  }
+  let res = await git(here, ["init", "-b", branch]);
+  if (res.code !== 0) {
+    // git before 2.28 has no -b; set the branch afterwards.
+    res = await git(here, ["init"]);
+    if (res.code !== 0) throw fail("GIT_FAILED", "git init failed.", res);
+    await git(here, ["symbolic-ref", "HEAD", `refs/heads/${branch}`]);
+  }
+  await writeFirstExcludes(here);
+
+  const partial = async (message: string, from?: ExecResult): Promise<ActionError> =>
+    fail("GIT_FAILED", `The repository was created (${branch}). ${message}`, from).with({
+      ...(await collectStatusFields(here)),
+      initialised: "true",
+      branch,
+      committed: "false",
+    });
+  let committed = false;
+  if (initial) {
+    try {
+      await requireIdentity(here);
+    } catch {
+      throw await partial(
+        "The first commit was not made: git user.name and user.email are not configured. Set both in a terminal, then commit from the plugin."
+      );
+    }
+    const message = messageOf(req) || "Initial commit (native git bridge)";
+    if (message.length > 1000) throw await partial("The commit message is longer than 1000 characters.");
+    const added = await stageAllExceptProtected(here, []);
+    if (added.code !== 0) throw await partial("Staging the vault's files failed.", added);
+    if (await stagedChangesExist(here)) {
+      const made = await git(here, ["commit", "-m", message]);
+      if (made.code !== 0) throw await partial("The first commit failed.", made);
+      committed = true;
+    }
+  }
+  // Staged, not committed: what the vault already holds shows in the panel
+  // as work to send, and the user decides when it is committed.
+  let stagedExisting = false;
+  if (stageExisting && !initial) stagedExisting = (await stageAllExceptProtected(here, protectedPaths)).code === 0;
+  return {
+    ...(await collectStatusFields(here)),
+    initialised: "true",
+    branch,
+    committed: String(committed),
+    excludedOutside: "",
+    stagedExisting: String(stagedExisting),
+  };
+}
+
+/** Saving the address and probing the remote have separate outcomes. */
+async function actionSetRemote(req: BridgeRequest, deps: DirectDeps): Promise<Record<string, string>> {
+  const url = strArg(req, "url");
+  if (!validRemoteUrl(url)) throw fail("BAD_REQUEST", INVALID_URL);
+  const existing = await out(deps, ["remote", "get-url", "origin"]);
+  const res =
+    existing !== ""
+      ? await git(deps, ["remote", "set-url", "origin", url])
+      : await git(deps, ["remote", "add", "origin", url]);
+  if (res.code !== 0) throw fail("GIT_FAILED", existing !== "" ? "git remote set-url failed." : "git remote add failed.", res);
+  const listed = await gitNet(deps, ["ls-remote", "--heads", "origin"], 30);
+  const reachable = listed.code === 0;
+  const remoteBranches = reachable
+    ? listed.stdout
+        .split(/\r?\n/)
+        .map((l) => /refs\/heads\/(.+)$/.exec(l)?.[1] ?? "")
+        .filter((b) => b !== "")
+        .join("\n")
+    : "";
+  const localCommits = (await git(deps, ["rev-parse", "--verify", "-q", "HEAD"])).code === 0;
+  return {
+    ...(await collectStatusFields(deps)),
+    remoteSet: "true",
+    previousRemote: redactRemoteUrl(existing),
+    remoteReachable: String(reachable),
+    remoteBranches,
+    localCommits: String(localCommits),
+  };
+}
+
+/** The remote's branches and its default, before anything is cloned. Works where there is no repository. */
+async function actionRemoteBranches(req: BridgeRequest, here: DirectDeps): Promise<Record<string, string>> {
+  const url = strArg(req, "url");
+  if (!validRemoteUrl(url)) throw fail("BAD_REQUEST", INVALID_URL);
+  const res = await gitNet(here, ["ls-remote", "--symref", "--", url, "HEAD", "refs/heads/*"], 60);
+  if (res.code !== 0) throw fail("GIT_FAILED", "Could not list the remote's branches.", res);
+  const lines = res.stdout.split(/\r?\n/);
+  const branches = lines.map((l) => /^[0-9a-f]+\s+refs\/heads\/(.+)$/.exec(l)?.[1] ?? "").filter((b) => b !== "");
+  const head = lines.map((l) => /^ref: refs\/heads\/(.+)\s+HEAD$/.exec(l)?.[1] ?? "").find((b) => b !== "") ?? "";
+  return { branches: branches.join("\n"), defaultBranch: head };
+}
+
+async function remoteBranchNames(deps: DirectDeps): Promise<string[]> {
+  return (await out(deps, ["for-each-ref", "--format=%(refname)", "refs/remotes/origin"]))
+    .split(/\r?\n/)
+    .filter((r) => r !== "" && r !== "refs/remotes/origin/HEAD")
+    .map((r) => r.replace(/^refs\/remotes\/origin\//, ""));
+}
+
+/**
+ * Which branch to follow when the remote does not say: the one asked for,
+ * then main, then master, then the only one there is. Null when the choice
+ * is not obvious, and then nothing is chosen for the user.
+ */
+async function pickRemoteBranch(deps: DirectDeps, wanted: string): Promise<string | null> {
+  const names = await remoteBranchNames(deps);
+  if (wanted !== "") return names.includes(wanted) ? wanted : null;
+  for (const b of ["main", "master"]) if (names.includes(b)) return b;
+  return names.length === 1 ? (names[0] ?? null) : null;
+}
+
+/**
+ * Populate the index first and check out only missing files. Existing vault
+ * contents appear as local changes.
+ */
+async function materializeFromRef(deps: DirectDeps, ref: string): Promise<string> {
+  const res = await git(deps, ["reset", "-q", ref]);
+  if (res.code !== 0) throw fail("GIT_FAILED", "Linking the working tree to the repository failed.", res);
+  const missing = (await git(deps, ["ls-files", "-z", "--deleted"])).stdout;
+  if (missing === "") return "";
+  const wrote = await deps.exec(deps.gitPath, ["-c", "core.quotePath=false", "checkout-index", "-z", "--stdin", "-u"], {
+    cwd: deps.repoDir,
+    env: silentEnv(false),
+    stdin: missing,
+  });
+  return wrote.code === 0 ? "" : redact(stripTrailingNewlines(wrote.stderr)) || "some files could not be written";
+}
+
+/** Compare overlapping paths after loading the incoming tree into the index. */
+async function onlyDiffering(deps: DirectDeps, collisions: readonly string[]): Promise<string[]> {
+  if (collisions.length === 0) return [];
+  const changed = new Set(splitNul((await git(deps, ["diff", "--name-only", "-z"])).stdout));
+  return collisions.filter((c) => changed.has(c));
+}
+
+/** Tracked paths of a commit that already exist in the folder: the only ones a checkout could have destroyed. */
+async function collisionsWith(deps: DirectDeps, ref: string): Promise<{ collisions: string[]; all: string[] }> {
+  const all = splitNul((await git(deps, ["ls-tree", "-r", "-z", "--name-only", ref])).stdout);
+  const collisions: string[] = [];
+  for (const f of all) if ((await deps.kindOf(deps.resolve(deps.repoDir, f))) !== "none") collisions.push(f);
+  return { collisions, all };
+}
+
+/**
+ * Adopt the remote only before the first local commit. Unrelated histories need
+ * a manual merge.
+ */
+async function actionAdoptRemote(req: BridgeRequest, deps: DirectDeps): Promise<Record<string, string>> {
+  const wanted = strArg(req, "branch");
+  if (wanted !== "" && !validBranchName(wanted)) throw fail("BAD_REQUEST", "Invalid branch name.");
+  if ((await out(deps, ["remote", "get-url", "origin"])) === "") {
+    throw fail("GIT_FAILED", "This repository has no 'origin' remote yet; set one first.");
+  }
+  if ((await git(deps, ["rev-parse", "--verify", "-q", "HEAD"])).code === 0) {
+    throw fail(
+      "GIT_FAILED",
+      "This repository already has commits of its own, so it cannot simply take the remote's history: the two are unrelated. Either start again in an empty vault and clone, or resolve it deliberately in a terminal (git pull --allow-unrelated-histories, or reset onto the remote branch and lose the local commits)."
+    );
+  }
+  const fetched = await gitNet(deps, ["fetch", "--prune", "origin"], req.timeoutSeconds);
+  if (fetched.code !== 0) throw fail("GIT_FAILED", "git fetch failed.", fetched);
+  const names = await remoteBranchNames(deps);
+  if (names.length === 0) return { ...(await collectStatusFields(deps)), adopted: "false", empty: "true" };
+  const picked = await pickRemoteBranch(deps, wanted);
+  if (picked === null) throw fail("BAD_REQUEST", `Which branch? The remote has: ${names.join(" ")}`);
+  const ref = `refs/remotes/origin/${picked}`;
+  const { collisions } = await collisionsWith(deps, ref);
+  await git(deps, ["symbolic-ref", "HEAD", `refs/heads/${picked}`]);
+  const unwritten = await materializeFromRef(deps, ref);
+  await git(deps, ["branch", `--set-upstream-to=origin/${picked}`, picked]);
+  const differing = await onlyDiffering(deps, collisions);
+  const data = { ...(await collectStatusFields(deps)), adopted: "true", branch: picked, collisions: differing.join("\n") };
+  if (unwritten !== "") {
+    throw new ActionError({
+      code: "GIT_FAILED",
+      message:
+        "The history is in place, but some files could not be written into the working tree. They are listed as deleted in the panel; 'discard' restores them.",
+      stdout: "",
+      stderr: unwritten,
+    }).with(data);
+  }
+  return data;
+}
+
+const CLONE_TIMEOUT_SECONDS = 3600;
+
+/**
+ * Clone separately because the vault is nonempty. Preserve any previous
+ * repository and its unpublished commits.
+ */
+async function actionCloneIntoVault(req: BridgeRequest, deps: DirectDeps, here: DirectDeps): Promise<Record<string, string>> {
+  const url = strArg(req, "url");
+  const branch = strArg(req, "branch");
+  const replace = req.args["replaceExisting"] === true;
+  const stageExisting = req.args["stageExisting"] === true;
+  const resume = req.args["resume"] === true;
+  const fresh = req.args["fresh"] === true;
+  const protectedPaths = stageExisting ? protectedPathsOf(req) : [];
+  if (!validRemoteUrl(url)) throw fail("BAD_REQUEST", INVALID_URL);
+  if (branch !== "" && !validBranchName(branch)) throw fail("BAD_REQUEST", "Invalid branch name.");
+  if (deps.repoDir !== "" && deps.repoDir !== deps.vaultDir) {
+    throw fail("REPO_EXISTS", "This vault lies inside a git repository; cloning another one into it is not done from here.");
+  }
+  if (deps.repoDir !== "" && !replace) {
+    throw fail("REPO_EXISTS", "This vault is already a git repository; refusing to clone over it.");
+  }
+  if (deps.runtimeDir === "") throw fail("GIT_FAILED", "Could not create a working directory for the clone.");
+  const filter = strArg(req, "filter");
+  if (filter !== "" && filter !== "blob:none") throw fail("BAD_REQUEST", "Invalid filter (only blob:none).");
+  const rawDepth = req.args["depth"];
+  const depth = rawDepth === undefined || rawDepth === null || rawDepth === "" ? "" : String(rawDepth);
+  if (depth !== "" && !/^[0-9]+$/.test(depth)) throw fail("BAD_REQUEST", "Invalid depth.");
+
+  const tmp = deps.resolve(deps.runtimeDir, "clone-tmp");
+  const tmpRepo = deps.resolve(tmp, "repo");
+  const inTmp: DirectDeps = { ...here, repoDir: tmpRepo };
+  const downloaded = async (): Promise<boolean> => (await here.kindOf(deps.resolve(tmpRepo, ".git"))) === "dir";
+
+  // A download from before. Finished (HEAD resolves): use it, no second
+  // download. Unfinished: say so and let the user choose between continuing
+  // and starting over. For any other remote it is stale and goes.
+  let have: "none" | "finished" | "resume" = "none";
+  if ((await downloaded()) && (await out(inTmp, ["config", "--get", "remote.origin.url"])) === url) {
+    if ((await git(inTmp, ["rev-parse", "--verify", "-q", "HEAD"])).code === 0) have = "finished";
+    else if (resume && !fresh) have = "resume";
+    else if (!fresh) {
+      throw new ActionError({
+        code: "CLONE_UNFINISHED",
+        message:
+          "A download for this remote was started and did not finish. It can be continued (what arrived complete is kept) or started over.",
+      }).with({ unfinishedKb: "0" });
+    }
+  }
+
+  if (have === "none") {
+    await deps.removeTree(tmp);
+    const args = ["clone", "--no-checkout", "--origin", "origin"];
+    if (branch !== "") args.push("--branch", branch);
+    if (filter !== "") args.push("--filter=blob:none");
+    if (depth !== "") args.push("--depth", depth);
+    args.push("--", url, tmpRepo);
+    const res = await gitNet(here, args, CLONE_TIMEOUT_SECONDS);
+    if (res.code !== 0) {
+      await deps.removeTree(tmp);
+      throw fail("GIT_FAILED", "git clone failed. Nothing was written into the vault.", res);
+    }
+  } else if (have === "resume") {
+    // The same transfer into the repository the clone left behind, then the
+    // three things a clone does after it: the remote's HEAD, the local
+    // branch, HEAD itself.
+    const args = ["fetch", "origin"];
+    if (filter !== "") args.push("--filter=blob:none");
+    if (depth !== "") args.push("--depth", depth);
+    const res = await gitNet(inTmp, args, CLONE_TIMEOUT_SECONDS);
+    if (res.code !== 0) throw fail("GIT_FAILED", "git clone failed. Nothing was written into the vault.", res);
+    await git(inTmp, ["remote", "set-head", "origin", "--auto"]);
+    const want =
+      branch !== ""
+        ? branch
+        : (await out(inTmp, ["symbolic-ref", "-q", "refs/remotes/origin/HEAD"])).replace(/^refs\/remotes\/origin\//, "");
+    if (want !== "" && (await git(inTmp, ["show-ref", "--verify", "-q", `refs/remotes/origin/${want}`])).code === 0) {
+      await git(inTmp, ["update-ref", `refs/heads/${want}`, `refs/remotes/origin/${want}`]);
+      await git(inTmp, ["symbolic-ref", "HEAD", `refs/heads/${want}`]);
+      await git(inTmp, ["config", `branch.${want}.remote`, "origin"]);
+      await git(inTmp, ["config", `branch.${want}.merge`, `refs/heads/${want}`]);
+    }
+  }
+  if (!(await downloaded())) {
+    await deps.removeTree(tmp);
+    throw fail("GIT_FAILED", "The clone produced no repository.");
+  }
+
+  const gitDir = deps.resolve(here.repoDir, ".git");
+  let previousGit = "";
+  if ((await here.kindOf(gitDir)) !== "none") {
+    if (!replace) {
+      await deps.removeTree(tmp);
+      throw fail("REPO_EXISTS", "A repository appeared in this vault while the clone was running; nothing was changed.");
+    }
+    // Facts are gathered while the old repository is still in place.
+    const name = `previous-git-${backupStamp(deps.now())}`;
+    const aside = deps.resolve(deps.runtimeDir, name);
+    const commits = Number(await out(here, ["rev-list", "--count", "--all"])) || 0;
+    const oldBranch = (await out(here, ["symbolic-ref", "--short", "-q", "HEAD"])) || "(detached)";
+    const lastCommit = await out(here, ["log", "-1", "--format=%h %cs %s"]);
+    const sizes = await out(here, ["count-objects", "-v"]);
+    const sizeKb = (Number(/^size: (\d+)/m.exec(sizes)?.[1]) || 0) + (Number(/^size-pack: (\d+)/m.exec(sizes)?.[1]) || 0);
+    if ((await here.kindOf(aside)) !== "none" || !(await deps.rename(gitDir, aside))) {
+      await deps.removeTree(tmp);
+      throw fail("GIT_FAILED", "The existing repository could not be moved aside; nothing was changed.");
+    }
+    await deps.writeText(
+      `${aside}.json`,
+      JSON.stringify({ dir: name, createdAt: deps.now().toISOString(), sizeKb, commits, branch: oldBranch, lastCommit })
+    );
+    previousGit = name;
+  }
+  if (!(await deps.rename(deps.resolve(tmpRepo, ".git"), gitDir))) {
+    await deps.removeTree(tmp);
+    if (previousGit !== "" && (await deps.rename(deps.resolve(deps.runtimeDir, previousGit), gitDir))) {
+      await deps.removeFile(`${deps.resolve(deps.runtimeDir, previousGit)}.json`);
+    }
+    throw fail("GIT_FAILED", "Could not move the cloned repository into the vault.");
+  }
+  await deps.removeTree(tmp);
+  await git(here, ["config", "core.bare", "false"]);
+  await writeFirstExcludes(here);
+
+  let headBranch = await out(here, ["symbolic-ref", "--short", "-q", "HEAD"]);
+  let fromRef = "HEAD";
+  if ((await git(here, ["rev-parse", "--verify", "-q", "HEAD"])).code !== 0) {
+    // HEAD names a branch the remote does not have. Either the remote is
+    // empty, or its HEAD is stale (created as master, only ever given main).
+    const names = await remoteBranchNames(here);
+    if (names.length === 0) {
+      return { ...(await collectStatusFields(here)), cloned: "true", branch: headBranch, empty: "true", collisions: "" };
+    }
+    const picked = await pickRemoteBranch(here, branch);
+    if (picked === null) {
+      throw fail(
+        "GIT_FAILED",
+        `The repository is in the vault, but its default branch could not be determined: ${names.join(" ")}. Choose one in a terminal with: git checkout <branch>`
+      ).with({ ...(await collectStatusFields(here)), cloned: "true", branch: "", collisions: "" });
+    }
+    headBranch = picked;
+    await git(here, ["symbolic-ref", "HEAD", `refs/heads/${picked}`]);
+    fromRef = `refs/remotes/origin/${picked}`;
+  }
+
+  const { collisions, all } = await collisionsWith(here, fromRef);
+  // Whether the repository tracks Obsidian's own settings folder: writing
+  // into it while Obsidian runs means the app holds an older copy in memory.
+  const configDir = deps.runtimeInRepo.replace(/\/plugins\/[^/]+\/runtime$/, "");
+  const configDirTracked = configDir !== "" && configDir !== deps.runtimeInRepo && all.some((f) => isUnder(f, configDir));
+  const unwritten = await materializeFromRef(here, fromRef);
+  const differing = await onlyDiffering(here, collisions);
+  if ((await git(here, ["rev-parse", "--abbrev-ref", "@{upstream}"])).code !== 0) {
+    await git(here, ["branch", `--set-upstream-to=origin/${headBranch}`, headBranch]);
+  }
+  let stagedExisting = false;
+  if (stageExisting) stagedExisting = (await stageAllExceptProtected(here, protectedPaths)).code === 0;
+  const data = {
+    ...(await collectStatusFields(here)),
+    cloned: "true",
+    branch: headBranch,
+    collisions: differing.join("\n"),
+    configDirTracked: String(configDirTracked),
+    previousGit,
+    stagedExisting: String(stagedExisting),
+  };
+  if (unwritten !== "") {
+    throw new ActionError({
+      code: "GIT_FAILED",
+      message:
+        "The repository is in the vault, but some of its files could not be written into the working tree. They are listed as deleted in the panel; 'discard' restores them.",
+      stdout: "",
+      stderr: unwritten,
+    }).with(data);
+  }
+  return data;
+}
+
+// ---- how much the repository holds on this computer --------------------------
+
+/** "git version 2.45.1.windows.1" as 245; 0 when it cannot be read. */
+async function gitVersionNumber(deps: DirectDeps): Promise<number> {
+  const m = /(\d+)\.(\d+)/.exec(await out(deps, ["--version"]));
+  return m ? Number(m[1]) * 100 + Number(m[2]) : 0;
+}
+
+async function packDir(deps: DirectDeps): Promise<string> {
+  const rel = await out(deps, ["rev-parse", "--git-path", "objects/pack"]);
+  return rel === "" ? "" : deps.resolve(deps.repoDir, rel);
+}
+
+/** The size of all packs, in KiB, as git counts it. */
+async function packedKb(deps: DirectDeps): Promise<number> {
+  return Number(/^size-pack: (\d+)/m.exec(await out(deps, ["count-objects", "-v"]))?.[1]) || 0;
+}
+
+/** Commits on local branches that no remote branch has: content only this computer holds. */
+async function unpushedCommits(deps: DirectDeps): Promise<number> {
+  return Number(await out(deps, ["rev-list", "--count", "--branches", "--not", "--remotes"])) || 0;
+}
+
+/** Files an interrupted download leaves in the pack folder. Nothing else in there is ever a candidate. */
+const isLeftover = (name: string): boolean => name.startsWith("tmp_") || name.startsWith(".tmp-");
+
+const asListing = (files: readonly { name: string; size: number }[]): string =>
+  [...files]
+    .sort((a, b) => b.size - a.size)
+    .map((f) => `${f.size}\t${f.name}`)
+    .join("\n");
+
+/**
+ * Read-only: what the object store holds. git's own count travels as it
+ * is, with the pack files by size so the report can show what the
+ * duplicates are, and the space file content takes on disk.
+ */
+async function actionMaintenanceScan(deps: DirectDeps): Promise<Record<string, string>> {
+  const counted = await git(deps, ["count-objects", "-v"]);
+  if (counted.code !== 0) throw fail("GIT_FAILED", "git count-objects failed.", counted);
+  const dir = await packDir(deps);
+  const packs = dir === "" ? [] : await deps.listFiles(dir);
+  let blobBytes = 0;
+  const sizes = await git(deps, ["cat-file", "--batch-all-objects", "--batch-check=%(objecttype) %(objectsize:disk)"]);
+  for (const line of sizes.stdout.split("\n")) if (line.startsWith("blob ")) blobBytes += Number(line.slice(5)) || 0;
+  return {
+    ...(await collectStatusFields(deps)),
+    countObjects: stripTrailingNewlines(counted.stdout),
+    packFiles: asListing(packs),
+    blobDiskKb: String(Math.floor(blobBytes / 1024)),
+  };
+}
+
+/**
+ * Remove what an interrupted download left behind and the loose objects
+ * nothing refers to. `expire` is one of two fixed words, never free text.
+ */
+async function actionMaintenancePrune(req: BridgeRequest, deps: DirectDeps): Promise<Record<string, string>> {
+  const expire = strArg(req, "expire", "2.weeks.ago");
+  if (expire !== "2.weeks.ago" && expire !== "now") throw fail("BAD_REQUEST", "Invalid expire: use 2.weeks.ago or now.");
+  const dir = await packDir(deps);
+  const leftovers = dir === "" ? [] : (await deps.listFiles(dir)).filter((f) => isLeftover(f.name));
+  for (const f of leftovers) await deps.removeFile(deps.resolve(dir, f.name));
+  const res = await git(deps, ["prune", `--expire=${expire}`]);
+  if (res.code !== 0) throw fail("GIT_FAILED", "git prune failed.", res);
+  return {
+    ...(await collectStatusFields(deps)),
+    countObjects: await out(deps, ["count-objects", "-v"]),
+    removedTmp: asListing(leftovers),
+  };
+}
+
+/**
+ * Everything into one pack. In a partial clone the content the filter no
+ * longer keeps is dropped at the same time, but never while a local commit
+ * has not been pushed: that content exists nowhere else.
+ */
+async function actionMaintenanceRepack(deps: DirectDeps): Promise<Record<string, string>> {
+  const args = ["repack", "-a", "-d"];
+  let filter = "none";
+  if ((await out(deps, ["config", "--get", "remote.origin.partialclonefilter"])) !== "") {
+    const unpushed = await unpushedCommits(deps);
+    if (unpushed > 0) filter = `kept (unpushed commits: ${unpushed})`;
+    else if ((await gitVersionNumber(deps)) >= 242) {
+      args.push("--filter=blob:none");
+      filter = "blob:none";
+    } else filter = "unsupported";
+  }
+  const res = await git(deps, args);
+  if (res.code !== 0) throw fail("GIT_FAILED", "git repack failed.", res);
+  return {
+    ...(await collectStatusFields(deps)),
+    countObjects: await out(deps, ["count-objects", "-v"]),
+    repackFilter: filter,
+  };
+}
+
+/**
+ * Keep only the newest commits on this computer. The remote and the other
+ * devices keep everything. The reflog is cleared with it: without that the
+ * old commits stay pinned and nothing is freed.
+ */
+async function actionRepoShallow(req: BridgeRequest, deps: DirectDeps): Promise<Record<string, string>> {
+  const raw = req.args["depth"];
+  const text = typeof raw === "number" ? String(raw) : typeof raw === "string" ? raw : "";
+  if (!/^[0-9]+$/.test(text)) throw fail("BAD_REQUEST", "Invalid depth.");
+  const depth = Number(text);
+  if (depth < 1 || depth > 100000) throw fail("BAD_REQUEST", "Depth out of range (1..100000).");
+  const res = await gitNet(deps, ["fetch", `--depth=${depth}`, "origin"], CLONE_TIMEOUT_SECONDS);
+  if (res.code !== 0) throw fail("GIT_FAILED", "git fetch --depth failed.", res);
+  await git(deps, ["reflog", "expire", "--expire=now", "--all"]);
+  return { ...(await collectStatusFields(deps)), shallowDepth: String(depth) };
+}
+
+async function actionRepoUnshallow(deps: DirectDeps): Promise<Record<string, string>> {
+  const res = await gitNet(deps, ["fetch", "--unshallow", "origin"], CLONE_TIMEOUT_SECONDS);
+  if (res.code !== 0) throw fail("GIT_FAILED", "git fetch --unshallow failed.", res);
+  return collectStatusFields(deps);
+}
+
+/**
+ * Fetch file content on demand instead of holding all of it. Content that
+ * is already here is dropped only when every local commit has been pushed.
+ */
+async function actionRepoPartialEnable(deps: DirectDeps): Promise<Record<string, string>> {
+  if ((await out(deps, ["remote", "get-url", "origin"])) === "") {
+    throw fail("BAD_REQUEST", "Partial clone needs an 'origin' remote to promise the missing content.");
+  }
+  await git(deps, ["config", "remote.origin.promisor", "true"]);
+  await git(deps, ["config", "remote.origin.partialclonefilter", "blob:none"]);
+  await git(deps, ["config", "extensions.partialClone", "origin"]);
+  await git(deps, ["config", "core.repositoryformatversion", "1"]);
+  const version = await gitVersionNumber(deps);
+  let shed = false;
+  let prefetched = false;
+  if ((await unpushedCommits(deps)) === 0 && version >= 242) {
+    // Measure actual pack size reduction. A successful repack can leave disk
+    // usage unchanged.
+    const before = await packedKb(deps);
+    const repacked = (await git(deps, ["repack", "-a", "-d", "--filter=blob:none"])).code === 0;
+    shed = repacked && (await packedKb(deps)) < before;
+  }
+  if (version >= 249) prefetched = (await gitNet(deps, ["backfill", "--sparse"], CLONE_TIMEOUT_SECONDS)).code === 0;
+  return { ...(await collectStatusFields(deps)), partialShed: String(shed), partialPrefetched: String(prefetched) };
+}
+
+async function missingObjects(deps: DirectDeps): Promise<number> {
+  let n = 0;
+  for (const line of (await git(deps, ["rev-list", "--objects", "--missing=print", "--all"])).stdout.split("\n")) {
+    if (line.startsWith("?")) n++;
+  }
+  return n;
+}
+
+/**
+ * Back to holding everything. The promised content is fetched first, and
+ * the setting is left on when any of it is still missing afterwards: a
+ * repository that says it is complete and is not is the worse outcome.
+ */
+async function actionRepoPartialDisable(deps: DirectDeps): Promise<Record<string, string>> {
+  if ((await missingObjects(deps)) > 0) {
+    const res = await gitNet(deps, ["fetch", "--refetch", "origin"], CLONE_TIMEOUT_SECONDS);
+    if (res.code !== 0) {
+      throw fail(
+        "GIT_FAILED",
+        "Could not fetch the promised content back (needs git 2.41+ and the network); leaving partial clone enabled.",
+        res
+      );
+    }
+    if ((await missingObjects(deps)) > 0) {
+      throw fail("GIT_FAILED", "Content is still missing after the refetch; leaving partial clone enabled rather than hiding that.");
+    }
+  }
+  await git(deps, ["config", "--unset", "remote.origin.promisor"]);
+  await git(deps, ["config", "--unset", "remote.origin.partialclonefilter"]);
+  await git(deps, ["config", "--unset", "extensions.partialClone"]);
+  await git(deps, ["config", "core.repositoryformatversion", "0"]);
+  const dir = await packDir(deps);
+  if (dir !== "") {
+    for (const f of await deps.listFiles(dir)) if (f.name.endsWith(".promisor")) await deps.removeFile(deps.resolve(dir, f.name));
+  }
+  return collectStatusFields(deps);
+}
+
+// ---- repair: finding out what is wrong, and the steps that put it right ------
+
+/**
+ * Report missing reachable objects. Dangling objects and Git notices alone do
+ * not imply damage.
+ */
+async function fsckFindings(deps: DirectDeps): Promise<string> {
+  const res = await git(deps, ["fsck", "--connectivity-only", "--no-reflogs", "--no-progress"]);
+  return `${res.stdout}\n${res.stderr}`
+    .split(/\r?\n/)
+    .filter((l) => /missing|unable to read|broken link|^error/.test(l) && !/^(dangling|notice:)/.test(l))
+    .slice(0, 40)
+    .join("\n");
+}
+
+/** Of the findings, the ones a fetch can answer: an object that is gone, not one that is there and damaged. */
+function missingFromFindings(findings: string): string {
+  return findings
+    .split("\n")
+    .filter((l) => /missing|broken link|unable to read|[Cc]ould not read/.test(l))
+    .join("\n");
+}
+
+async function repairVerify(deps: DirectDeps): Promise<Record<string, string>> {
+  const findings = await fsckFindings(deps);
+  return { ...(await collectStatusFields(deps)), fsckMissing: missingFromFindings(findings), fsckRemaining: findings };
+}
+
+const HEX_FOLDERS = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, "0"));
+
+/**
+ * Remove only empty object files and invalid, rebuildable commit graphs.
+ * Nonempty objects may be recoverable.
+ */
+async function actionRepairScan(deps: DirectDeps): Promise<Record<string, string>> {
+  const objects = deps.resolve(deps.repoDir, await out(deps, ["rev-parse", "--git-path", "objects"]));
+  const emptied: string[] = [];
+  for (const folder of [...HEX_FOLDERS, "pack"]) {
+    const dir = deps.resolve(objects, folder);
+    for (const f of await deps.listFiles(dir)) {
+      if (f.size !== 0) continue;
+      await deps.removeFile(deps.resolve(dir, f.name));
+      emptied.push(`${folder}/${f.name}`);
+    }
+  }
+
+  let graphDropped = false;
+  const graphFile = deps.resolve(deps.repoDir, await out(deps, ["rev-parse", "--git-path", "objects/info/commit-graph"]));
+  const graphDir = deps.resolve(deps.repoDir, await out(deps, ["rev-parse", "--git-path", "objects/info/commit-graphs"]));
+  if ((await deps.kindOf(graphFile)) !== "none" || (await deps.kindOf(graphDir)) === "dir") {
+    const shallow = (await out(deps, ["rev-parse", "--is-shallow-repository"])) === "true";
+    if (shallow || (await git(deps, ["commit-graph", "verify"])).code !== 0) {
+      await deps.removeFile(graphFile);
+      await deps.removeTree(graphDir);
+      graphDropped = true;
+    }
+  }
+
+  const hasUpstream = (await git(deps, ["rev-parse", "--verify", "--quiet", "@{upstream}"])).code === 0;
+  const ahead = hasUpstream ? Number(await out(deps, ["rev-list", "--count", "@{upstream}..HEAD"])) || 0 : 0;
+  const verified = await repairVerify(deps);
+  return {
+    ...verified,
+    removedObjects: emptied.join("\n"),
+    removedCount: String(emptied.length),
+    commitGraphDropped: String(graphDropped),
+    aheadCount: String(ahead),
+    hasUpstream: String(hasUpstream),
+    countObjects: await out(deps, ["count-objects", "-v"]),
+    cacheTreeBroken: String((verified["fsckRemaining"] ?? "").includes("cache-tree")),
+  };
+}
+
+async function promisorMarkers(deps: DirectDeps): Promise<string[]> {
+  const dir = await packDir(deps);
+  return dir === "" ? [] : (await deps.listFiles(dir)).filter((f) => f.name.endsWith(".promisor")).map((f) => f.name);
+}
+
+/**
+ * Fetch only the missing objects. Do not leave ordinary packs marked as promised
+ * after the repair.
+ */
+async function actionRepairFetchMissing(req: BridgeRequest, deps: DirectDeps): Promise<Record<string, string>> {
+  const raw = req.args["oids"];
+  const oids = Array.isArray(raw) ? raw.filter((o) => o !== "") : [];
+  if (oids.length === 0) throw fail("BAD_REQUEST", "No object ids to fetch.");
+  if (oids.length > 64) throw fail("BAD_REQUEST", "Too many object ids in one request (max 64).");
+  if (!oids.every((o): o is string => typeof o === "string" && /^[0-9a-f]{40}$/.test(o))) {
+    throw fail("BAD_REQUEST", "Invalid object id in request.");
+  }
+  if ((await out(deps, ["remote", "get-url", "origin"])) === "") {
+    throw fail("GIT_FAILED", "This repository has no 'origin' remote, so nothing can be fetched back.");
+  }
+  const already = await out(deps, ["config", "--get", "extensions.partialclone"]);
+  const format = (await out(deps, ["config", "--get", "core.repositoryformatversion"])) || "0";
+  const markersBefore = await promisorMarkers(deps);
+  if (already === "") {
+    await git(deps, ["config", "core.repositoryformatversion", "1"]);
+    await git(deps, ["config", "extensions.partialclone", "origin"]);
+    await git(deps, ["config", "remote.origin.promisor", "true"]);
+    await git(deps, ["config", "remote.origin.partialclonefilter", "blob:none"]);
+  }
+  try {
+    for (const oid of new Set(oids)) await gitNet(deps, ["cat-file", "-t", oid], CLONE_TIMEOUT_SECONDS);
+  } finally {
+    if (already === "") {
+      await git(deps, ["config", "--unset", "extensions.partialclone"]);
+      await git(deps, ["config", "--unset", "remote.origin.promisor"]);
+      await git(deps, ["config", "--unset", "remote.origin.partialclonefilter"]);
+      await git(deps, ["config", "core.repositoryformatversion", format]);
+      const dir = await packDir(deps);
+      for (const m of await promisorMarkers(deps)) if (!markersBefore.includes(m)) await deps.removeFile(deps.resolve(dir, m));
+    }
+  }
+  let recovered = 0;
+  for (const oid of new Set(oids)) if ((await git(deps, ["cat-file", "-e", oid])).code === 0) recovered++;
+  return {
+    ...(await repairVerify(deps)),
+    recoveredCount: String(recovered),
+    ...(recovered > 0 ? { recoveredBy: "targeted" } : {}),
+  };
+}
+
+/** Download the whole history again into this repository. Nothing local is removed by it. */
+async function actionRepairRefetch(deps: DirectDeps): Promise<Record<string, string>> {
+  if ((await out(deps, ["remote", "get-url", "origin"])) === "") {
+    throw fail("GIT_FAILED", "This repository has no 'origin' remote, so nothing can be fetched back.");
+  }
+  const res = await gitNet(deps, ["fetch", "--refetch", "--prune", "origin"], CLONE_TIMEOUT_SECONDS);
+  if (res.code !== 0) {
+    throw fail("GIT_FAILED", "The history could not be downloaded again: the fetch failed.", res).with(await repairVerify(deps));
+  }
+  return { ...(await repairVerify(deps)), recoveredBy: "refetch" };
+}
+
+async function indexLock(deps: DirectDeps): Promise<{ dir: string; name: string; path: string }> {
+  const rel = (await out(deps, ["rev-parse", "--git-path", "index.lock"])) || ".git/index.lock";
+  const path = deps.resolve(deps.repoDir, rel);
+  const dir = deps.resolve(path, "..");
+  return { dir, name: "index.lock", path };
+}
+
+/**
+ * Desktop lock removal does not stop other Git processes. Confirm the lock is
+ * stale first.
+ */
+async function actionRepairStaleLock(deps: DirectDeps): Promise<Record<string, string>> {
+  const lock = await indexLock(deps);
+  const existed = (await deps.kindOf(lock.path)) !== "none";
+  if (existed) await deps.removeFile(lock.path);
+  const removed = existed && (await deps.kindOf(lock.path)) === "none";
+  return {
+    ...(await collectStatusFields(deps)),
+    lockExisted: String(existed),
+    lockRemoved: String(removed),
+    killedProcesses: "",
+  };
+}
+
+/** A program name that is git itself, in either platform's spelling. */
+export function isGitProcessName(name: string): boolean {
+  return /^git(\.exe)?$/i.test(name);
+}
+
+/** The git commands that write the index, and so take `index.lock` while they work. */
+const INDEX_WRITERS: ReadonlySet<string> = new Set([
+  "add", "am", "apply", "checkout", "cherry-pick", "commit", "merge", "mv", "pull", "read-tree", "rebase",
+  "reset", "restore", "revert", "rm", "sparse-checkout", "stash", "status", "switch", "update-index",
+]);
+
+/** Options of git itself that are followed by a value of their own. */
+const GIT_OPTIONS_WITH_VALUE: ReadonlySet<string> = new Set(["-c", "-C", "--git-dir", "--work-tree", "--namespace", "--exec-path"]);
+
+/**
+ * Check command arguments for index writers. A running read-only Git process
+ * need not hold the lock.
+ */
+export function lockingGitCommand(commandLine: string): string | null {
+  const words = commandLine.match(/"[^"]*"|\S+/g) ?? [];
+  const at = words.findIndex((w) => isGitProcessName(w.replace(/^"|"$/g, "").split(/[\\/]/).pop() ?? ""));
+  if (at < 0) return null;
+  for (let i = at + 1; i < words.length; i++) {
+    const w = (words[i] ?? "").replace(/^"|"$/g, "");
+    if (GIT_OPTIONS_WITH_VALUE.has(w)) {
+      i++;
+      continue;
+    }
+    if (w.startsWith("-")) continue;
+    return INDEX_WRITERS.has(w) ? w : null;
+  }
+  return null;
+}
+
+/** Read-only: the facts a repair is planned from. */
+async function actionRepairTriage(deps: DirectDeps): Promise<Record<string, string>> {
+  const lock = await indexLock(deps);
+  const found = (await deps.listFiles(lock.dir)).find((f) => f.name === lock.name);
+  const running = found === undefined || deps.gitProcesses === undefined ? [] : await deps.gitProcesses();
+  const age = found?.mtimeMs === undefined ? "" : String(Math.max(0, Math.floor((deps.now().getTime() - found.mtimeMs) / 1000)));
+  // A repository a re-clone put aside leaves a note beside it; the notes are listed, not the folders.
+  const previous =
+    deps.runtimeDir === ""
+      ? []
+      : (await deps.listFiles(deps.runtimeDir))
+          .map((f) => /^(previous-git-\d{8}T\d{6}Z)\.json$/.exec(f.name)?.[1] ?? "")
+          .filter((n) => n !== "")
+          .sort();
+  return {
+    ...(await collectStatusFields(deps)),
+    lockExists: String(found !== undefined),
+    lockAgeSeconds: found === undefined ? "" : age,
+    // Only git commands that write the index are listed on a desktop:
+    // nothing else could hold the lock, and this plugin stops nothing.
+    liveProcesses: running.join("\n"),
+    liveGit: String(running.length > 0),
+    previousGitDirs: previous.join("\n"),
+  };
+}
+
+/**
+ * The way out of a sparse definition in git's own default state (`/*` and
+ * `!/*/`, which hides everything below the top level) or one that lost its
+ * include-everything base. Every exclusion is kept, `!/*/` is dropped, `/*`
+ * is put first, and the result goes through the verified write.
+ *
+ * A definition that holds anything this plugin does not write, an include
+ * line other than `/*` or the exclude-everything `!/*`, is somebody's own
+ * setup: refused, quoted, nothing changed. And before any rewrite the
+ * previous file is copied beside itself, because it is in no commit.
+ */
+async function actionRepairSparseDefinition(deps: DirectDeps): Promise<Record<string, string>> {
+  await refuseConeSparse(deps);
+  if ((await out(deps, ["config", "--get", "core.sparseCheckout"])) !== "true") {
+    return { sparseRepaired: "false", sparseNote: "Sparse checkout is disabled; there is no definition to repair." };
+  }
+  const current = (await out(deps, ["sparse-checkout", "list"])).split(/\r?\n/).filter((l) => l !== "");
+  const foreign = current.filter((l) => !l.startsWith("!") && l !== "/*");
+  if (foreign.length > 0 || current.includes("!/*")) {
+    throw new ActionError({
+      code: "GIT_FAILED",
+      message:
+        "The sparse definition contains patterns this plugin did not write (a hand-made include list, for example). Rebuilding it would destroy them, so nothing was changed. The current definition is listed below; edit .git/info/sparse-checkout in a terminal if it is wrong.",
+      stdout: current.join("\n"),
+      stderr: "",
+    });
+  }
+  const file = deps.resolve(deps.repoDir, await out(deps, ["rev-parse", "--git-path", "info/sparse-checkout"]));
+  const saved = await deps.readText(file);
+  if (saved !== null) await deps.writeText(`${file}.ngb-prev`, saved);
+  await sparseWriteVerified(deps, ["/*", ...current.filter((l) => l.startsWith("!") && l !== "!/*/")]);
+  return { ...(await collectStatusFields(deps)), sparseRepaired: "true", sparseBackup: `${file}.ngb-prev` };
+}
+
 // ---- what the mutating actions share ---------------------------------------
 
 /**
@@ -876,12 +2226,67 @@ async function safetyGate(deps: DirectDeps, protectedPaths: readonly string[]): 
  */
 async function stageAllExceptProtected(deps: DirectDeps, protectedPaths: readonly string[]): Promise<ExecResult> {
   const added = await git(deps, ["add", "-A", "--", ".", ...protectedPaths.map((p) => `:(exclude)${p}`)]);
+  if (added.code === 0) await keepNestedReposOut(deps);
   const runtime = deps.runtimeInRepo;
   if (added.code !== 0 || !validRelPath(runtime)) return added;
   if (protectedPaths.some((p) => isUnder(runtime, p) || isUnder(p, runtime))) return added;
   if ((await git(deps, ["ls-files", "-z", "--", runtime])).stdout === "") return added;
   const dropped = await git(deps, ["rm", "-r", "-q", "--cached", "--ignore-unmatch", "--", runtime]);
   return dropped.code === 0 ? added : dropped;
+}
+
+/**
+ * Exclude newly discovered nested repositories and unstage accidental gitlinks.
+ * Preserve registered submodules and committed links.
+ */
+async function keepNestedReposOut(deps: DirectDeps): Promise<string[]> {
+  const raw = splitNul((await git(deps, ["diff", "--cached", "--raw", "-z", "--no-renames", "--diff-filter=A"])).stdout);
+  const links: string[] = [];
+  // Each entry is a header (":000000 160000 <hash> <hash> A") followed by its path.
+  for (let i = 0; i + 1 < raw.length; i += 2) {
+    const path = raw[i + 1] ?? "";
+    if (/^:\d+ 160000 /.test(raw[i] ?? "") && validRelPath(path)) links.push(path);
+  }
+  if (links.length === 0) return [];
+  const declared = new Set(
+    (await out(deps, ["config", "-f", ".gitmodules", "--get-regexp", "^submodule\\..*\\.path$"]))
+      .split(/\r?\n/)
+      .map((l) => l.slice(l.indexOf(" ") + 1))
+  );
+  const nested = links.filter((p) => !declared.has(p));
+  if (nested.length === 0) return [];
+  // The plumbing, not `git rm --cached`: that one refuses an entry that
+  // differs from both the folder and the last commit, which a link always does.
+  const res = await git(deps, ["update-index", "--force-remove", "--", ...nested]);
+  if (res.code !== 0) throw fail("GIT_FAILED", "Could not take a nested repository back out of the index.", res);
+  const file = await excludeFile(deps);
+  for (const p of nested) await addRuleLine(deps, file, `/${p}/`, "the exclude file");
+  nestedLeftOut.set(deps, [...(nestedLeftOut.get(deps) ?? []), ...nested]);
+  return nested;
+}
+
+/**
+ * Ask the outer repository to ignore this nested work tree. A failed exclusion
+ * must not block status.
+ */
+export async function excludeFromOuterRepo(deps: DirectDeps, outerDir: string, rel: string, configRel: string): Promise<void> {
+  if (!validRelPath(rel)) return;
+  try {
+    const inOuter = (args: readonly string[]): Promise<ExecResult> =>
+      deps.exec(deps.gitPath, ["-c", "core.quotePath=false", ...args], { cwd: outerDir, env: silentEnv(false) });
+    const where = await inOuter(["rev-parse", "--git-path", "info/exclude"]);
+    if (where.code !== 0) return;
+    const file = deps.resolve(outerDir, stripTrailingNewlines(where.stdout));
+    const tracked = (await inOuter(["ls-files", "-z", "--", `:(literal)${rel}/`])).stdout !== "";
+    const lines = !tracked
+      ? [`/${rel}/`]
+      : validRelPath(configRel) && isUnder(configRel, rel)
+        ? [`/${rel}/.git/`, `/${configRel}/`]
+        : [`/${rel}/.git/`];
+    for (const line of lines) await addRuleLine(deps, file, line, "the exclude file");
+  } catch {
+    /* the outer repository shows this folder as untracked, which is the worst of it */
+  }
 }
 
 /**
@@ -1261,7 +2666,11 @@ async function collectStatusFields(deps: DirectDeps): Promise<Record<string, str
     ).join("\n");
   }
 
-  const gitignoreList = stripTrailingNewlines((await deps.readText(deps.resolve(deps.repoDir, ".gitignore"))) ?? "");
+  // Without the byte-order mark some editors write first: with it, the
+  // first rule would never compare equal to the path it names.
+  const gitignoreList = stripTrailingNewlines(
+    ((await deps.readText(deps.resolve(deps.repoDir, ".gitignore"))) ?? "").replace(/^\uFEFF/, "")
+  );
   const excludeList = excludePath === "" ? "" : stripTrailingNewlines((await deps.readText(excludePath)) ?? "");
   const shallow = shallowPath !== "" && (await deps.kindOf(shallowPath)) === "file";
   const rescueBranches = await out(deps, ["for-each-ref", "--format=%(refname:short)", "refs/heads/ngb-rescue-*"]);

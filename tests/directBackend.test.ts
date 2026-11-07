@@ -1,23 +1,41 @@
 import { execFile, execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmdirSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import { RUNNER_SHIPPED_VERSION } from "../src/constants";
 import {
   DIRECT_ACTIONS,
+  excludeFromOuterRepo,
   excludeRuntimeDir,
+  lockingGitCommand,
   patchPaths,
   runDirect,
+  secretInAddress,
   STATUS_FIELDS,
   trimDiffToHunks,
+  validBranchName,
   validCommitish,
   validIgnorePattern,
+  validRemoteUrl,
   validRelPath,
   type DirectDeps,
 } from "../src/desktop/directBackend";
 import type { Exec } from "../src/desktop/gitExec";
+import { buildHunkPatch } from "../src/git/hunkPatch";
 import { parseStatusPorcelainV2 } from "../src/git/parsers";
+import { parseUnifiedDiff } from "../src/git/unifiedDiff";
 import type { BridgeAction, BridgeRequest } from "../src/types";
 
 function req(action: string, args: Record<string, unknown> = {}): BridgeRequest {
@@ -63,6 +81,38 @@ function deps(over: Partial<DirectDeps> = {}): DirectDeps {
     repoDir: "",
     vaultInRepo: "",
     runtimeInRepo: "",
+    vaultDir: "",
+    runtimeDir: "",
+    rename: async (from, to) => {
+      try {
+        renameSync(from, to);
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    removeTree: async (p) => rmSync(p, { recursive: true, force: true }),
+    pruneEmptyFolders: async (top) => {
+      const prune = (dir: string): void => {
+        for (const name of readdirSync(dir)) if (statSync(join(dir, name)).isDirectory()) prune(join(dir, name));
+        try {
+          rmdirSync(dir);
+        } catch {
+          /* not empty */
+        }
+      };
+      if (existsSync(top)) prune(top);
+    },
+    listFiles: async (dir) => {
+      try {
+        return readdirSync(dir)
+          .map((name) => ({ name, st: statSync(join(dir, name)) }))
+          .filter((f) => f.st.isFile())
+          .map((f) => ({ name: f.name, size: f.st.size, mtimeMs: f.st.mtimeMs }));
+      } catch {
+        return [];
+      }
+    },
     login: async () => null,
     loginKnown: () => null,
     readText: async (p) => {
@@ -110,6 +160,16 @@ describe("the contract with the runner", () => {
   });
 });
 
+describe("the desktop answers what the runner answers", () => {
+  it("has every action of the runner except the one that manages Termux's own credential file", () => {
+    const runner = readFileSync("native-git-bridge/termux/native-git-bridge-runner.sh", "utf8");
+    const answered = [...runner.matchAll(/^\s+([a-z][a-z-]+)\)\s+action_/gm)].map((m) => m[1]!);
+    expect(answered.length).toBeGreaterThan(50);
+    expect(answered.filter((a) => !DIRECT_ACTIONS.has(a))).toEqual(["cred-helper-local-reset"]);
+    expect([...DIRECT_ACTIONS].filter((a) => !answered.includes(a))).toEqual([]);
+  });
+});
+
 describe("what the desktop does not do yet", () => {
   it("refuses every action outside its list without running anything", async () => {
     let ran = 0;
@@ -120,7 +180,7 @@ describe("what the desktop does not do yet", () => {
         return { code: 0, stdout: "", stderr: "" };
       },
     });
-    for (const action of ["sparse-exclude-add", "hide-outside-vault", "unstage-protected", "repair-refetch", "clone-into-vault"]) {
+    for (const action of ["cred-helper-local-reset", "pair-claim", "no-such-action"]) {
       expect(DIRECT_ACTIONS.has(action)).toBe(false);
       const res = await runDirect(req(action), d);
       expect(res.ok).toBe(false);
@@ -466,6 +526,11 @@ describe("trimDiffToHunks", () => {
     expect(none.kept).toBe("diff --git a/f b/f\n--- a/f\n+++ b/f");
   });
 
+  it("keeps the carriage return that ends the last line of a CRLF file", () => {
+    const crlfDiff = "--- a/f\n+++ b/f\n@@ -1 +1 @@\n-a\r\n+b\r\n";
+    expect(trimDiffToHunks(crlfDiff.replace(/\n+$/, ""), 1000).kept.endsWith("+b\r")).toBe(true);
+  });
+
   it("has nothing to say about an empty diff", () => {
     expect(trimDiffToHunks("", 100)).toEqual({ kept: "", shown: 0, total: 0, totalBytes: 0 });
   });
@@ -778,6 +843,27 @@ describe.skipIf(!haveGit)("discarding and single blocks of a diff against a real
     expect(g("status", "--porcelain")).toBe("");
   });
 
+  it("stages and discards a block in a file stored with Windows line endings", async () => {
+    // Stored with CRLF in the repository itself: nothing converts it on the way in or out.
+    const crlf = (t: string): string => t.replace(/\n/g, "\r\n");
+    writeFileSync(file("Notes", "win.md"), crlf(BASE));
+    g("add", "Notes/win.md");
+    g("commit", "-q", "-m", "a file with CRLF");
+    writeFileSync(file("Notes", "win.md"), crlf(EDITED));
+    const patchFor = async (from: string, to: string, which: number): Promise<string> => {
+      const res = await run("diff-file", { path: "Notes/win.md", from, to });
+      const parsed = parseUnifiedDiff(res.data!["diff"]!);
+      return buildHunkPatch({ path: "Notes/win.md", hunk: parsed[0]!.hunks[which]! })!;
+    };
+    let res = await run("apply-patch", { patch: await patchFor("INDEX", "WORKTREE", 0), target: "index", reverse: false });
+    expect(res.ok).toBe(true);
+    expect(g("cat-file", "blob", ":Notes/win.md")).toBe(crlf(BASE.replace("two", "TWO")));
+    res = await run("apply-patch", { patch: await patchFor("INDEX", "WORKTREE", 0), target: "worktree", reverse: true });
+    expect(res.ok).toBe(true);
+    expect(text("Notes", "win.md")).toBe(crlf(BASE.replace("two", "TWO")));
+    g("reset", "-q", "--hard");
+  });
+
   it("discards a tracked file, staged part included, and leaves the rest alone", async () => {
     writeFileSync(file("Notes", "a.md"), EDITED);
     g("add", "Notes/a.md");
@@ -807,6 +893,14 @@ describe.skipIf(!haveGit)("discarding and single blocks of a diff against a real
     expect(existsSync(file("Drafts", "deep", "y.md"))).toBe(false);
     expect(text("Drafts", "keep.log")).toBe("ignored\n");
     expect(statusOf(res.data).untracked).toEqual([]);
+    // The emptied subfolder goes; the folder that still holds a file stays.
+    expect(existsSync(file("Drafts", "deep"))).toBe(false);
+    expect(existsSync(file("Drafts"))).toBe(true);
+
+    mkdirSync(file("Gone", "a", "b"), { recursive: true });
+    writeFileSync(file("Gone", "a", "b", "z.md"), "z\n");
+    await run("discard-file", { path: "Gone" });
+    expect(existsSync(file("Gone"))).toBe(false);
   });
 
   it("discards a folder without its protected part, and never a protected path itself", async () => {
@@ -909,6 +1003,20 @@ describe.skipIf(!haveGit)("ignore rules, stop-tracking and the sparse check agai
     g("checkout", "-q", "--", ".gitignore");
   });
 
+  it("reads and changes a .gitignore that starts with a byte-order mark", async () => {
+    writeFileSync(file(".gitignore"), "\uFEFF*.log\nbuild/\n");
+    let res = await run("gitignore-list");
+    expect(res.data).toEqual({ gitignoreList: "*.log\nbuild/" });
+    // The first rule is already there: it is not added a second time.
+    res = await run("gitignore-add", { pattern: "*.log" });
+    expect(text(".gitignore")).toBe("\uFEFF*.log\nbuild/\n");
+    expect(res.data!["gitignoreList"]).toBe("*.log\nbuild/");
+    // Removing the first rule keeps the mark where the file had it.
+    await run("gitignore-remove", { pattern: "*.log" });
+    expect(text(".gitignore")).toBe("\uFEFFbuild/\n");
+    g("checkout", "-q", "--", ".gitignore");
+  });
+
   it("removes an exclude line in any of the spellings it may have", async () => {
     const exclude = file(".git", "info", "exclude");
     writeFileSync(exclude, "# local\n/Drafts\nDrafts/\n/Other\n");
@@ -992,5 +1100,1012 @@ describe.skipIf(!haveGit)("the plugin's own queue folder stays out of the reposi
     expect(g("ls-files").trim().split("\n")).toEqual(["note.md"]);
     expect(existsSync(queued("r-old.json"))).toBe(true);
     expect(g("status", "--porcelain")).toBe("");
+  });
+});
+
+describe.skipIf(!haveGit)("sparse exclusions against a real repository", { timeout: 60_000 }, () => {
+  const root = mkdtempSync(join(tmpdir(), "ngb-direct-sparse-"));
+  const repo = join(root, "repo");
+  const g = (...args: string[]): string =>
+    execFileSync("git", ["-c", "user.name=T", "-c", "user.email=t@example.com", ...args], { cwd: repo, encoding: "utf8" });
+  const d = (): DirectDeps => deps({ exec: realExec, repoDir: repo });
+  const statusOf = (data: Record<string, string> | undefined) => parseStatusPorcelainV2(data!["branchInfo"]!);
+  const run = (action: string, args: Record<string, unknown> = {}) => runDirect(req(action, args), d());
+  const file = (...parts: string[]): string => join(repo, ...parts);
+  const sparseFile = (): string => readFileSync(file(".git", "info", "sparse-checkout"), "utf8");
+
+  mkdirSync(file("Notes"), { recursive: true });
+  mkdirSync(file("Big", "Deep"), { recursive: true });
+  mkdirSync(file("Other"), { recursive: true });
+  g("init", "-q", "-b", "main");
+  g("config", "core.autocrlf", "false");
+  writeFileSync(file("Notes", "a.md"), "a\n");
+  writeFileSync(file("Big", "one.bin"), "1\n");
+  writeFileSync(file("Big", "Deep", "two.bin"), "2\n");
+  writeFileSync(file("Other", "o.md"), "o\n");
+  g("add", ".");
+  g("commit", "-q", "-m", "first");
+
+  afterAll(() => rmSync(root, { recursive: true, force: true }));
+
+  it("hides a folder on this computer only, starting from include-everything", async () => {
+    const res = await run("sparse-exclude-add", { path: "Big" });
+    expect(res.ok).toBe(true);
+    expect(res.data).toMatchObject({ sparseExcluded: "Big", sparseEnabled: "true", sparseList: "/*\n!/Big" });
+    expect(sparseFile()).toBe("/*\n!/Big\n");
+    expect(existsSync(file("Big", "one.bin"))).toBe(false);
+    expect(existsSync(file("Notes", "a.md"))).toBe(true);
+    expect(g("ls-files").split("\n")).toContain("Big/Deep/two.bin");
+    expect(statusOf(res.data).unstaged).toEqual([]);
+    expect(Number(res.data!["skipWorktreeCount"])).toBe(2);
+    // Asking again writes nothing new.
+    await run("sparse-exclude-add", { path: "Big" });
+    expect(sparseFile()).toBe("/*\n!/Big\n");
+  });
+
+  it("refuses to hide a folder that holds staged work, and changes nothing", async () => {
+    writeFileSync(file("Other", "new.md"), "n\n");
+    g("add", "Other/new.md");
+    const res = await run("sparse-exclude-add", { path: "Other" });
+    expect(res.error?.message).toContain("staged changes exist under it");
+    expect(res.error?.stdout).toBe("Other/new.md");
+    expect(sparseFile()).toBe("/*\n!/Big\n");
+    g("reset", "-q", "--hard");
+    rmSync(file("Other", "new.md"), { force: true });
+  });
+
+  it("shows the folder again, and leaves other exclusions alone", async () => {
+    await run("sparse-exclude-add", { path: "Other" });
+    const res = await run("sparse-exclude-remove", { path: "Big" });
+    expect(res.data).toMatchObject({ sparseUnexcluded: "Big", sparseList: "/*\n!/Other" });
+    expect(readFileSync(file("Big", "Deep", "two.bin"), "utf8")).toBe("2\n");
+    expect(existsSync(file("Other", "o.md"))).toBe(false);
+    await run("sparse-exclude-remove", { path: "Other" });
+    expect(existsSync(file("Other", "o.md"))).toBe(true);
+    expect((await run("sparse-exclude-add", { path: "../x" })).error?.code).toBe("BAD_REQUEST");
+  });
+
+  it("puts the previous rules back when git writes a set that would hide the wrong files", async () => {
+    const before = sparseFile();
+    // A git that "succeeds" and writes its own default, which hides everything below the top level.
+    const lying: Exec = async (f, args, opts) => {
+      if (args.includes("set") && args.includes("--stdin")) {
+        writeFileSync(file(".git", "info", "sparse-checkout"), "/*\n!/*/\n");
+        return { code: 0, stdout: "", stderr: "" };
+      }
+      return realExec(f, args, opts);
+    };
+    const res = await runDirect(req("sparse-exclude-add", { path: "Big" }), deps({ exec: lying, repoDir: repo }));
+    expect(res.error?.message).toContain("previous state was restored");
+    expect(res.error?.stdout).toBe("/*\n!/*/");
+    expect(sparseFile()).toBe(before);
+    expect(existsSync(file("Big", "one.bin"))).toBe(true);
+  });
+
+  it("refuses cone mode, and a removal when sparse checkout is off", async () => {
+    // git keeps the sparse settings in the worktree's own configuration.
+    g("config", "--worktree", "core.sparseCheckoutCone", "true");
+    expect((await run("sparse-exclude-add", { path: "Big" })).error?.message).toContain("cone-mode");
+    g("config", "--worktree", "core.sparseCheckoutCone", "false");
+    g("sparse-checkout", "disable");
+    expect((await run("sparse-exclude-remove", { path: "Big" })).error?.message).toContain("not enabled");
+  });
+
+  it("takes a stranded addition out of the index, and nothing that is committed", async () => {
+    const protectedPaths = ["Big"];
+    writeFileSync(file("Big", "stray.md"), "s\n");
+    g("add", "Big/stray.md");
+    let res = await run("unstage-protected", { paths: ["Big/stray.md"], protectedPaths });
+    expect(res.data).toMatchObject({ unstagedProtected: "Big/stray.md", unstagedProtectedCount: "1", resolvedProtectedCount: "0" });
+    expect(g("ls-files").split("\n")).not.toContain("Big/stray.md");
+    expect(readFileSync(file("Big", "stray.md"), "utf8")).toBe("s\n");
+
+    res = await run("unstage-protected", { paths: ["Big/one.bin"], protectedPaths });
+    expect(res.error?.code).toBe("SAFETY_BLOCKED");
+    expect(g("ls-files").split("\n")).toContain("Big/one.bin");
+    expect((await run("unstage-protected", { paths: ["Notes/a.md"], protectedPaths })).error?.code).toBe("BAD_REQUEST");
+    expect((await run("unstage-protected", { paths: ["Big/stray.md"] })).error?.code).toBe("BAD_REQUEST");
+    expect((await run("unstage-protected", { paths: [], protectedPaths })).error?.code).toBe("BAD_REQUEST");
+    rmSync(file("Big", "stray.md"));
+  });
+});
+
+describe.skipIf(!haveGit)("a repository inside a folder of another one", { timeout: 60_000 }, () => {
+  const root = mkdtempSync(join(tmpdir(), "ngb-direct-nested-"));
+  const outer = join(root, "outer");
+  const run = (cwd: string, ...args: string[]): string =>
+    execFileSync("git", ["-c", "user.name=T", "-c", "user.email=t@example.com", ...args], { cwd, encoding: "utf8" });
+  const d = (repoDir = outer): DirectDeps => deps({ exec: realExec, repoDir });
+  const excludeOf = (repo: string): string[] => readFileSync(join(repo, ".git", "info", "exclude"), "utf8").split("\n");
+  const makeRepo = (dir: string, fileName: string): void => {
+    mkdirSync(dir, { recursive: true });
+    run(dir, "init", "-q", "-b", "main");
+    run(dir, "config", "user.name", "T");
+    run(dir, "config", "user.email", "t@example.com");
+    writeFileSync(join(dir, fileName), "x\n");
+    run(dir, "add", ".");
+    run(dir, "commit", "-q", "-m", "first");
+  };
+
+  makeRepo(outer, "note.md");
+  makeRepo(join(outer, "Code", "tool"), "main.c");
+  makeRepo(join(outer, "Deep", "more", "lib"), "lib.c");
+
+  afterAll(() => rmSync(root, { recursive: true, force: true }));
+
+  it("a commit never records a nested repository as a link, however deep it sits", async () => {
+    writeFileSync(join(outer, "note.md"), "x\ny\n");
+    writeFileSync(join(outer, "Deep", "plain.md"), "p\n");
+    const res = await runDirect(req("commit", { message: "edit" }), d());
+    expect(res.data).toMatchObject({ committed: "true" });
+    expect(res.data!["nestedExcluded"]!.split("\n").sort()).toEqual(["Code/tool", "Deep/more/lib"]);
+    expect(run(outer, "ls-files").trim().split("\n").sort()).toEqual(["Deep/plain.md", "note.md"]);
+    expect(run(outer, "ls-files", "-s")).not.toContain("160000");
+    expect(excludeOf(outer)).toEqual(expect.arrayContaining(["/Code/tool/", "/Deep/more/lib/"]));
+    expect(parseStatusPorcelainV2(res.data!["branchInfo"]!).untracked).toEqual([]);
+    // The nested repositories themselves are untouched.
+    expect(run(join(outer, "Code", "tool"), "status", "--porcelain")).toBe("");
+    expect(existsSync(join(outer, "Deep", "more", "lib", "lib.c"))).toBe(true);
+  });
+
+  it("staging the folder by hand does the same and says which folders it left out", async () => {
+    makeRepo(join(outer, "Third"), "t.md");
+    const res = await runDirect(req("stage-file", { path: "Third" }), d());
+    expect(res.data!["nestedExcluded"]).toBe("Third");
+    expect(parseStatusPorcelainV2(res.data!["branchInfo"]!).staged).toEqual([]);
+    expect(excludeOf(outer)).toContain("/Third/");
+  });
+
+  it("leaves a submodule the user set up themselves alone", async () => {
+    makeRepo(join(outer, "Sub"), "s.md");
+    writeFileSync(join(outer, ".gitmodules"), '[submodule "Sub"]\n\tpath = Sub\n\turl = ../somewhere\n');
+    const res = await runDirect(req("stage-all"), d());
+    expect(res.ok).toBe(true);
+    expect(run(outer, "ls-files", "-s", "Sub")).toContain("160000");
+    expect(excludeOf(outer)).not.toContain("/Sub/");
+  });
+
+  it("from the inner side: the outer excludes the whole folder when it tracks nothing there", async () => {
+    const inner = join(outer, "Fresh");
+    makeRepo(inner, "f.md");
+    await excludeFromOuterRepo(d(inner), outer, "Fresh", "Fresh/.obsidian");
+    expect(excludeOf(outer)).toContain("/Fresh/");
+    expect(excludeOf(outer)).not.toContain("/Fresh/.git/");
+  });
+
+  it("from the inner side: only the machinery is excluded when the outer already tracks the notes", async () => {
+    const inner = join(outer, "Project");
+    mkdirSync(inner);
+    writeFileSync(join(inner, "notes.md"), "n\n");
+    run(outer, "add", "Project/notes.md");
+    run(outer, "commit", "-q", "-m", "project notes");
+    run(inner, "init", "-q", "-b", "main");
+    await excludeFromOuterRepo(d(inner), outer, "Project", "Project/.obsidian");
+    await excludeFromOuterRepo(d(inner), outer, "Project", "Project/.obsidian");
+    const lines = excludeOf(outer);
+    expect(lines.filter((l) => l === "/Project/.git/")).toHaveLength(1);
+    expect(lines).toContain("/Project/.obsidian/");
+    expect(lines).not.toContain("/Project/");
+    // The outer still takes new notes from that folder.
+    writeFileSync(join(inner, "more.md"), "m\n");
+    const res = await runDirect(req("stage-all"), d());
+    expect(parseStatusPorcelainV2(res.data!["branchInfo"]!).staged.map((e) => e.path)).toContain("Project/more.md");
+  });
+});
+
+describe.skipIf(!haveGit)("leaving local-only states: commits that cannot be pushed, a rebase", { timeout: 60_000 }, () => {
+  const root = mkdtempSync(join(tmpdir(), "ngb-direct-undo-"));
+  const remote = join(root, "remote.git");
+  const here = join(root, "here");
+  const globalConfig = join(root, "global.gitconfig");
+  const run = (cwd: string, ...args: string[]): string =>
+    execFileSync("git", ["-c", "user.name=T", "-c", "user.email=t@example.com", ...args], { cwd, encoding: "utf8" });
+  // Every git the backend starts reads this file as the user's own settings,
+  // so the test can change "global" settings without touching the machine's.
+  const isolated: Exec = (f, args, opts = {}) => realExec(f, args, { ...opts, env: { ...(opts.env ?? {}), GIT_CONFIG_GLOBAL: globalConfig } });
+  const d = (over: Partial<DirectDeps> = {}): DirectDeps => deps({ exec: isolated, repoDir: here, ...over });
+  const go = (action: string, args: Record<string, unknown> = {}) => runDirect(req(action, args), d());
+  const statusOf = (data: Record<string, string> | undefined) => parseStatusPorcelainV2(data!["branchInfo"]!);
+  const file = (...parts: string[]): string => join(here, ...parts);
+  const head = (): string => run(here, "rev-parse", "HEAD").trim();
+
+  mkdirSync(remote);
+  writeFileSync(globalConfig, "[user]\n\tname = Global\n\temail = global@example.com\n");
+  run(remote, "init", "-q", "--bare", "-b", "main");
+  run(root, "clone", "-q", remote, "here");
+  run(here, "config", "core.autocrlf", "false");
+  writeFileSync(file("note.md"), "one\ntwo\nthree\n");
+  run(here, "add", ".");
+  run(here, "commit", "-q", "-m", "first");
+  run(here, "push", "-q", "-u", "origin", "main");
+  const pushed = head();
+
+  afterAll(() => rmSync(root, { recursive: true, force: true }));
+
+  it("puts the branch back on the remote's, keeps every file and leaves a backup branch", async () => {
+    writeFileSync(file("note.md"), "one\ntwo\nthree\nfour\n");
+    run(here, "commit", "-q", "-am", "local one");
+    writeFileSync(file("new.md"), "n\n");
+    run(here, "add", ".");
+    run(here, "commit", "-q", "-m", "local two");
+    const abandoned = head();
+    const res = await go("repair-reset-upstream");
+    expect(res.ok).toBe(true);
+    expect(res.data).toMatchObject({ oldHead: abandoned, newHead: pushed });
+    expect(head()).toBe(pushed);
+    expect(readFileSync(file("note.md"), "utf8")).toBe("one\ntwo\nthree\nfour\n");
+    expect(readFileSync(file("new.md"), "utf8")).toBe("n\n");
+    const st = statusOf(res.data);
+    expect(st).toMatchObject({ ahead: 0, behind: 0 });
+    expect(st.unstaged.map((e) => e.path)).toEqual(["note.md"]);
+    expect(st.untracked).toEqual(["new.md"]);
+    const backup = res.data!["backupRef"]!;
+    expect(backup).toMatch(/^ngb-rescue-\d{8}T\d{6}Z$/);
+    expect(run(here, "rev-parse", backup).trim()).toBe(abandoned);
+    expect(res.data!["rescueBranches"]).toBe(backup);
+
+    // The backup can be deleted through its own action, and nothing else can.
+    expect((await go("repair-drop-backup", { ref: "main" })).error?.code).toBe("BAD_REQUEST");
+    expect((await go("repair-drop-backup", { ref: "ngb-rescue-19990101T000000Z" })).error?.message).toContain("no backup branch");
+    const dropped = await go("repair-drop-backup", { ref: backup });
+    expect(dropped.data).toMatchObject({ droppedRef: backup, rescueBranches: "" });
+    run(here, "checkout", "-q", "--", "note.md");
+    rmSync(file("new.md"));
+  });
+
+  it("refuses without an upstream and on a detached HEAD, and moves nothing", async () => {
+    run(here, "checkout", "-q", "-b", "loose");
+    expect((await go("repair-reset-upstream")).error?.message).toContain("no upstream");
+    run(here, "checkout", "-q", "--detach");
+    expect((await go("repair-reset-upstream")).error?.message).toContain("Detached HEAD");
+    run(here, "checkout", "-q", "main");
+    run(here, "branch", "-q", "-D", "loose");
+    expect(head()).toBe(pushed);
+    expect(run(here, "for-each-ref", "refs/heads/ngb-rescue-*")).toBe("");
+  });
+
+  /** A rebase stopped on a conflict, the way a terminal would leave it. */
+  const stoppedRebase = (): string => {
+    run(here, "checkout", "-q", "-B", "topic", pushed);
+    writeFileSync(file("note.md"), "one\nTOPIC\nthree\n");
+    run(here, "commit", "-q", "-am", "topic edit");
+    const topic = head();
+    run(here, "checkout", "-q", "main");
+    run(here, "reset", "-q", "--hard", pushed);
+    writeFileSync(file("note.md"), "one\nMAIN\nthree\n");
+    run(here, "commit", "-q", "-am", "main edit");
+    run(here, "checkout", "-q", "topic");
+    try {
+      run(here, "rebase", "main");
+    } catch {
+      /* the conflict is the point */
+    }
+    return topic;
+  };
+
+  it("aborts a rebase that was started elsewhere and puts the branch back", async () => {
+    const topic = stoppedRebase();
+    expect(statusOf((await go("status")).data).conflicted.map((e) => e.path)).toEqual(["note.md"]);
+    expect((await go("repair-reset-upstream")).error?.code).toBe("CONFLICT");
+    const res = await go("abort-rebase");
+    expect(res.data).toMatchObject({ rebaseInProgress: "false" });
+    expect(head()).toBe(topic);
+    expect(readFileSync(file("note.md"), "utf8")).toBe("one\nTOPIC\nthree\n");
+    expect((await go("abort-rebase")).error?.code).toBe("BAD_REQUEST");
+    expect((await go("continue-rebase")).error?.code).toBe("BAD_REQUEST");
+  });
+
+  it("continues a rebase only once nothing is conflicted", async () => {
+    stoppedRebase();
+    const early = await go("continue-rebase");
+    expect(early.error?.code).toBe("CONFLICT");
+    expect(early.error?.message).toContain("1 file(s) are still conflicted");
+    expect(early.data?.["rebaseInProgress"]).toBe("true");
+    await go("resolve-conflict", { path: "note.md", side: "theirs" });
+    const res = await go("continue-rebase");
+    expect(res.ok).toBe(true);
+    expect(res.data).toMatchObject({ rebaseInProgress: "false" });
+    expect(run(here, "log", "--format=%s", "-2").trim().split("\n")).toEqual(["topic edit", "main edit"]);
+    run(here, "checkout", "-q", "main");
+    run(here, "reset", "-q", "--hard", pushed);
+  });
+
+  it("reports what git says about the repository and nothing secret", async () => {
+    run(here, "remote", "set-url", "origin", "https://user:ghp_abcdefgh12345678@example.com/u/r.git");
+    run(here, "config", "credential.helper", "store --file=/secret/place");
+    const res = await go("diagnostics");
+    expect(res.ok).toBe(true);
+    expect(res.data).toMatchObject({ insideWorkTree: "true", sparsePatternCount: "0", skipWorktreeCount: "0" });
+    expect(res.data!["gitVersion"]).toMatch(/^git version /);
+    expect(res.data!["authMethod"]).toContain("embedded");
+    const all = JSON.stringify(res.data);
+    expect(all).not.toContain("ghp_abcdefgh12345678");
+    expect(all).not.toContain("/secret/place");
+    // An account name alone is not a secret, and is not reported as one.
+    run(here, "remote", "set-url", "origin", "https://some-user@example.com/u/r.git");
+    const named = await go("diagnostics");
+    expect(named.data!["authMethod"]).toContain("names an account");
+    expect(named.data!["authMethod"]).not.toContain("embedded");
+    run(here, "remote", "set-url", "origin", remote);
+    run(here, "config", "--unset", "credential.helper");
+  });
+
+  it("tells an account name in an address from a secret in it", () => {
+    for (const u of ["https://github.com/u/r.git", "https://some-user@github.com/u/r.git", "git@github.com:u/r.git"]) {
+      expect(secretInAddress(u)).toBe(false);
+    }
+    for (const u of [
+      "https://user:password@github.com/u/r.git",
+      "https://ghp_abcdefgh12345678@github.com/u/r.git",
+      "https://github_pat_11AAAA@github.com/u/r.git",
+      `https://${"a".repeat(40)}@github.com/u/r.git`,
+    ]) {
+      expect(secretInAddress(u)).toBe(true);
+    }
+  });
+
+  it("removes the global identity only when the repository has its own", async () => {
+    const refused = await go("identity-drop-global");
+    expect(refused.error?.message).toContain("no local identity");
+    expect(readFileSync(globalConfig, "utf8")).toContain("global@example.com");
+    run(here, "config", "user.name", "Local");
+    run(here, "config", "user.email", "local@example.com");
+    const res = await go("identity-drop-global");
+    expect(res.data).toMatchObject({ identityDroppedGlobal: "true", userNameScopes: "local", userEmailScopes: "local" });
+    expect(readFileSync(globalConfig, "utf8")).not.toContain("global@example.com");
+  });
+});
+
+describe("validRemoteUrl and validBranchName", () => {
+  it("takes the four forms a remote can have and refuses a login inside the address", () => {
+    for (const u of ["https://github.com/u/r.git", "ssh://git@host/path/r.git", "git@github.com:u/r.git", "file:///C:/repos/r.git"]) {
+      expect(validRemoteUrl(u)).toBe(true);
+    }
+    for (const u of [
+      "",
+      "-upload-pack=x",
+      "https://user:secret@host/r.git",
+      "https://token@host/r.git",
+      "ext::sh -c x",
+      "http://host/r.git",
+      "C:\\repos\\r.git",
+      "https://host/a b.git",
+    ]) {
+      expect(validRemoteUrl(u)).toBe(false);
+    }
+  });
+
+  it("takes ordinary branch names only", () => {
+    for (const b of ["main", "feature/x", "v1.2_rc-3"]) expect(validBranchName(b)).toBe(true);
+    for (const b of ["", "-main", "a..b", "x.lock", "a/", "a//b", "has space", "x".repeat(101)]) expect(validBranchName(b)).toBe(false);
+  });
+});
+
+describe.skipIf(!haveGit)("giving a vault a repository: create, remote, clone", { timeout: 120_000 }, () => {
+  const root = mkdtempSync(join(tmpdir(), "ngb-direct-setup-"));
+  const RUNTIME = ".obsidian/plugins/native-git-bridge/runtime";
+  const run = (cwd: string, ...args: string[]): string =>
+    execFileSync("git", ["-c", "user.name=T", "-c", "user.email=t@example.com", "-c", "core.autocrlf=false", ...args], {
+      cwd,
+      encoding: "utf8",
+    });
+  const fileUrl = (dir: string): string => "file:///" + dir.replace(/\\/g, "/").replace(/^\//, "");
+  let n = 0;
+  /** A folder with a note and Obsidian's settings in it, the way a vault looks before git. */
+  const newVault = (): string => {
+    const dir = join(root, `vault${++n}`);
+    mkdirSync(join(dir, ...RUNTIME.split("/")), { recursive: true });
+    writeFileSync(join(dir, ".obsidian", "app.json"), "{}\n");
+    writeFileSync(join(dir, "mine.md"), "written here\n");
+    return dir;
+  };
+  /** The deps the bridge would build for that vault: a repository only if there is one. */
+  const d = (vault: string, over: Partial<DirectDeps> = {}): DirectDeps =>
+    deps({
+      exec: realExec,
+      vaultDir: vault,
+      repoDir: existsSync(join(vault, ".git")) ? vault : "",
+      runtimeInRepo: RUNTIME,
+      runtimeDir: join(vault, ...RUNTIME.split("/")),
+      ...over,
+    });
+  const go = (vault: string, action: string, args: Record<string, unknown> = {}, over: Partial<DirectDeps> = {}) =>
+    runDirect(req(action, args), d(vault, over));
+  const statusOf = (data: Record<string, string> | undefined) => parseStatusPorcelainV2(data!["branchInfo"]!);
+  const identify = (vault: string): void => {
+    run(vault, "config", "user.name", "T");
+    run(vault, "config", "user.email", "t@example.com");
+    run(vault, "config", "core.autocrlf", "false");
+  };
+
+  // A remote with two branches and a history, and an empty one.
+  const remote = join(root, "remote.git");
+  const emptyRemote = join(root, "empty.git");
+  const seed = join(root, "seed");
+  mkdirSync(remote);
+  mkdirSync(emptyRemote);
+  run(remote, "init", "-q", "--bare", "-b", "main");
+  run(emptyRemote, "init", "-q", "--bare", "-b", "main");
+  run(root, "clone", "-q", remote, "seed");
+  mkdirSync(join(seed, "Notes"));
+  writeFileSync(join(seed, "Notes", "theirs.md"), "from the remote\n");
+  writeFileSync(join(seed, "mine.md"), "the remote's version\n");
+  run(seed, "add", ".");
+  run(seed, "commit", "-q", "-m", "remote: first");
+  run(seed, "push", "-q", "-u", "origin", "main");
+  run(seed, "checkout", "-q", "-b", "draft");
+  writeFileSync(join(seed, "draft.md"), "d\n");
+  run(seed, "add", ".");
+  run(seed, "commit", "-q", "-m", "remote: draft");
+  run(seed, "push", "-q", "-u", "origin", "draft");
+  const remoteMain = run(remote, "rev-parse", "main").trim();
+
+  afterAll(() => rmSync(root, { recursive: true, force: true }));
+
+  it("creates an empty repository, with the queue folder and the trash excluded from the start", async () => {
+    const vault = newVault();
+    const res = await go(vault, "init-repo", { branch: "main" });
+    expect(res.ok).toBe(true);
+    // No commit yet is an empty history, not a failure.
+    expect((await go(vault, "repo-log", {})).data).toMatchObject({ log: "" });
+    expect((await go(vault, "file-log", { path: "mine.md" })).data).toMatchObject({ log: "" });
+    expect(res.data).toMatchObject({ initialised: "true", branch: "main", committed: "false", stagedExisting: "false" });
+    expect(run(vault, "symbolic-ref", "--short", "HEAD").trim()).toBe("main");
+    const exclude = readFileSync(join(vault, ".git", "info", "exclude"), "utf8").split("\n");
+    expect(exclude).toEqual(expect.arrayContaining([`/${RUNTIME}/`, ".trash/"]));
+    expect(statusOf(res.data).untracked.sort()).toEqual([".obsidian/", "mine.md"]);
+    // A second time is refused, and so is a bad branch name anywhere.
+    expect((await go(vault, "init-repo", { branch: "main" })).error?.code).toBe("REPO_EXISTS");
+    expect((await go(newVault(), "init-repo", { branch: "-x" })).error?.code).toBe("BAD_REQUEST");
+  });
+
+  it("creates one with what the vault holds staged, or committed when asked", async () => {
+    const staged = newVault();
+    let res = await go(staged, "init-repo", { branch: "main", stageExisting: true, protectedPaths: [] });
+    expect(res.data).toMatchObject({ stagedExisting: "true", committed: "false" });
+    expect(statusOf(res.data).staged.map((e) => e.path).sort()).toEqual([".obsidian/app.json", "mine.md"]);
+
+    const committed = newVault();
+    writeFileSync(join(root, "identity.gitconfig"), "[user]\n\tname = T\n\temail = t@example.com\n");
+    const withIdentity: Exec = (f, a, o = {}) =>
+      realExec(f, a, { ...o, env: { ...(o.env ?? {}), GIT_CONFIG_GLOBAL: join(root, "identity.gitconfig") } });
+    res = await go(committed, "init-repo", { branch: "trunk", initialCommit: true }, { exec: withIdentity });
+    expect(res.data).toMatchObject({ committed: "true", branch: "trunk" });
+    expect(run(committed, "log", "-1", "--format=%s").trim()).toBe("Initial commit (native git bridge)");
+    expect(run(committed, "ls-files").trim().split("\n").sort()).toEqual([".obsidian/app.json", "mine.md"]);
+  });
+
+  it("says the repository exists when the first commit could not be made", async () => {
+    const vault = newVault();
+    writeFileSync(join(root, "nobody.gitconfig"), "");
+    const nobody: Exec = (f, a, o = {}) =>
+      realExec(f, a, {
+        ...o,
+        env: { ...(o.env ?? {}), GIT_CONFIG_GLOBAL: join(root, "nobody.gitconfig"), GIT_CONFIG_NOSYSTEM: "1" },
+      });
+    const res = await go(vault, "init-repo", { branch: "main", initialCommit: true }, { exec: nobody });
+    expect(res.ok).toBe(false);
+    expect(res.error?.message).toContain("The repository was created (main)");
+    expect(res.data).toMatchObject({ initialised: "true", committed: "false" });
+    expect(existsSync(join(vault, ".git"))).toBe(true);
+  });
+
+  it("lists a remote's branches and its default before anything exists here", async () => {
+    const vault = newVault();
+    const res = await go(vault, "remote-branches", { url: fileUrl(remote) });
+    expect(res.data!["branches"]!.split("\n").sort()).toEqual(["draft", "main"]);
+    expect(res.data!["defaultBranch"]).toBe("main");
+    expect(existsSync(join(vault, ".git"))).toBe(false);
+    expect((await go(vault, "remote-branches", { url: fileUrl(join(root, "nowhere.git")) })).error?.code).toBe("GIT_FAILED");
+    expect((await go(vault, "remote-branches", { url: "https://user:pw@example.com/r.git" })).error?.code).toBe("BAD_REQUEST");
+  });
+
+  it("sets and changes the remote, and reports what the remote holds", async () => {
+    const vault = newVault();
+    await go(vault, "init-repo", { branch: "main" });
+    let res = await go(vault, "set-remote", { url: fileUrl(remote) });
+    expect(res.data).toMatchObject({ remoteSet: "true", previousRemote: "", remoteReachable: "true", localCommits: "false" });
+    expect(res.data!["remoteBranches"]!.split("\n").sort()).toEqual(["draft", "main"]);
+    res = await go(vault, "set-remote", { url: fileUrl(join(root, "nowhere.git")) });
+    expect(res.ok).toBe(true);
+    expect(res.data).toMatchObject({ remoteReachable: "false", remoteBranches: "" });
+    expect(res.data!["previousRemote"]).toContain("remote.git");
+    expect((await go(vault, "set-remote", { url: "ext::sh -c x" })).error?.code).toBe("BAD_REQUEST");
+    expect((await go(newVault(), "set-remote", { url: fileUrl(remote) })).error?.code).toBe("REPO_MISSING");
+  });
+
+  it("takes a remote's history into a new repository and keeps the vault's own files", async () => {
+    const vault = newVault();
+    await go(vault, "init-repo", { branch: "main" });
+    identify(vault);
+    await go(vault, "set-remote", { url: fileUrl(remote) });
+    const res = await go(vault, "adopt-remote", {});
+    expect(res.ok).toBe(true);
+    expect(res.data).toMatchObject({ adopted: "true", branch: "main", collisions: "mine.md" });
+    expect(run(vault, "rev-parse", "HEAD").trim()).toBe(remoteMain);
+    expect(readFileSync(join(vault, "mine.md"), "utf8")).toBe("written here\n");
+    expect(readFileSync(join(vault, "Notes", "theirs.md"), "utf8")).toBe("from the remote\n");
+    expect(statusOf(res.data).unstaged.map((e) => e.path)).toEqual(["mine.md"]);
+    expect(run(vault, "rev-parse", "--abbrev-ref", "@{upstream}").trim()).toBe("origin/main");
+    // Once there are commits here, the two histories are unrelated.
+    expect((await go(vault, "adopt-remote", {})).error?.message).toContain("already has commits");
+  });
+
+  it("adopting an empty remote, or one without the branch asked for, changes nothing", async () => {
+    const vault = newVault();
+    await go(vault, "init-repo", { branch: "main" });
+    await go(vault, "set-remote", { url: fileUrl(emptyRemote) });
+    expect((await go(vault, "adopt-remote", {})).data).toMatchObject({ adopted: "false", empty: "true" });
+    await go(vault, "set-remote", { url: fileUrl(remote) });
+    expect((await go(vault, "adopt-remote", { branch: "nope" })).error?.code).toBe("BAD_REQUEST");
+    expect(run(vault, "status", "--porcelain").trim().split("\n").sort()).toEqual(["?? .obsidian/", "?? mine.md"]);
+  });
+
+  it("clones into a vault that holds files, writing over none of them", async () => {
+    const vault = newVault();
+    const res = await go(vault, "clone-into-vault", { url: fileUrl(remote), stageExisting: true, protectedPaths: [] });
+    expect(res.ok).toBe(true);
+    expect(res.data).toMatchObject({
+      cloned: "true",
+      branch: "main",
+      collisions: "mine.md",
+      configDirTracked: "false",
+      previousGit: "",
+      stagedExisting: "true",
+    });
+    expect(run(vault, "rev-parse", "HEAD").trim()).toBe(remoteMain);
+    expect(readFileSync(join(vault, "mine.md"), "utf8")).toBe("written here\n");
+    // A fresh clone follows the machine's own line-ending setting, which on Windows is usually CRLF.
+    expect(readFileSync(join(vault, "Notes", "theirs.md"), "utf8").replace(/\r\n/g, "\n")).toBe("from the remote\n");
+    expect(run(vault, "rev-parse", "--abbrev-ref", "@{upstream}").trim()).toBe("origin/main");
+    expect(run(vault, "config", "--get", "core.bare").trim()).toBe("false");
+    // The vault's own version is staged as a change; its settings are staged as new.
+    expect(statusOf(res.data).staged.map((e) => e.path).sort()).toEqual([".obsidian/app.json", "mine.md"]);
+    expect(existsSync(join(vault, ...RUNTIME.split("/"), "clone-tmp"))).toBe(false);
+    expect(readFileSync(join(vault, ".git", "info", "exclude"), "utf8")).toContain(`/${RUNTIME}/`);
+  });
+
+  it("clones the branch that was asked for, and refuses one the remote does not have", async () => {
+    const vault = newVault();
+    const res = await go(vault, "clone-into-vault", { url: fileUrl(remote), branch: "draft" });
+    expect(res.data).toMatchObject({ branch: "draft" });
+    expect(existsSync(join(vault, "draft.md"))).toBe(true);
+    const other = newVault();
+    const refused = await go(other, "clone-into-vault", { url: fileUrl(remote), branch: "nope" });
+    expect(refused.error?.message).toContain("Nothing was written into the vault");
+    expect(existsSync(join(other, ".git"))).toBe(false);
+    expect(readdirSync(other).sort()).toEqual([".obsidian", "mine.md"]);
+  });
+
+  it("a clone that fails leaves the vault and its repository exactly as they were", async () => {
+    const vault = newVault();
+    await go(vault, "init-repo", { branch: "main" });
+    identify(vault);
+    run(vault, "add", "mine.md");
+    run(vault, "commit", "-q", "-m", "only here");
+    const before = run(vault, "rev-parse", "HEAD").trim();
+    const refused = await go(vault, "clone-into-vault", { url: fileUrl(remote) });
+    expect(refused.error?.code).toBe("REPO_EXISTS");
+    const failed = await go(vault, "clone-into-vault", { url: fileUrl(join(root, "nowhere.git")), replaceExisting: true });
+    expect(failed.error?.code).toBe("GIT_FAILED");
+    expect(run(vault, "rev-parse", "HEAD").trim()).toBe(before);
+    expect(readdirSync(join(vault, ...RUNTIME.split("/"))).filter((f) => f.startsWith("previous-git"))).toEqual([]);
+  });
+
+  it("replacing a repository moves the old one aside, with a note of what it held", async () => {
+    const vault = newVault();
+    await go(vault, "init-repo", { branch: "main" });
+    identify(vault);
+    run(vault, "add", "mine.md");
+    run(vault, "commit", "-q", "-m", "only here");
+    const old = run(vault, "rev-parse", "HEAD").trim();
+    // A file identical on both sides is no decision for anybody.
+    writeFileSync(join(vault, "Notes-same.md"), "x\n");
+    mkdirSync(join(vault, "Notes"), { recursive: true });
+    writeFileSync(join(vault, "Notes", "theirs.md"), "from the remote\n");
+    const res = await go(vault, "clone-into-vault", { url: fileUrl(remote), replaceExisting: true });
+    expect(res.ok).toBe(true);
+    expect(res.data!["collisions"]).toBe("mine.md");
+    expect(run(vault, "rev-parse", "HEAD").trim()).toBe(remoteMain);
+    const name = res.data!["previousGit"]!;
+    expect(name).toMatch(/^previous-git-\d{8}T\d{6}Z$/);
+    const aside = join(vault, ...RUNTIME.split("/"), name);
+    expect(execFileSync("git", ["--git-dir", aside, "rev-parse", "main"], { encoding: "utf8" }).trim()).toBe(old);
+    const manifest = JSON.parse(readFileSync(`${aside}.json`, "utf8")) as Record<string, unknown>;
+    expect(manifest).toMatchObject({ dir: name, commits: 1, branch: "main" });
+    expect(String(manifest["lastCommit"])).toContain("only here");
+    expect(readFileSync(join(vault, "mine.md"), "utf8")).toBe("written here\n");
+  });
+
+  it("an unfinished download is neither used nor wiped until the user says which", async () => {
+    const vault = newVault();
+    const tmpRepo = join(vault, ...RUNTIME.split("/"), "clone-tmp", "repo");
+    mkdirSync(tmpRepo, { recursive: true });
+    run(tmpRepo, "init", "-q", "-b", "main");
+    run(tmpRepo, "remote", "add", "origin", fileUrl(remote));
+    const asked = await go(vault, "clone-into-vault", { url: fileUrl(remote) });
+    expect(asked.error?.code).toBe("CLONE_UNFINISHED");
+    expect(existsSync(tmpRepo)).toBe(true);
+    expect(existsSync(join(vault, ".git"))).toBe(false);
+    const resumed = await go(vault, "clone-into-vault", { url: fileUrl(remote), resume: true });
+    expect(resumed.ok).toBe(true);
+    expect(run(vault, "rev-parse", "HEAD").trim()).toBe(remoteMain);
+    expect(run(vault, "rev-parse", "--abbrev-ref", "@{upstream}").trim()).toBe("origin/main");
+  });
+
+  it("an empty remote gives a repository with nothing in it yet", async () => {
+    const vault = newVault();
+    const res = await go(vault, "clone-into-vault", { url: fileUrl(emptyRemote) });
+    expect(res.data).toMatchObject({ cloned: "true", empty: "true" });
+    expect(readFileSync(join(vault, "mine.md"), "utf8")).toBe("written here\n");
+  });
+});
+
+describe.skipIf(!haveGit)("a vault that is one folder of a larger repository", { timeout: 60_000 }, () => {
+  const root = mkdtempSync(join(tmpdir(), "ngb-direct-outside-"));
+  const repo = join(root, "repo");
+  const g = (...args: string[]): string =>
+    execFileSync("git", ["-c", "user.name=T", "-c", "user.email=t@example.com", ...args], { cwd: repo, encoding: "utf8" });
+  const d = (vaultInRepo: string): DirectDeps => deps({ exec: realExec, repoDir: repo, vaultInRepo });
+  const file = (...parts: string[]): string => join(repo, ...parts);
+
+  for (const dir of ["docs", "src", "tools"]) mkdirSync(file(dir), { recursive: true });
+  g("init", "-q", "-b", "main");
+  writeFileSync(file("docs", "note.md"), "n\n");
+  writeFileSync(file("src", "main.c"), "c\n");
+  writeFileSync(file("tools", "run.sh"), "s\n");
+  writeFileSync(file("README.md"), "r\n");
+  g("add", ".");
+  g("commit", "-q", "-m", "first");
+  mkdirSync(file("build"));
+  writeFileSync(file("build", "out.bin"), "b\n");
+  writeFileSync(file("scratch.txt"), "s\n");
+
+  afterAll(() => rmSync(root, { recursive: true, force: true }));
+
+  it("refuses when the vault is the repository itself", async () => {
+    expect((await runDirect(req("hide-outside-vault"), d(""))).error?.code).toBe("BAD_REQUEST");
+  });
+
+  it("refuses while a folder it would hide holds staged work, and hides nothing", async () => {
+    writeFileSync(file("src", "new.c"), "n\n");
+    g("add", "src/new.c");
+    const res = await runDirect(req("hide-outside-vault"), d("docs"));
+    expect(res.error?.stdout).toBe("src");
+    expect(existsSync(file("tools", "run.sh"))).toBe(true);
+    g("reset", "-q");
+    rmSync(file("src", "new.c"));
+  });
+
+  it("hides the tracked folders, excludes the untracked entries and leaves the vault and top-level files", async () => {
+    const res = await runDirect(req("hide-outside-vault"), d("docs"));
+    expect(res.ok).toBe(true);
+    expect(res.data!["hiddenOutside"]!.split("\n").sort()).toEqual(["src", "tools"]);
+    expect(res.data!["excludedOutside"]!.split("\n").sort()).toEqual(["build", "scratch.txt"]);
+    expect(res.data).toMatchObject({ vaultTopFolder: "docs", sparseList: "/*\n!/src\n!/tools" });
+    expect(existsSync(file("src", "main.c"))).toBe(false);
+    expect(existsSync(file("docs", "note.md"))).toBe(true);
+    expect(existsSync(file("README.md"))).toBe(true);
+    // Untracked entries are left on disk; they only stop showing as changes.
+    expect(existsSync(file("build", "out.bin"))).toBe(true);
+    expect(parseStatusPorcelainV2(res.data!["branchInfo"]!).untracked).toEqual([]);
+    expect(res.data!["excludeList"]!.split("\n")).toEqual(expect.arrayContaining(["/build/", "/scratch.txt"]));
+    // A second time finds nothing left to do and says so.
+    const again = await runDirect(req("hide-outside-vault"), d("docs"));
+    expect(again.data).toMatchObject({ hiddenOutside: "", excludedOutside: "" });
+  });
+});
+
+describe.skipIf(!haveGit)("how much the repository holds on this computer", { timeout: 120_000 }, () => {
+  const root = mkdtempSync(join(tmpdir(), "ngb-direct-footprint-"));
+  const remote = join(root, "remote.git");
+  const seed = join(root, "seed");
+  const here = join(root, "here");
+  const run = (cwd: string, ...args: string[]): string =>
+    execFileSync("git", ["-c", "user.name=T", "-c", "user.email=t@example.com", "-c", "core.autocrlf=false", ...args], {
+      cwd,
+      encoding: "utf8",
+    });
+  const fileUrl = (dir: string): string => "file:///" + dir.replace(/\\/g, "/").replace(/^\//, "");
+  const go = (action: string, args: Record<string, unknown> = {}) =>
+    runDirect(req(action, args), deps({ exec: realExec, repoDir: here, vaultDir: here }));
+  const commitCount = (): number => Number(run(here, "rev-list", "--count", "HEAD").trim());
+  const packFolder = join(here, ".git", "objects", "pack");
+
+  // A remote with five commits, reached through file:// so that depth and
+  // filters are served the way a real server serves them.
+  mkdirSync(remote);
+  run(remote, "init", "-q", "--bare", "-b", "main");
+  run(remote, "config", "uploadpack.allowFilter", "true");
+  run(remote, "config", "uploadpack.allowAnySHA1InWant", "true");
+  run(root, "clone", "-q", remote, "seed");
+  for (let i = 1; i <= 5; i++) {
+    writeFileSync(join(seed, `note${i}.md`), `content of note ${i}\n`.repeat(50));
+    // One file rewritten in every commit: its older versions are the content
+    // a partial clone can drop. What is checked out is always kept.
+    writeFileSync(join(seed, "changing.md"), `version ${i}\n`.repeat(50));
+    run(seed, "add", ".");
+    run(seed, "commit", "-q", "-m", `commit ${i}`);
+  }
+  run(seed, "push", "-q", "-u", "origin", "main");
+  run(root, "clone", "-q", fileUrl(remote), "here");
+  run(here, "config", "user.name", "T");
+  run(here, "config", "user.email", "t@example.com");
+
+  afterAll(() => rmSync(root, { recursive: true, force: true }));
+
+  it("reports what the object store holds, pack files and leftovers included", async () => {
+    writeFileSync(join(packFolder, "tmp_pack_ABC123"), "x".repeat(4096));
+    const res = await go("maintenance-scan");
+    expect(res.ok).toBe(true);
+    expect(res.data!["countObjects"]).toMatch(/^count: \d+/m);
+    expect(res.data!["countObjects"]).toContain("garbage: 1");
+    expect(res.data!["packFiles"]!.split("\n")).toContain("4096\ttmp_pack_ABC123");
+    expect(res.data!["packFiles"]).toMatch(/\d+\tpack-[0-9a-f]+\.pack/);
+    expect(Number(res.data!["blobDiskKb"])).toBeGreaterThanOrEqual(0);
+  });
+
+  it("prune removes the leftover of an interrupted download and no real pack", async () => {
+    const packsBefore = readdirSync(packFolder).filter((f) => f.endsWith(".pack"));
+    const res = await go("maintenance-prune", { expire: "now" });
+    expect(res.data!["removedTmp"]).toBe("4096\ttmp_pack_ABC123");
+    expect(existsSync(join(packFolder, "tmp_pack_ABC123"))).toBe(false);
+    expect(readdirSync(packFolder).filter((f) => f.endsWith(".pack"))).toEqual(packsBefore);
+    expect(res.data!["countObjects"]).toContain("garbage: 0");
+    expect((await go("maintenance-prune", { expire: "yesterday" })).error?.code).toBe("BAD_REQUEST");
+  });
+
+  it("repack leaves one pack and a repository git still calls sound", async () => {
+    writeFileSync(join(here, "local.md"), "l\n");
+    run(here, "add", ".");
+    run(here, "commit", "-q", "-m", "local");
+    run(here, "push", "-q");
+    const res = await go("maintenance-repack");
+    expect(res.data).toMatchObject({ repackFilter: "none" });
+    expect(readdirSync(packFolder).filter((f) => f.endsWith(".pack"))).toHaveLength(1);
+    expect(() => run(here, "fsck", "--no-dangling")).not.toThrow();
+    expect(commitCount()).toBe(6);
+  });
+
+  it("shallow keeps the newest commits here and leaves the remote whole; unshallow brings the rest back", async () => {
+    expect((await go("repo-shallow", { depth: "0" })).error?.code).toBe("BAD_REQUEST");
+    expect((await go("repo-shallow", { depth: "2; rm" })).error?.code).toBe("BAD_REQUEST");
+    const res = await go("repo-shallow", { depth: 2 });
+    expect(res.ok).toBe(true);
+    expect(res.data).toMatchObject({ shallowDepth: "2", shallow: "true" });
+    expect(commitCount()).toBe(2);
+    expect(Number(run(remote, "rev-list", "--count", "main").trim())).toBe(6);
+    const back = await go("repo-unshallow");
+    expect(back.data).toMatchObject({ shallow: "false" });
+    expect(commitCount()).toBe(6);
+  });
+
+  it("partial clone is switched on and off, and the repository stays whole both ways", async () => {
+    const res = await go("repo-partial-enable");
+    expect(res.ok).toBe(true);
+    expect(res.data).toMatchObject({ partialFilter: "blob:none" });
+    // "Shed" is claimed only when the packs really got smaller.
+    const packed = (): number => Number(/^size-pack: (\d+)/m.exec(run(here, "count-objects", "-v"))?.[1]);
+    const missingNow = run(here, "rev-list", "--objects", "--missing=print", "--all").includes("\n?");
+    expect(res.data!["partialShed"]).toBe(String(missingNow));
+    expect(packed()).toBeGreaterThan(0);
+    expect(run(here, "config", "--get", "extensions.partialClone").trim()).toBe("origin");
+    // The files on disk are untouched.
+    expect(readFileSync(join(here, "note1.md"), "utf8")).toContain("content of note 1");
+    // With git 2.45 the repack moves the filtered content into a pack of its
+    // own and deletes none of it, so nothing is missing yet. What this test
+    // holds is that every old version can still be read, whichever git ran.
+    expect(run(here, "cat-file", "-p", "HEAD~3:changing.md")).toContain("version 3");
+
+    const missing = (): number =>
+      run(here, "rev-list", "--objects", "--missing=print", "--all")
+        .split("\n")
+        .filter((l) => l.startsWith("?")).length;
+    const off = await go("repo-partial-disable");
+    expect(off.ok).toBe(true);
+    expect(off.data).toMatchObject({ partialFilter: "" });
+    expect(missing()).toBe(0);
+    expect(readdirSync(packFolder).filter((f) => f.endsWith(".promisor"))).toEqual([]);
+    expect(() => run(here, "fsck", "--no-dangling")).not.toThrow();
+  });
+
+  it("partial clone keeps content that only this computer has", async () => {
+    writeFileSync(join(here, "unpushed.md"), "only here\n");
+    run(here, "add", ".");
+    run(here, "commit", "-q", "-m", "not pushed");
+    const res = await go("repo-partial-enable");
+    expect(res.data).toMatchObject({ partialShed: "false" });
+    expect((await go("maintenance-repack")).data!["repackFilter"]).toBe("kept (unpushed commits: 1)");
+    expect(run(here, "cat-file", "-p", "HEAD:unpushed.md")).toBe("only here\n");
+    await go("repo-partial-disable");
+  });
+
+  it("partial clone is refused where there is no remote to promise the content", async () => {
+    const lonely = join(root, "lonely");
+    mkdirSync(lonely);
+    run(lonely, "init", "-q", "-b", "main");
+    const res = await runDirect(req("repo-partial-enable"), deps({ exec: realExec, repoDir: lonely, vaultDir: lonely }));
+    expect(res.error?.code).toBe("BAD_REQUEST");
+  });
+});
+
+describe.skipIf(!haveGit)("repair: what is wrong, and the steps that put it right", { timeout: 120_000 }, () => {
+  const root = mkdtempSync(join(tmpdir(), "ngb-direct-repair-"));
+  const remote = join(root, "remote.git");
+  const here = join(root, "here");
+  const RUNTIME = join(here, ".obsidian", "plugins", "native-git-bridge", "runtime");
+  const run = (cwd: string, ...args: string[]): string =>
+    execFileSync("git", ["-c", "user.name=T", "-c", "user.email=t@example.com", "-c", "core.autocrlf=false", ...args], {
+      cwd,
+      encoding: "utf8",
+    });
+  const fileUrl = (dir: string): string => "file:///" + dir.replace(/\\/g, "/").replace(/^\//, "");
+  const d = (over: Partial<DirectDeps> = {}): DirectDeps =>
+    deps({ exec: realExec, repoDir: here, vaultDir: here, runtimeDir: RUNTIME, ...over });
+  const go = (action: string, args: Record<string, unknown> = {}, over: Partial<DirectDeps> = {}) =>
+    runDirect(req(action, args), d(over));
+  const objectFile = (oid: string): string => join(here, ".git", "objects", oid.slice(0, 2), oid.slice(2));
+
+  mkdirSync(remote);
+  run(remote, "init", "-q", "--bare", "-b", "main");
+  run(remote, "config", "uploadpack.allowFilter", "true");
+  run(remote, "config", "uploadpack.allowAnySHA1InWant", "true");
+  run(root, "clone", "-q", fileUrl(remote), "here");
+  run(here, "config", "user.name", "T");
+  run(here, "config", "user.email", "t@example.com");
+  run(here, "config", "core.autocrlf", "false");
+  run(here, "config", "gc.auto", "0");
+  writeFileSync(join(here, "a.md"), "first version of a\n");
+  writeFileSync(join(here, "b.md"), "b\n");
+  run(here, "add", ".");
+  run(here, "commit", "-q", "-m", "first");
+  writeFileSync(join(here, "a.md"), "second version of a\n");
+  run(here, "commit", "-q", "-am", "second");
+  run(here, "push", "-q", "-u", "origin", "main");
+  // The first version of a.md: in history, not checked out. Kept as a loose object.
+  const oldBlob = run(here, "rev-parse", "HEAD~1:a.md").trim();
+
+  afterAll(() => rmSync(root, { recursive: true, force: true }));
+
+  it("a sound repository has nothing to repair", async () => {
+    const scan = await go("repair-scan");
+    expect(scan.ok).toBe(true);
+    expect(scan.data).toMatchObject({ removedCount: "0", fsckMissing: "", fsckRemaining: "", hasUpstream: "true", aheadCount: "0" });
+    const triage = await go("repair-triage");
+    expect(triage.data).toMatchObject({ lockExists: "false", lockAgeSeconds: "", previousGitDirs: "" });
+  });
+
+  it("an object emptied by an interrupted write is removed, named as missing, and fetched back", async () => {
+    expect(existsSync(objectFile(oldBlob))).toBe(true);
+    // What a git stopped mid-write leaves: the file, with nothing in it.
+    rmSync(objectFile(oldBlob), { force: true });
+    writeFileSync(objectFile(oldBlob), "");
+
+    const scan = await go("repair-scan");
+    expect(scan.data).toMatchObject({ removedCount: "1", removedObjects: `${oldBlob.slice(0, 2)}/${oldBlob.slice(2)}` });
+    expect(existsSync(objectFile(oldBlob))).toBe(false);
+    expect(scan.data!["fsckMissing"]).toContain(oldBlob);
+
+    expect((await go("repair-fetch-missing", { oids: [] })).error?.code).toBe("BAD_REQUEST");
+    expect((await go("repair-fetch-missing", { oids: ["not-an-id"] })).error?.code).toBe("BAD_REQUEST");
+    const fetched = await go("repair-fetch-missing", { oids: [oldBlob] });
+    expect(fetched.ok).toBe(true);
+    expect(fetched.data).toMatchObject({ recoveredCount: "1", recoveredBy: "targeted", fsckMissing: "" });
+    expect(run(here, "cat-file", "-p", oldBlob)).toBe("first version of a\n");
+    // The repository is not left a partial clone, and no marker file stays behind.
+    expect(run(here, "config", "--get", "core.repositoryformatversion").trim()).toBe("0");
+    expect(() => run(here, "config", "--get", "extensions.partialclone")).toThrow();
+    expect(readdirSync(join(here, ".git", "objects", "pack")).filter((f) => f.endsWith(".promisor"))).toEqual([]);
+  });
+
+  it("an object the remote never had is reported as still missing, not as repaired", async () => {
+    const res = await go("repair-fetch-missing", { oids: ["0123456789abcdef0123456789abcdef01234567"] });
+    expect(res.ok).toBe(true);
+    expect(res.data).toMatchObject({ recoveredCount: "0" });
+    expect(res.data!["recoveredBy"]).toBeUndefined();
+  });
+
+  it("the whole history can be downloaded again, and nothing local is lost by it", async () => {
+    rmSync(objectFile(oldBlob), { force: true });
+    writeFileSync(join(here, "only-here.md"), "local\n");
+    const res = await go("repair-refetch");
+    expect(res.ok).toBe(true);
+    expect(res.data).toMatchObject({ recoveredBy: "refetch", fsckMissing: "" });
+    expect(run(here, "cat-file", "-p", oldBlob)).toBe("first version of a\n");
+    expect(readFileSync(join(here, "only-here.md"), "utf8")).toBe("local\n");
+    rmSync(join(here, "only-here.md"));
+  });
+
+  it("a lock left by a stopped git is seen with its age, and removed", async () => {
+    const lock = join(here, ".git", "index.lock");
+    writeFileSync(lock, "");
+    const later = (): Date => new Date(Date.now() + 90_000);
+    const triage = await go("repair-triage", {}, { now: later });
+    expect(triage.data).toMatchObject({ lockExists: "true" });
+    expect(Number(triage.data!["lockAgeSeconds"])).toBeGreaterThanOrEqual(89);
+    // While it is there, git refuses to stage anything.
+    writeFileSync(join(here, "b.md"), "b changed\n");
+    expect((await go("stage-file", { path: "b.md" })).ok).toBe(false);
+    const res = await go("repair-stale-lock");
+    expect(res.data).toMatchObject({ lockExisted: "true", lockRemoved: "true" });
+    expect(existsSync(lock)).toBe(false);
+    expect((await go("stage-file", { path: "b.md" })).ok).toBe(true);
+    expect((await go("repair-stale-lock")).data).toMatchObject({ lockExisted: "false", lockRemoved: "false" });
+    run(here, "reset", "-q", "--hard");
+  });
+
+  it("reports a running git only when there is a lock to judge", async () => {
+    let asked = 0;
+    const gitProcesses = async (): Promise<string[]> => {
+      asked++;
+      return ["4120 git commit 02:00", "5300 git pull 00:10"];
+    };
+    const quiet = await go("repair-triage", {}, { gitProcesses });
+    expect(quiet.data).toMatchObject({ lockExists: "false", liveGit: "false", liveProcesses: "" });
+    expect(asked).toBe(0);
+    const lock = join(here, ".git", "index.lock");
+    writeFileSync(lock, "");
+    const locked = await go("repair-triage", {}, { gitProcesses });
+    expect(locked.data).toMatchObject({ lockExists: "true", liveGit: "true", liveProcesses: "4120 git commit 02:00\n5300 git pull 00:10" });
+    const alone = await go("repair-triage", {}, { gitProcesses: async () => [] });
+    expect(alone.data).toMatchObject({ lockExists: "true", liveGit: "false", liveProcesses: "" });
+    rmSync(lock);
+  });
+
+  it("names the repositories an earlier re-clone put aside", async () => {
+    mkdirSync(RUNTIME, { recursive: true });
+    writeFileSync(join(RUNTIME, "previous-git-20261211T101500Z.json"), "{}");
+    writeFileSync(join(RUNTIME, "something-else.json"), "{}");
+    const triage = await go("repair-triage");
+    expect(triage.data!["previousGitDirs"]).toBe("previous-git-20261211T101500Z");
+  });
+
+  it("rebuilds a sparse definition that hides everything, keeping the exclusions and the old file", async () => {
+    mkdirSync(join(here, "Big"));
+    writeFileSync(join(here, "Big", "x.md"), "x\n");
+    run(here, "add", "Big");
+    run(here, "commit", "-q", "-m", "big");
+    expect((await go("repair-sparse-definition")).data).toMatchObject({ sparseRepaired: "false" });
+    // git's own default set plus one exclusion: nothing below the top level is checked out.
+    run(here, "sparse-checkout", "set", "--no-cone", "/*", "!/*/", "!/Big");
+    const res = await go("repair-sparse-definition");
+    expect(res.ok).toBe(true);
+    expect(res.data).toMatchObject({ sparseRepaired: "true", sparseList: "/*\n!/Big" });
+    const sparse = join(here, ".git", "info", "sparse-checkout");
+    expect(readFileSync(`${sparse}.ngb-prev`, "utf8")).toContain("!/*/");
+    expect(existsSync(join(here, "Big", "x.md"))).toBe(false);
+    expect(existsSync(join(here, "a.md"))).toBe(true);
+  });
+
+  it("refuses to rebuild a definition somebody wrote by hand", async () => {
+    run(here, "sparse-checkout", "set", "--no-cone", "!/*", "/Notes/");
+    const res = await go("repair-sparse-definition");
+    expect(res.error?.message).toContain("patterns this plugin did not write");
+    expect(res.error?.stdout).toBe("!/*\n/Notes/");
+    expect(readFileSync(join(here, ".git", "info", "sparse-checkout"), "utf8")).toBe("!/*\n/Notes/\n");
+    run(here, "sparse-checkout", "disable");
+  });
+});
+
+describe("lockingGitCommand", () => {
+  it("names the index-writing command, past git's own options", () => {
+    expect(lockingGitCommand("git commit -m x")).toBe("commit");
+    expect(lockingGitCommand('"C:\\Program Files\\Git\\cmd\\git.exe" -c a=b -C "C:\\my vault" --no-optional-locks status')).toBe("status");
+    expect(lockingGitCommand("/usr/bin/git --git-dir /x/.git --work-tree /x add -A")).toBe("add");
+  });
+
+  it("is null for everything that cannot be holding index.lock", () => {
+    for (const c of [
+      "git cat-file --batch",
+      "git fetch --prune",
+      "git fsmonitor--daemon run",
+      '"C:\\Program Files\\Git\\bin\\git.exe" --exec-path -c "a long text that mentions commit and add"',
+      "Fork.exe commit",
+      "git-remote-https origin url",
+      "git",
+      "",
+    ]) {
+      expect(lockingGitCommand(c)).toBeNull();
+    }
   });
 });

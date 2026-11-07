@@ -871,10 +871,6 @@ export default class NativeGitBridgePlugin extends Plugin {
 
   /** Turn the shared menu description into real Obsidian menu items. */
   private addMenuEntries(menu: Menu, scope: MenuScope): void {
-    // A desktop offers only what its backend serves. Hiding a folder with
-    // the sparse rules is a runner action it does not have yet, and an entry
-    // that can only answer "not available" is worse than no entry.
-    const desktop = this.bridgeKind === "direct";
     const single = scope.kind === "file";
     const path = scope.kind === "group" ? "" : scope.path;
     // Bulk targets exist only for the working-tree scopes; an at-commit menu
@@ -885,7 +881,7 @@ export default class NativeGitBridgePlugin extends Plugin {
         : [path];
     const entries = buildMenuEntries(scope, {
       menuGitignore: this.deviceSettings.menuGitignore,
-      menuSparse: !desktop && this.deviceSettings.menuSparse,
+      menuSparse: this.deviceSettings.menuSparse,
       menuExclude: this.deviceSettings.menuExclude,
       ignored: single && this.isGitignored(path),
       sparseExcluded: single && this.isSparseExcluded(path),
@@ -2362,6 +2358,8 @@ export default class NativeGitBridgePlugin extends Plugin {
    * the setup window's buttons into Create / Clone.
    */
   async vaultHasRepository(): Promise<boolean> {
+    // A desktop asks git, which also finds a repository above the vault.
+    if (this.bridgeKind === "direct" && this.desktop !== null) return (await this.desktop.discover()).repoDir !== "";
     const gitDir = this.vaultPathOf(".git");
     if (gitDir === null) return !this.repoMissingReported;
     try {
@@ -2427,8 +2425,15 @@ export default class NativeGitBridgePlugin extends Plugin {
    * action each, decided from what this vault actually is right now.
    */
   async cmdSetupRepository(): Promise<void> {
+    // A desktop has no pairing and no wizard for it: the window with the
+    // routes on it is the whole of setting up.
+    if (this.bridgeKind === "direct") {
+      if (!(await this.setupPrecondition())) return;
+      await this.cmdSetupRepositoryAdvanced();
+      return;
+    }
     if (!Platform.isAndroidApp) {
-      new Notice("Native Git Bridge works on Android only (it delegates git to Termux).");
+      new Notice("Native Git Bridge works on Android, and on macOS and Windows where git is installed.");
       return;
     }
     // Nothing here yet: the wizard. A repository that exists is managed
@@ -2445,7 +2450,8 @@ export default class NativeGitBridgePlugin extends Plugin {
   async cmdSetupRepositoryAdvanced(): Promise<void> {
     const s = this.deviceSettings;
     const hasRepo = await this.vaultHasRepository();
-    const paired = s.authToken !== "";
+    const desktop = this.bridgeKind === "direct";
+    const paired = desktop || s.authToken !== "";
     const lines: string[] = [];
     const actions: ResultModalAction[] = [];
 
@@ -2457,7 +2463,7 @@ export default class NativeGitBridgePlugin extends Plugin {
     const subject = place === "this vault" ? "This vault" : `The repository folder ${this.rootOffset.kind === "repo-in-vault" ? this.rootOffset.offset : ""}/`;
     lines.push(
       hasRepo ? `${subject} is a git repository.` : `${subject} is NOT a git repository yet.`,
-      `Paired with Termux: ${paired ? `yes (${s.profileId || "profile unknown"})` : "no"}`,
+      ...(desktop ? [] : [`Paired with Termux: ${paired ? `yes (${s.profileId || "profile unknown"})` : "no"}`]),
       ...(layout ? [layout] : []),
       ""
     );
@@ -2481,7 +2487,9 @@ export default class NativeGitBridgePlugin extends Plugin {
         `• Start fresh — create an empty repository in ${place} and, if you want, commit what ${place === "this vault" ? "the vault" : "that folder"} already contains. You can add a remote afterwards.`,
         `• Clone an existing one — ${place === "this vault" ? "the vault" : "the folder"} keeps the files it already has; anything that exists on both sides is reported and you decide, nothing is overwritten silently.`,
         "",
-        "Credentials never come through the plugin. Set them up once in Termux (a credential helper, an SSH key, or `gh auth login`) — see docs/setup.md."
+        desktop
+          ? "Credentials never come through the plugin. It uses a login this computer already has: Git Credential Manager, the keychain, an SSH key, or `gh auth login`."
+          : "Credentials never come through the plugin. Set them up once in Termux (a credential helper, an SSH key, or `gh auth login`) — see docs/setup.md."
       );
       actions.push(
         { label: "Create a repository here", cta: true, keepOpen: true, onClick: () => this.promptInitRepo() },
@@ -2517,8 +2525,15 @@ export default class NativeGitBridgePlugin extends Plugin {
    * a runner, and the guided setup is the only place that can fix that.
    */
   private async setupPrecondition(): Promise<boolean> {
+    if (this.bridgeKind === "direct") {
+      if (!this.deviceSettings.enabledOnThisDevice) {
+        new Notice("Native Git Bridge is switched off on this computer. Switch it on in the plugin's settings first.");
+        return false;
+      }
+      return true;
+    }
     if (!Platform.isAndroidApp) {
-      new Notice("Native Git Bridge works on Android only (it delegates git to Termux).");
+      new Notice("Native Git Bridge works on Android, and on macOS and Windows where git is installed.");
       return false;
     }
     if (this.deviceSettings.authToken === "") {
@@ -2865,7 +2880,9 @@ export default class NativeGitBridgePlugin extends Plugin {
       replaceExisting,
       credsConfigured: this.lastStatus?.credsConfigured ?? null,
     });
-    if (route === "termux") return this.runCloneViaTermux(args);
+    // A desktop has no second route: git there uses the computer's own login
+    // and opens its own sign-in window when it has none.
+    if (route === "termux" && this.bridgeKind !== "direct") return this.runCloneViaTermux(args);
     await this.sendClone(args);
   }
 
@@ -2875,7 +2892,7 @@ export default class NativeGitBridgePlugin extends Plugin {
     if (!result) return;
     if (!result.ok) {
       if (result.error?.code === "CLONE_UNFINISHED") return this.offerCloneResume(args, result);
-      if (needsTermuxCredentials(result.error?.stderr, result.error?.stdout)) {
+      if (this.bridgeKind !== "direct" && needsTermuxCredentials(result.error?.stderr, result.error?.stdout)) {
         return this.offerCloneViaTermux(args, result);
       }
       return this.renderMutationError("Native Git: clone failed", result);
@@ -3487,6 +3504,23 @@ export default class NativeGitBridgePlugin extends Plugin {
           action,
           `Request ${req.id} timed out after ${req.timeoutSeconds}s (cancel flag written to prevent late execution).`
         );
+        if (this.bridgeKind === "direct") {
+          // There is no Termux and no companion to suspect on a desktop: git
+          // was started and did not finish in time, and the process is ended
+          // with the wait. Almost always that is the remote not answering.
+          new ResultModal(
+            this.app,
+            `Native Git: ${action} did not finish`,
+            [
+              `git did not finish within ${req.timeoutSeconds} seconds and was stopped.`,
+              "Nothing is left running. With a command that talks to the remote this usually means the remote did not answer: no connection, or a server that accepted the connection and then went quiet.",
+              "Refresh the panel to see what state the repository is in, then try again. The time allowed is under Advanced in the settings.",
+            ],
+            { isError: true }
+          ).open();
+          this.lastVerdict = `${action} timed out after ${req.timeoutSeconds}s`;
+          return null;
+        }
         // Diagnose locally right away: a Termux round trip would time out too.
         await this.cmdSelfCheck(true);
         // A timeout usually means the trigger never reached the runner
@@ -4707,14 +4741,38 @@ export default class NativeGitBridgePlugin extends Plugin {
     return this.excludeLines;
   }
 
-  /** The two ignore lists as one comparable value. */
+  /**
+   * Everything the rule pages of the settings tab are built from, as one
+   * comparable value: the two ignore lists, whether sparse checkout is on,
+   * and the paths it hides.
+   */
   private ruleListsStamp(): string {
-    return JSON.stringify([this.gitignoreLines, this.excludeLines]);
+    return JSON.stringify([
+      this.gitignoreLines,
+      this.excludeLines,
+      this.lastStatus?.sparse?.enabled ?? null,
+      this.deviceSettings.derivedProtectedPaths,
+    ]);
   }
+
+  /**
+   * Rebuild affected settings when values change while the desktop window is
+   * open.
+   */
+  private refreshRulePagesIfChanged(before: string): void {
+    // A status changes several of these at once and reports once, at its end.
+    if (this.absorbingStatus) return;
+    if (this.ruleListsStamp() !== before) this.settingTab?.update();
+  }
+
+  /** True while one status is being taken in, so its parts do not each redraw the settings. */
+  private absorbingStatus = false;
 
   private absorbExcludeList(raw: string | undefined): void {
     if (raw === undefined) return;
+    const before = this.ruleListsStamp();
     this.excludeLines = parseIgnoreEntries(raw);
+    this.refreshRulePagesIfChanged(before);
   }
 
   isExcluded(path: string): boolean {
@@ -4772,7 +4830,8 @@ export default class NativeGitBridgePlugin extends Plugin {
 
   private absorbGitignoreList(raw: string | undefined): void {
     if (typeof raw !== "string") return;
-    this.gitignoreLines = raw.split(/\r?\n/);
+    // Without a byte-order mark: an older runner sends the file as it is.
+    this.gitignoreLines = raw.replace(/^\uFEFF/, "").split(/\r?\n/);
   }
 
   isGitignored(path: string): boolean {
@@ -5285,6 +5344,18 @@ export default class NativeGitBridgePlugin extends Plugin {
   /** Parse the status fields every mutating action returns and refresh UI. */
   private absorbStatusData(d: Record<string, string>): void {
     if (typeof d.remoteUrl === "string") this.lastRemoteUrl = d.remoteUrl;
+    // A desktop names the folders it left out of the index because each is a
+    // repository of its own. Said once, when it happens: the folder leaves
+    // the panel for good, and a change nobody explained reads as a loss.
+    if (typeof d.nestedExcluded === "string" && d.nestedExcluded !== "") {
+      const folders = d.nestedExcluded.split("\n");
+      this.log.add("info", "exclude-add", `Nested repositories excluded on this device: ${folders.join(", ")}`);
+      this.notify(
+        folders.length === 1
+          ? `'${folders[0]}' is a repository of its own and was left out of this one (added to .git/info/exclude).`
+          : `${folders.length} folders are repositories of their own and were left out of this one (added to .git/info/exclude).`
+      );
+    }
     // The two roots, before anything else in this function: every path below
     // is repository-relative and the conversion has to be current before one
     // of them reaches the adapter. Absent fields answer "the roots coincide",
@@ -5315,12 +5386,21 @@ export default class NativeGitBridgePlugin extends Plugin {
     // before it is asked — and a startup round trip to warm a cache would
     // cost the user ten seconds of Termux for nothing.
     const rulesBefore = this.ruleListsStamp();
+    this.absorbingStatus = true;
+    try {
+      this.absorbStatusParts(d);
+    } finally {
+      this.absorbingStatus = false;
+    }
+    this.refreshRulePagesIfChanged(rulesBefore);
+  }
+
+  private absorbStatusParts(d: Record<string, string>): void {
     this.absorbGitignoreList(d.gitignoreList);
     // Use the exclude file returned with status to avoid another Termux request.
     this.absorbExcludeList(d.excludeList);
     // Refresh ignore settings with the new rules so their count agrees with the
     // displayed list.
-    if (this.ruleListsStamp() !== rulesBefore) this.settingTab?.update();
     if (d.branchInfo) this.repoMissingReported = false;
     if (typeof d.rescueBranches === "string") this.offerRescueCleanup(d.rescueBranches);
     if (!d.branchInfo) return;
@@ -5536,11 +5616,9 @@ export default class NativeGitBridgePlugin extends Plugin {
     // other failures.
     const termux = this.bridgeKind === "companion";
     const corrupt = termux && looksLikeObjectCorruption(err?.stderr, err?.stdout);
-    // A stale index.lock announces itself the same way through any operation:
-    // "Unable to create … index.lock: File exists". The message alone leaves
-    // the user hunting a phantom git process, so every window carrying it
-    // also carries the way out.
-    const staleLock = termux && !corrupt && looksLikeStaleLock(err?.stderr, err?.stdout);
+    // Route lock errors from every action through the same check before offering
+    // removal.
+    const staleLock = !corrupt && looksLikeStaleLock(err?.stderr, err?.stdout);
     // A missing identity and a refused repository announce themselves the
     // same way — through whatever operation ran into them — and both used to
     // reach the user as a sentence containing a command to retype in Termux.
@@ -5574,9 +5652,9 @@ export default class NativeGitBridgePlugin extends Plugin {
     if (staleLock) {
       lines.push(
         "",
-        "A leftover lock file is blocking git: a process the system killed mid-write leaves " +
-          ".git/index.lock behind, and every operation fails on it until the file is removed. " +
-          "The button below stops Termux's processes (so nothing can be holding the lock) and deletes it."
+        "A lock file is blocking git: a process that was stopped mid-write leaves .git/index.lock " +
+          "behind, and every operation fails on it until the file is removed. The button below first " +
+          "checks how old the lock is and whether a git is still running, and asks before it removes anything."
       );
     }
     if (identity) {
@@ -5628,7 +5706,7 @@ export default class NativeGitBridgePlugin extends Plugin {
       return [{ label: "Repair the repository", cta: true, onClick: () => void this.cmdRepairObjects() }];
     }
     if (cause.staleLock) {
-      return [{ label: "Delete the stale lock…", cta: true, onClick: () => this.cmdRepairStaleLock() }];
+      return [{ label: "Check and remove the lock…", cta: true, onClick: () => this.cmdRepairStaleLock() }];
     }
     if (cause.identity) {
       return [{ label: "Set the git identity…", cta: true, keepOpen: true, onClick: () => this.cmdSetGitIdentity() }];
@@ -5682,16 +5760,40 @@ export default class NativeGitBridgePlugin extends Plugin {
       new Notice("No lock file is there — it may have been released already.");
       return;
     }
-    if (plan.kind === "corpse") {
+    const desktop = this.bridgeKind === "direct";
+    const age = describeLockAge(d.lockAgeSeconds);
+    const removeWithoutStopping = async (): Promise<void> => {
       const result = await this.runOperation("repair-stale-lock", { skipKill: true });
       if (!result) return;
       if (!result.ok) return this.renderMutationError("Native Git: unlock failed", result);
       this.absorbStatusData(result.data ?? {});
       new Notice(
         result.data?.lockRemoved === "true"
-          ? "Stale lock removed — nothing was holding it, so nothing was stopped. Run the operation again."
+          ? "Lock removed. Nothing was stopped. Run the operation again."
           : "No lock file was there — it may have been released already. Run the operation again."
       );
+    };
+    if (plan.kind === "corpse") {
+      // Nothing can be holding it, so removing it is safe; it is still the
+      // user's repository and the user's yes.
+      new ConfirmModal(
+        this.app,
+        {
+          title: "Remove the leftover git lock?",
+          body: [
+            `.git/index.lock was written ${age}.`,
+            desktop
+              ? "No git command that writes the index is running on this computer, so nothing is holding it: it was left by a git that was stopped mid-write."
+              : "Nothing else is running in Termux, so nothing is holding it: it was left by a git that Android stopped mid-write.",
+            "Removing it stops nothing and changes no file of yours. After that, run the operation again.",
+          ],
+          confirmLabel: "Remove the lock",
+          icon: "lock-open",
+        },
+        (ok) => {
+          if (ok) void removeWithoutStopping();
+        }
+      ).open();
       return;
     }
     if (plan.kind === "running") {
@@ -5705,16 +5807,47 @@ export default class NativeGitBridgePlugin extends Plugin {
         {
           isError: true,
           actions: [
-            {
-              label: "Stop Termux & delete anyway…",
-              onClick: () => this.confirmStaleLockKill(procs),
-            },
+            desktop
+              ? { label: "Remove the lock anyway…", onClick: () => this.confirmDesktopLockRemoval(procs, age, removeWithoutStopping) }
+              : {
+                  label: "Stop Termux & delete anyway…",
+                  onClick: () => this.confirmStaleLockKill(procs),
+                },
           ],
         }
       ).open();
       return;
     }
-    this.confirmStaleLockKill(procs);
+    // Something is alive and the lock is old: a session that exists and may
+    // have been forgotten. A desktop stops nothing, so it only asks.
+    if (desktop) return this.confirmDesktopLockRemoval(procs, age, removeWithoutStopping);
+    this.confirmStaleLockKill(procs, age);
+  }
+
+  /**
+   * A desktop never stops another program. When a git is still running, the
+   * window names it and leaves the decision with the user: close what
+   * started it, or remove the lock knowing a write may be under way.
+   */
+  private confirmDesktopLockRemoval(procs: string[], age: string, remove: () => Promise<void>): void {
+    new ConfirmModal(
+      this.app,
+      {
+        title: "A git process is still running",
+        body: [
+          `.git/index.lock was written ${age}, and a git command that writes the index is running on this computer (process, command, how long):`,
+          ...procs.slice(0, 8),
+          "It may be working in another repository, or it may be the one holding this lock. Close the Git client or terminal that started it and check again; that is the safe way.",
+          "Removing the lock while a git is writing here can leave the repository damaged. Nothing is stopped by this plugin.",
+        ],
+        confirmLabel: "Remove the lock anyway",
+        icon: "lock-open",
+        danger: true,
+      },
+      (ok) => {
+        if (ok) void remove();
+      }
+    ).open();
   }
 
   /**
@@ -5722,7 +5855,7 @@ export default class NativeGitBridgePlugin extends Plugin {
    * every Termux process — an open terminal session included — and the
    * window has to say so, every time.
    */
-  private confirmStaleLockKill(procs: string[]): void {
+  private confirmStaleLockKill(procs: string[], age = ""): void {
     new ConfirmModal(
       this.app,
       {
@@ -5730,8 +5863,9 @@ export default class NativeGitBridgePlugin extends Plugin {
         body: [
           ".git/index.lock guards the repository while one git process writes. A process Android killed leaves it behind, and every operation then fails with 'another git process seems to be running'.",
           "To make the removal safe, EVERY Termux process is stopped first — including a terminal session, if one is open — and the runner arrives in a fresh Termux started by the trigger. Only then is the lock file deleted.",
+          ...(age === "" ? [] : [`The lock was written ${age}.`]),
           procs.length > 0
-            ? `What stops now: ${procs.join(", ")}.`
+            ? `What is running in Termux and stops now (process, then how long it has run): ${procs.join(", ")}. A session that has sat there for hours is a forgotten one; one started a minute ago is somebody at work.`
             : "Do not run this while a download you started in Termux is still visibly working.",
         ],
         confirmLabel: "Stop Termux & delete the lock",
@@ -8751,9 +8885,14 @@ export default class NativeGitBridgePlugin extends Plugin {
     report.pluginSide["Plugin version"] = this.manifest.version;
     report.pluginSide["Platform"] = Platform.isAndroidApp ? "Android app" : Platform.isMobile ? "mobile" : "desktop";
     report.pluginSide["Enabled on this device"] = String(s.enabledOnThisDevice);
-    report.pluginSide["Termux integration"] = String(s.termuxIntegrationEnabled);
-    report.pluginSide["Pairing token set"] = s.authToken ? "yes" : "no";
-    report.pluginSide["Profile for this vault"] = s.profileId || "(none yet)";
+    // Pairing, the token and the profile are Termux's. A desktop has none of
+    // them, and a line saying "no token" there reads as a fault.
+    const viaTermux = this.bridgeKind !== "direct";
+    if (viaTermux) {
+      report.pluginSide["Termux integration"] = String(s.termuxIntegrationEnabled);
+      report.pluginSide["Pairing token set"] = s.authToken ? "yes" : "no";
+      report.pluginSide["Profile for this vault"] = s.profileId || "(none yet)";
+    }
     report.pluginSide["Repository root"] = describeRootOffset(this.rootOffset) || "the vault root";
     report.pluginSide["Protected paths (manual)"] = s.protectedPaths.join(", ") || "(none)";
     report.pluginSide["Protected paths (derived from sparse)"] =
@@ -8780,12 +8919,7 @@ export default class NativeGitBridgePlugin extends Plugin {
       if (!facts.git) report.problems.push("No git was found on this computer.");
     }
     if (this.store.isVolatile) report.problems.push("Device-local storage is unavailable; settings will not persist.");
-    if (!s.authToken) report.problems.push("No pairing token configured.");
-    if (this.effectiveProtectedPaths().length === 0)
-      report.problems.push(
-        "No protected sparse paths (neither manual nor derived from sparse exclusions). " +
-          "Fine for full checkouts; risky if this repo uses sparse checkout."
-      );
+    if (viaTermux && !s.authToken) report.problems.push("No pairing token configured.");
     if (Platform.isAndroidApp) {
       if (this.isObsidianGitActiveOnDevice()) {
         report.problems.push(
@@ -8796,23 +8930,50 @@ export default class NativeGitBridgePlugin extends Plugin {
     }
 
     // Runner-side diagnostics (skipped silently if bridge not configured).
-    if (s.enabledOnThisDevice && s.termuxIntegrationEnabled && s.authToken) {
+    if (s.enabledOnThisDevice && (viaTermux ? s.termuxIntegrationEnabled && s.authToken : true)) {
       const result = await this.runOperation("diagnostics");
       if (result?.ok && result.data) {
         report.runnerSide = {};
+        if (!viaTermux) report.runnerSideTitle = "Git on this computer";
         for (const [k, v] of Object.entries(result.data)) report.runnerSide[k] = v;
+        // A login written into the remote's address sits in a plain file
+        // inside the repository folder. Named here because nothing else
+        // would ever tell the user; the address itself is never shown.
+        if (/embedded/.test(result.data.authMethod ?? "")) {
+          report.problems.push(
+            "The remote's address has a password or a token in it, stored as plain text in .git/config. " +
+              "Set the address again without it and let a credential helper keep the login."
+          );
+        }
         const rv = Number(result.data.runnerVersion ?? result.runnerVersion ?? 1);
         if (!Number.isNaN(rv) && rv < RUNNER_MIN_VERSION) {
           report.problems.push(
             `Termux runner is version ${rv}, this plugin needs ${RUNNER_MIN_VERSION}. ${RUNNER_OUTDATED_HINT}`
           );
         }
-        if (result.data.sparseEnabled?.trim() !== "true") {
+        // On Android the vault is expected to be a sparse checkout; on a
+        // desktop a full checkout is the ordinary case and no problem.
+        if (viaTermux && result.data.sparseEnabled?.trim() !== "true") {
           report.problems.push("core.sparseCheckout is not 'true' in the repository.");
         }
       } else if (result && !result.ok) {
         report.problems.push(`Runner diagnostics failed: ${result.error?.message ?? "unknown error"}`);
       }
+    }
+
+    // Check protected paths only when sparse checkout can hide them. Prefer
+    // fresh Git state over cached status.
+    const sparseOn =
+      report.runnerSide !== undefined
+        ? report.runnerSide["sparseEnabled"]?.trim() === "true"
+        : (this.lastKnownSparse()?.enabled ?? null);
+    if (this.effectiveProtectedPaths().length === 0 && sparseOn !== false) {
+      report.problems.push(
+        sparseOn === true
+          ? "This repository uses sparse checkout and no path is protected (neither manual nor derived from the sparse exclusions). " +
+              "A hidden folder could be committed as a deletion."
+          : "No protected sparse paths, and whether this repository uses sparse checkout is not known yet. Run Status once."
+      );
     }
 
     new DiagnosticsModal(this.app, report).open();
@@ -8873,4 +9034,15 @@ function getLocalStorageBackend(): KeyValueBackend | null {
   } catch {
     return null;
   }
+}
+
+
+/** "40 seconds ago", "12 minutes ago", "3 hours ago"; an unknown age says so. */
+export function describeLockAge(seconds: string | undefined): string {
+  const n = seconds === undefined || seconds === "" ? NaN : Number(seconds);
+  if (!Number.isFinite(n) || n < 0) return "at a time that could not be read";
+  if (n < 90) return `${Math.round(n)} seconds ago`;
+  if (n < 5400) return `${Math.round(n / 60)} minutes ago`;
+  if (n < 172800) return `${Math.round(n / 3600)} hours ago`;
+  return `${Math.round(n / 86400)} days ago`;
 }

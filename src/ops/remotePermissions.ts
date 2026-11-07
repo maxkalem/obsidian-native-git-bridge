@@ -64,6 +64,11 @@ export function looksLikePushDenied(stderr?: string, stdout?: string): boolean {
     // Branch protection on any of them.
     /protected branch hook declined/i.test(s) ||
     /GH006: Protected branch update failed/i.test(s) ||
-    /remote: (error: )?(access denied|forbidden|write access to repository not granted)/i.test(s)
+    /remote: (error: )?(access denied|forbidden|write access to repository not granted)/i.test(s) ||
+    // A server that does not take pushes at all (git's own daemon without
+    // receive-pack, a read-only mirror).
+    /remote error: (access denied|service not enabled)/i.test(s) ||
+    /does not appear to be a git repository[\s\S]*receive-pack/i.test(s) ||
+    /unable to create temporary object directory|insufficient permission for adding an object/i.test(s)
   );
 }

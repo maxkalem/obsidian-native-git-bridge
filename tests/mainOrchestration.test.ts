@@ -1307,7 +1307,7 @@ describe("repository bootstrap", () => {
     expect(__modalActionLabels).not.toContain("Prefer this repository's credentials…");
   });
 
-  it("the stale-lock triage removes a corpse without stopping anything", async () => {
+  it("the stale-lock triage asks before it removes a corpse, and stops nothing", async () => {
     const h = await loadPlugin();
     await enableBridge(h);
     h.useFastClient();
@@ -1341,11 +1341,56 @@ describe("repository bootstrap", () => {
       };
     });
     await (h.plugin as Any).runStaleLockTriage();
-    // A corpse needs no kill and therefore no kill confirmation: the triage
-    // proved nothing could be holding the lock, and the removal says so.
-    expect(sent).toEqual(["repair-triage", "repair-stale-lock"]);
-    expect(__openedModals).not.toContain("ConfirmModal");
-    expect(__notices.some((n) => n.includes("nothing was stopped"))).toBe(true);
+    // Nothing could be holding the lock, so nothing is killed. The removal
+    // is still offered in a window that states what was checked, and waits.
+    expect(sent).toEqual(["repair-triage"]);
+    expect(__modalTitles).toContain("Remove the leftover git lock?");
+    expect(__modalBodies.join("\n")).toContain("was written 3 hours ago");
+    expect(__modalBodies.join("\n")).toContain("Nothing else is running in Termux");
+
+    __autoConfirm.answer = true;
+    await (h.plugin as Any).runStaleLockTriage();
+    await new Promise((r) => setTimeout(r, 50));
+    expect(sent).toEqual(["repair-triage", "repair-triage", "repair-stale-lock"]);
+    expect(__notices.some((n) => n.includes("Nothing was stopped"))).toBe(true);
+  });
+
+  it("an old lock with a session still alive names the session and how long it has run", async () => {
+    const h = await loadPlugin();
+    await enableBridge(h);
+    h.useFastClient();
+    const sent: string[] = [];
+    answerWith(h, (req: Any) => {
+      sent.push(req.action);
+      return {
+        ok: true,
+        exitCode: 0,
+        runnerVersion: 18,
+        data: {
+          branchInfo: "# branch.head main",
+          lockExists: "true",
+          lockAgeSeconds: "7200",
+          liveGit: "false",
+          liveProcesses: "77 bash 05:12:40",
+        },
+      };
+    });
+    await (h.plugin as Any).runStaleLockTriage();
+    expect(sent).toEqual(["repair-triage"]);
+    expect(__modalTitles).toContain("Delete the stale git lock?");
+    const body = __modalBodies.join("\n");
+    expect(body).toContain("The lock was written 2 hours ago.");
+    expect(body).toContain("77 bash 05:12:40");
+  });
+
+  it("says a lock's age in the unit a person would use", async () => {
+    const { describeLockAge } = await import("../src/main");
+    expect(describeLockAge("40")).toBe("40 seconds ago");
+    expect(describeLockAge("720")).toBe("12 minutes ago");
+    expect(describeLockAge("10800")).toBe("3 hours ago");
+    expect(describeLockAge("259200")).toBe("3 days ago");
+    expect(describeLockAge("")).toBe("at a time that could not be read");
+    expect(describeLockAge(undefined)).toBe("at a time that could not be read");
   });
 
   it("a fresh lock with a live git advises waiting instead of killing", async () => {

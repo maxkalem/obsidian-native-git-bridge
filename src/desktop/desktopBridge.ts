@@ -1,6 +1,12 @@
 import { redact } from "../ops/OperationLog";
 import type { BridgeRequest, BridgeResult } from "../types";
-import { excludeRuntimeDir, runDirect, type DirectDeps } from "./directBackend";
+import {
+  excludeFromOuterRepo,
+  excludeRuntimeDir,
+  lockingGitCommand,
+  runDirect,
+  type DirectDeps,
+} from "./directBackend";
 import { nodeExec, nodeRequire, stripTrailingNewlines, type Exec } from "./gitExec";
 import { gitCandidates, locateGit, type DesktopOs, type FoundGit, type LocatorEnv } from "./gitLocator";
 import { loginCandidates, probeLogin, type LoginSource } from "./loginProbe";
@@ -23,8 +29,11 @@ export interface DesktopFacts {
 export interface NodeFs {
   promises: {
     readFile(path: string, encoding: "utf8"): Promise<string>;
-    stat(path: string): Promise<{ isFile(): boolean; isDirectory(): boolean }>;
-    rm(path: string, options: { force: boolean }): Promise<void>;
+    stat(path: string): Promise<{ isFile(): boolean; isDirectory(): boolean; size: number; mtimeMs: number }>;
+    rm(path: string, options: { force: boolean; recursive?: boolean }): Promise<void>;
+    rename(from: string, to: string): Promise<void>;
+    readdir(path: string): Promise<string[]>;
+    rmdir(path: string): Promise<void>;
     writeFile(path: string, content: string, encoding: "utf8"): Promise<void>;
     mkdir(path: string, options: { recursive: boolean }): Promise<unknown>;
   };
@@ -61,6 +70,47 @@ export function nodeParts(): NodeParts | null {
   } catch {
     return null;
   }
+}
+
+/** "00:07", "12:40", "05:12:40", "2-03:00:00": how long something has run, the way `ps` writes it. */
+function elapsed(seconds: number): string {
+  const s = Math.max(0, Math.floor(seconds));
+  const two = (n: number): string => String(n).padStart(2, "0");
+  const days = Math.floor(s / 86400);
+  const hours = Math.floor((s % 86400) / 3600);
+  const rest = `${two(Math.floor((s % 3600) / 60))}:${two(s % 60)}`;
+  return days > 0 ? `${days}-${two(hours)}:${rest}` : hours > 0 ? `${two(hours)}:${rest}` : rest;
+}
+
+/**
+ * Use PowerShell to read command lines and UTC start times. A process name alone
+ * cannot identify an index writer.
+ */
+export const WINDOWS_GIT_PROCESS_QUERY =
+  "Get-CimInstance Win32_Process -Filter \"Name like 'git%'\" | ForEach-Object { " +
+  "\"$($_.ProcessId)`t$($_.CreationDate.ToUniversalTime().ToString('o'))`t$(([string]$_.CommandLine) -replace '\\s+',' ')\" }";
+
+/**
+ * The index-writing git commands in a process listing, as "pid git
+ * <command> <how long>". Windows: the lines of `WINDOWS_GIT_PROCESS_QUERY`.
+ * macOS: `ps -axo pid=,etime=,command=`.
+ */
+export function parseGitProcesses(os: DesktopOs, listing: string, now: Date): string[] {
+  const found: string[] = [];
+  for (const line of listing.split(/\r?\n/)) {
+    if (os === "win32") {
+      const [pid = "", started = "", command = ""] = line.split("\t");
+      const writing = /^\d+$/.test(pid) ? lockingGitCommand(command) : null;
+      if (writing === null) continue;
+      const since = Date.parse(started);
+      found.push(`${pid} git ${writing}${Number.isNaN(since) ? "" : ` ${elapsed((now.getTime() - since) / 1000)}`}`);
+      continue;
+    }
+    const m = /^\s*(\d+)\s+(\S+)\s+(.+)$/.exec(line);
+    const writing = m ? lockingGitCommand(m[3] ?? "") : null;
+    if (m && writing !== null) found.push(`${m[1]} git ${writing} ${m[2]}`);
+  }
+  return found;
 }
 
 /**
@@ -191,6 +241,26 @@ export class DesktopBridge {
     }
   }
 
+  /**
+   * When this repository sits inside another one, tell the outer one to
+   * leave it alone. The outer is looked for from the folder above this
+   * repository; most vaults have none, and then this costs one failed git.
+   */
+  private async excludeFromOuter(deps: DirectDeps, facts: DesktopFacts): Promise<void> {
+    const node = this.node;
+    if (node === null || facts.git === null) return;
+    const parent = node.path.dirname(facts.repoDir);
+    if (parent === facts.repoDir) return;
+    const top = await node.exec(facts.git.path, ["rev-parse", "--show-toplevel"], { cwd: parent });
+    if (top.code !== 0) return;
+    const outer = node.path.resolve(stripTrailingNewlines(top.stdout));
+    const rel = vaultOffset(node.path, outer, facts.repoDir);
+    if (rel === "") return;
+    const configDir = this.runtimeInVault.split("/")[0] ?? "";
+    const configRel = configDir === "" ? "" : vaultOffset(node.path, outer, node.path.resolve(this.vaultDir, configDir));
+    await excludeFromOuterRepo(deps, outer, rel, configRel);
+  }
+
   async run(req: BridgeRequest): Promise<BridgeResult> {
     const facts = await this.discover();
     const node = this.node;
@@ -223,6 +293,69 @@ export class DesktopBridge {
           : facts.vaultInRepo === ""
             ? this.runtimeInVault
             : `${facts.vaultInRepo}/${this.runtimeInVault}`,
+      vaultDir: this.vaultDir,
+      runtimeDir: this.runtimeInVault === "" ? "" : node.path.resolve(this.vaultDir, this.runtimeInVault),
+      rename: async (from, to) => {
+        try {
+          await node.fs.promises.rename(from, to);
+          return true;
+        } catch {
+          return false;
+        }
+      },
+      removeTree: async (p) => {
+        try {
+          await node.fs.promises.rm(p, { force: true, recursive: true });
+        } catch {
+          /* whoever needed it gone finds out from what they do next */
+        }
+      },
+      pruneEmptyFolders: async (top) => {
+        const prune = async (dir: string): Promise<void> => {
+          let names: string[];
+          try {
+            names = await node.fs.promises.readdir(dir);
+          } catch {
+            return;
+          }
+          for (const name of names) {
+            const child = node.path.resolve(dir, name);
+            try {
+              if ((await node.fs.promises.stat(child)).isDirectory()) await prune(child);
+            } catch {
+              /* a file that went away meanwhile is no folder to prune */
+            }
+          }
+          try {
+            // Refuses a folder that still holds anything, which is the rule.
+            await node.fs.promises.rmdir(dir);
+          } catch {
+            /* not empty: it stays */
+          }
+        };
+        await prune(top);
+      },
+      listFiles: async (dir) => {
+        const found: { name: string; size: number; mtimeMs: number }[] = [];
+        try {
+          for (const name of await node.fs.promises.readdir(dir)) {
+            const st = await node.fs.promises.stat(node.path.resolve(dir, name));
+            if (st.isFile()) found.push({ name, size: st.size, mtimeMs: st.mtimeMs });
+          }
+        } catch {
+          /* an unreadable folder lists as empty */
+        }
+        return found;
+      },
+      gitProcesses: async () => {
+        const listed =
+          this.os === "win32"
+            ? await node.exec("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", WINDOWS_GIT_PROCESS_QUERY], {
+                timeoutMs: 20000,
+              })
+            : await node.exec("ps", ["-axo", "pid=,etime=,command="], { timeoutMs: 15000 });
+        return listed.code === 0 ? parseGitProcesses(this.os, listed.stdout, new Date()) : [];
+      },
       repoProblem: facts.repoProblem,
       login: () => this.login(),
       loginKnown: () => (facts.loginTried === null ? null : facts.login !== null),
@@ -263,7 +396,12 @@ export class DesktopBridge {
     if (!this.runtimeExcluded && facts.repoDir !== "") {
       this.runtimeExcluded = true;
       await excludeRuntimeDir(deps);
+      await this.excludeFromOuter(deps, facts);
     }
-    return runDirect(req, deps);
+    const result = await runDirect(req, deps);
+    // A repository may have come to be, or been replaced: what was found
+    // before no longer describes this folder, so it is found again.
+    if (req.action === "init-repo" || req.action === "clone-into-vault") this.forget();
+    return result;
   }
 }

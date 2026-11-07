@@ -23,6 +23,11 @@ export interface DiffLine {
   /** Number on the new side; null for a deletion. */
   newNumber: number | null;
   /**
+   * Preserve CR separately so reconstructed patch lines match files stored with
+   * CRLF.
+   */
+  cr?: true;
+  /**
    * This line is one half of a change: a deletion with a matching insertion, or
    * the other way round, as opposed to a pure removal or a pure addition.
    */
@@ -139,11 +144,12 @@ export function parseUnifiedDiff(diff: string, unit: InlineDiffUnit = "word"): D
     if (hunk === null) continue;
     if (line.startsWith("\\")) continue; // "\ No newline at end of file"
 
+    const cr = raw.endsWith("\r") ? ({ cr: true } as const) : {};
     if (line.startsWith("+")) {
-      hunk.lines.push({ kind: "insert", text: line.slice(1), oldNumber: null, newNumber: newNo++ });
+      hunk.lines.push({ kind: "insert", text: line.slice(1), oldNumber: null, newNumber: newNo++, ...cr });
       if (newLeft > 0) newLeft--;
     } else if (line.startsWith("-")) {
-      hunk.lines.push({ kind: "delete", text: line.slice(1), oldNumber: oldNo++, newNumber: null });
+      hunk.lines.push({ kind: "delete", text: line.slice(1), oldNumber: oldNo++, newNumber: null, ...cr });
       if (oldLeft > 0) oldLeft--;
     } else if (line.startsWith(" ") || line === "") {
       // A context line is " " + text, so an EMPTY string is git's context line
@@ -154,6 +160,7 @@ export function parseUnifiedDiff(diff: string, unit: InlineDiffUnit = "word"): D
         text: line.slice(1),
         oldNumber: oldNo++,
         newNumber: newNo++,
+        ...cr,
       });
       if (oldLeft > 0) oldLeft--;
       if (newLeft > 0) newLeft--;

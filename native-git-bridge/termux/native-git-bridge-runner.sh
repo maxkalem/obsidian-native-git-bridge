@@ -3643,13 +3643,17 @@ stale_lock_path() {
 # LIVE_PROCESSES ("pid comm" per line) and LIVE_GIT.
 collect_live_processes() {
   LIVE_PROCESSES=""; LIVE_GIT=false
-  local pid comm
+  local pid comm etime
   collect_keep_pids
   for pid in $(ps -o pid= -u "$(id -u)" 2>/dev/null); do
     case "$KEEP_PIDS" in *" $pid "*) continue ;; esac
     comm="$(ps -o comm= -p "$pid" 2>/dev/null | tr -d ' ' || true)"
     [ -n "$comm" ] || continue
-    LIVE_PROCESSES="${LIVE_PROCESSES}${pid} ${comm}
+    # How long it has been running, so the plugin can show the user whether
+    # a session is somebody at work or one forgotten since yesterday. A ps
+    # that does not know the column leaves it empty; the line is still valid.
+    etime="$(ps -o etime= -p "$pid" 2>/dev/null | tr -d ' ' || true)"
+    LIVE_PROCESSES="${LIVE_PROCESSES}${pid} ${comm}${etime:+ $etime}
 "
     case "$comm" in git|git-*) LIVE_GIT=true ;; esac
   done

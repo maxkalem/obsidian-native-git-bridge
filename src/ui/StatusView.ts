@@ -510,7 +510,7 @@ export class StatusView extends ItemView {
     });
     head.createSpan({
       cls: "ngb-sv-state",
-      text: loaded ? stateLabel(d.state) : working ? stateLabel("syncing") : "not checked yet",
+      text: loaded ? stateLabel(d.state, d.bridge) : working ? stateLabel("syncing", d.bridge) : "not checked yet",
     });
     // The branch and the ahead/behind counts come from a status that was read.
     // Printing "↑0 ↓0" from an empty summary states two facts nobody checked.
@@ -1096,7 +1096,7 @@ function displayName(path: string): string {
   return isDir ? `${label}/` : label;
 }
 
-function stateLabel(state: string): string {
+function stateLabel(state: string, bridge = ""): string {
   switch (state) {
     case "clean":
       return "Clean";
@@ -1105,7 +1105,8 @@ function stateLabel(state: string): string {
     case "syncing":
       return "Working…";
     case "waiting":
-      return "Waiting for Termux";
+      // A desktop has no Termux to wait for: git itself is what is working.
+      return bridge === "git on this computer" ? "Waiting for git" : "Waiting for Termux";
     case "conflict":
       return "Conflict";
     case "error":

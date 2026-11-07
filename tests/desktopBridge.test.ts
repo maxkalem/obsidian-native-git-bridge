@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
-import { DesktopBridge, vaultOffset, type NodeParts } from "../src/desktop/desktopBridge";
+import { DesktopBridge, parseGitProcesses, vaultOffset, type NodeParts } from "../src/desktop/desktopBridge";
 import type { Exec } from "../src/desktop/gitExec";
 import type { DesktopOs } from "../src/desktop/gitLocator";
 import { loginCandidates } from "../src/desktop/loginProbe";
@@ -154,5 +154,37 @@ describe.skipIf(!haveGit)(`DesktopBridge on this machine (${hostOs})`, { timeout
     const res = await bridge.run(req("status"));
     expect(res.error?.code).toBe("REPO_MISSING");
     expect(res.error?.stderr).toContain("safe.directory C:/vault");
+  });
+});
+describe("parseGitProcesses", () => {
+  const now = new Date("2026-12-11T15:00:00.000Z");
+
+  it("on Windows counts the git commands that write the index, and no shell that happens to be called git", () => {
+    const listing = [
+      // A Git Bash shell another program keeps open for hours.
+      '24424\t2026-12-11T10:09:29.0000000Z\t"C:\\Program Files\\Git\\bin\\git.exe" --exec-path -c "Keep stdout exclusively for the tool"',
+      // A reader a tool talks to; it never touches the index.
+      '300\t2026-12-11T09:00:00.0000000Z\t"C:\\Program Files\\Git\\cmd\\git.exe" cat-file --batch',
+      '4120\t2026-12-11T14:58:00.0000000Z\t"C:\\Program Files\\Git\\cmd\\git.exe" -c core.quotePath=false -C "C:\\my vault" commit -m "status update"',
+      '5300\t2026-12-11T14:59:50.0000000Z\tgit.exe pull --no-rebase',
+      '6000\t2026-12-11T14:59:50.0000000Z\tgit-remote-https.exe origin https://example.com/r.git',
+      '7000\t\t',
+    ].join("\r\n");
+    expect(parseGitProcesses("win32", listing, now)).toEqual(["4120 git commit 02:00", "5300 git pull 00:10"]);
+  });
+
+  it("on macOS does the same, with how long each has run", () => {
+    const listing = [
+      "  321    02:10:44 /Applications/Fork.app/Contents/MacOS/Fork",
+      " 4120       00:07 /opt/homebrew/bin/git -C /Users/me/vault rebase --continue",
+      " 4121       00:07 /opt/homebrew/Cellar/git/2.45.1/libexec/git-core/git-remote-https origin https://example.com",
+      " 4200 1-03:00:00 /usr/bin/git fsmonitor--daemon run",
+    ].join("\n");
+    expect(parseGitProcesses("darwin", listing, now)).toEqual(["4120 git rebase 00:07"]);
+  });
+
+  it("has nothing to say about an empty or unreadable list", () => {
+    expect(parseGitProcesses("win32", "", now)).toEqual([]);
+    expect(parseGitProcesses("darwin", "ps: illegal option", now)).toEqual([]);
   });
 });
