@@ -3702,7 +3702,94 @@ describe("repository footprint (runner v14)", () => {
     expect(__modalTitles).not.toContain("Protected paths are no longer hidden");
   });
 
+  it("showing a protected path the repository no longer hides releases it without asking git", async () => {
+    const h = await loadPlugin();
+    await enableBridge(h);
+    h.useFastClient();
+    await h.plugin.updateDeviceSettings({
+      derivedProtectedPaths: ["Private/Hidden", "Projects/Archive"],
+    });
+    answeringStatus(h, 15, { sparseEnabled: "false", sparseList: "", skipWorktreeCount: "0" });
+    await h.plugin.cmdStatus(true);
+    // The window was closed without a choice; the entry must still be removable.
+    const sent = requestFiles(h.adapter).length;
+    await h.plugin.cmdSparseExclude("Private/Hidden", false);
+    expect(h.plugin.deviceSettings.derivedProtectedPaths).toEqual(["Projects/Archive"]);
+    expect(requestFiles(h.adapter)).toHaveLength(sent);
+    expect(__modalTitles).not.toContain("Sparse change failed");
+  });
+
+  it("showing a path the repository does hide still goes to git", async () => {
+    const h = await loadPlugin();
+    await enableBridge(h);
+    h.useFastClient();
+    answeringStatus(h, 15, {});
+    await h.plugin.cmdStatus(true);
+    const [hidden] = h.plugin.deviceSettings.derivedProtectedPaths;
+    expect(hidden).toBeDefined();
+    // An old runner refuses the request up front, which proves it was made.
+    h.plugin.lastRunnerVersion = 3;
+    __openedModals.length = 0;
+    await h.plugin.cmdSparseExclude(hidden as string, false);
+    expect(__openedModals).toContain("ResultModal");
+    expect(h.plugin.deviceSettings.derivedProtectedPaths).toContain(hidden);
+  });
+
+  it("refuses fetch, pull, push and sync before asking git when there is no remote", async () => {
+    const h = await loadPlugin();
+    await enableBridge(h);
+    h.useFastClient();
+    answeringStatus(h, 15, { remoteUrl: "" });
+    await h.plugin.cmdStatus(true);
+    let asked = 0;
+    h.runner.onTrigger = () => {
+      asked++;
+    };
+    for (const run of [
+      () => h.plugin.cmdFetch(),
+      () => h.plugin.cmdPull(),
+      () => h.plugin.cmdPush(),
+      () => h.plugin.cmdSync(),
+    ]) {
+      __modalTitles.length = 0;
+      await run();
+      expect(__modalTitles).toContain("No remote yet");
+    }
+    expect(asked).toBe(0);
+  });
+
+  it("an automatic sync without a remote commits and does nothing else", async () => {
+    const h = await loadPlugin();
+    await enableBridge(h);
+    h.useFastClient();
+    answeringStatus(h, 15, { remoteUrl: "" });
+    await h.plugin.cmdStatus(true);
+    expect(h.plugin.allowedSteps(true)).toEqual({ pull: false, commit: true, push: false });
+    expect(h.plugin.allowedSteps(false)).toEqual({ pull: true, commit: true, push: true });
+    const actions: string[] = [];
+    h.runner.onTrigger = (id) => {
+      const req = JSON.parse(h.adapter.files.get(paths.requestFile(id)) as string) as { action: string };
+      actions.push(req.action);
+      h.adapter.files.set(paths.resultFile(id), okStatusResult(id, 15, { remoteUrl: "", committed: "true" }));
+    };
+    __modalTitles.length = 0;
+    await h.plugin.cmdSync(undefined, true);
+    expect(actions).toEqual(["commit"]);
+    expect(__modalTitles).not.toContain("No remote yet");
+  });
+
+  it("does not hold a repository with a remote back", async () => {
+    const h = await loadPlugin();
+    await enableBridge(h);
+    h.useFastClient();
+    answeringStatus(h, 15, {});
+    await h.plugin.cmdStatus(true);
+    await h.plugin.cmdFetch();
+    expect(__modalTitles).not.toContain("No remote yet");
+  });
+
   it("keeps quiet while the sparse list still carries every protected path", async () => {
+
     const h = await loadPlugin();
     await enableBridge(h);
     h.useFastClient();

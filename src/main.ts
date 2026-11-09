@@ -577,6 +577,9 @@ export default class NativeGitBridgePlugin extends Plugin {
           toggleTree: () => void this.setSharedPref({ treeView: !this.sharedPrefs.treeView }),
           folderAction: (group, folderPath, kind) => this.folderAction(group, folderPath, kind),
           openHistory: () => void this.openHistoryPanel(),
+          createRepository: () => void this.startRepositoryFromPanel("create"),
+          cloneRepository: () => void this.startRepositoryFromPanel("clone"),
+          addRemote: () => this.promptSetRemote(),
           finishInProgressOp: (kind) =>
             kind === "merge" ? void this.cmdCommit() : void this.cmdContinueRebase(),
           abortInProgressOp: (kind) =>
@@ -588,7 +591,13 @@ export default class NativeGitBridgePlugin extends Plugin {
           stage: (p) => void this.cmdStageFile(p),
           unstage: (p) => void this.cmdUnstageFile(p),
           discard: (p, group) => this.discardPath(p, group),
-          syncState: () => this.pushStatusToView(),
+          syncState: () => {
+            this.pushStatusToView();
+            // Nothing read yet: find out whether there is a repository at
+            // all, so an empty vault opens on Create / Clone and not on a
+            // toolbar that can only fail.
+            if (!this.lastStatus) void this.probeRepository();
+          },
           panelShown: () => void this.refreshStatusIfStale(),
           openOutput: () => void this.openOutputPanel(),
           showChangeWords: () => this.sharedPrefs.showChangeWords,
@@ -2395,6 +2404,77 @@ export default class NativeGitBridgePlugin extends Plugin {
   private repoMissingReported = false;
 
   /**
+   * Require a confirmed absence before offering Create. An unavailable
+   * repository may still exist.
+   */
+  private noRepository = false;
+
+  /** Look for the repository and tell the panel when the answer changed. */
+  private async probeRepository(): Promise<void> {
+    let missing = false;
+    const canLook =
+      this.bridgeKind === "direct"
+        ? this.deviceSettings.enabledOnThisDevice && this.desktop !== null
+        : Platform.isAndroidApp;
+    if (canLook) {
+      try {
+        missing = !(await this.vaultHasRepository());
+      } catch {
+        missing = false;
+      }
+    }
+    if (missing === this.noRepository) return;
+    this.noRepository = missing;
+    this.pushStatusToView();
+  }
+
+  /**
+   * The empty panel's two buttons. A phone that is not paired yet goes
+   * through the first-run window, which pairs before it creates or clones.
+   */
+  private async startRepositoryFromPanel(mode: "create" | "clone"): Promise<void> {
+    if (this.bridgeKind !== "direct" && this.deviceSettings.authToken === "") {
+      await this.cmdSetupRepository();
+      return;
+    }
+    if (mode === "create") await this.cmdCreateRepository();
+    else await this.cmdCloneRepository();
+  }
+
+  /**
+   * Whether a status has said what the remote is. Until one has, an empty
+   * `lastRemoteUrl` means "not asked", and nothing is switched off for it.
+   */
+  private remoteKnown = false;
+
+  /** The repository has no remote, by the last status that was read. */
+  private noRemote(): boolean {
+    return this.lastStatus !== null && this.remoteKnown && this.lastRemoteUrl === "";
+  }
+
+  /**
+   * Fetch, pull, push and sync have nowhere to go without a remote. Said
+   * before git is asked, with the way out on the same window. An automatic
+   * caller gets a log line and no window.
+   */
+  private refuseWithoutRemote(action: string, silent: boolean): boolean {
+    if (!this.noRemote()) return false;
+    this.log.add("info", action, "Not run: this repository has no remote.");
+    if (!silent) {
+      new ResultModal(
+        this.app,
+        "No remote yet",
+        [
+          `${action.charAt(0).toUpperCase()}${action.slice(1)} needs a remote, and this repository has none.`,
+          "Committing works without one. Add a remote to sync with other devices.",
+        ],
+        { actions: [{ label: "Add a remote", cta: true, keepOpen: true, onClick: () => this.promptSetRemote() }] }
+      ).open();
+    }
+    return true;
+  }
+
+  /**
    * The folder a NEW pairing would put the repository in, typed by the user,
    * checked before it goes anywhere near a claim. Returns the normalised
    * offset, or a reason it is refused. The runner refuses the same things
@@ -2791,6 +2871,11 @@ export default class NativeGitBridgePlugin extends Plugin {
    */
   private afterRemoteSet(url: string, d: Record<string, string>): void {
     const shown = redactRemoteUrl(url);
+    // The answer to set-remote need not repeat the URL, and the panel's
+    // network buttons wait on it.
+    this.lastRemoteUrl = shown;
+    this.remoteKnown = true;
+    this.pushStatusToView();
     const remoteBranches = (d.remoteBranches ?? "").split("\n").filter((b) => b.trim() !== "");
     const localCommits = d.localCommits === "true";
     if (d.remoteReachable !== "true") {
@@ -3590,7 +3675,13 @@ export default class NativeGitBridgePlugin extends Plugin {
       // that HAS a .git the runner cannot use keeps its ordinary error
       // window — offering to create a repository over one that exists would
       // be worse than the honest failure.
-      if (!result.ok && result.error?.code === "REPO_MISSING") this.repoMissingReported = true;
+      if (!result.ok && result.error?.code === "REPO_MISSING") {
+        this.repoMissingReported = true;
+        await this.probeRepository();
+      } else if (result.ok && this.noRepository) {
+        // Create or clone just succeeded: the panel gets its controls back.
+        await this.probeRepository();
+      }
       if (
         !result.ok &&
         result.error?.code === "REPO_MISSING" &&
@@ -4310,6 +4401,7 @@ export default class NativeGitBridgePlugin extends Plugin {
 
   /** Hide (exclude=true) or materialize a path via non-cone sparse patterns. */
   async cmdSparseExclude(path: string, exclude: boolean, skipConfirm = false): Promise<void> {
+    if (!exclude && this.releaseStaleSparseProtection(path)) return;
     const go = async () => {
       const result = await this.runOperation(exclude ? "sparse-exclude-add" : "sparse-exclude-remove", { path });
       if (!result) return;
@@ -4342,6 +4434,25 @@ export default class NativeGitBridgePlugin extends Plugin {
     } else {
       await go();
     }
+  }
+
+  /**
+   * Only flag a mismatch when status confirms that a protected path is no longer
+   * hidden.
+   */
+  private releaseStaleSparseProtection(path: string): boolean {
+    const sparse = this.lastStatus?.sparse;
+    if (!sparse || !this.deviceSettings.derivedProtectedPaths.includes(path)) return false;
+    const hidden = sparse.enabled ? sparseExclusionPaths(sparse.patterns) : [];
+    if (hidden.includes(path)) return false;
+    const before = this.ruleListsStamp();
+    const remaining = this.deviceSettings.derivedProtectedPaths.filter((p) => p !== path);
+    this.deviceSettings = this.store.write({ derivedProtectedPaths: remaining });
+    this.log.add("info", "sparse", `Protection released for ${path}: the repository no longer hides it.`);
+    new Notice(`No longer protected: ${path}. This repository was not hiding it any more.`);
+    this.refreshRulePagesIfChanged(before);
+    this.pushStatusToView();
+    return true;
   }
 
   /**
@@ -5343,7 +5454,10 @@ export default class NativeGitBridgePlugin extends Plugin {
 
   /** Parse the status fields every mutating action returns and refresh UI. */
   private absorbStatusData(d: Record<string, string>): void {
-    if (typeof d.remoteUrl === "string") this.lastRemoteUrl = d.remoteUrl;
+    if (typeof d.remoteUrl === "string") {
+      this.lastRemoteUrl = d.remoteUrl;
+      this.remoteKnown = true;
+    }
     // A desktop names the folders it left out of the index because each is a
     // repository of its own. Said once, when it happens: the folder leaves
     // the panel for good, and a change nobody explained reads as a loss.
@@ -5401,7 +5515,10 @@ export default class NativeGitBridgePlugin extends Plugin {
     this.absorbExcludeList(d.excludeList);
     // Refresh ignore settings with the new rules so their count agrees with the
     // displayed list.
-    if (d.branchInfo) this.repoMissingReported = false;
+    if (d.branchInfo) {
+      this.repoMissingReported = false;
+      this.noRepository = false;
+    }
     if (typeof d.rescueBranches === "string") this.offerRescueCleanup(d.rescueBranches);
     if (!d.branchInfo) return;
     const status = parseStatusPorcelainV2(d.branchInfo);
@@ -6183,6 +6300,7 @@ export default class NativeGitBridgePlugin extends Plugin {
   }
 
   async cmdFetch(): Promise<void> {
+    if (this.refuseWithoutRemote("fetch", false)) return;
     const result = await this.runOperation("fetch");
     if (!result) return;
     if (!result.ok) return this.renderMutationError("Native Git: fetch failed", result);
@@ -6199,7 +6317,11 @@ export default class NativeGitBridgePlugin extends Plugin {
   allowedSteps(automatic = false): AllowedSteps {
     const s = this.deviceSettings;
     const allowed: AllowedSteps = { pull: s.allowPull, commit: s.allowCommit, push: s.allowPush };
-    return automatic ? allowedForAutomatic(allowed, this.pushDeniedRemote() !== "") : allowed;
+    if (!automatic) return allowed;
+    // Nothing to pull from and nowhere to push: an automatic sync still
+    // records the work locally, which is the part that needs no remote.
+    const reachable: AllowedSteps = this.noRemote() ? { pull: false, commit: allowed.commit, push: false } : allowed;
+    return allowedForAutomatic(reachable, this.pushDeniedRemote() !== "");
   }
 
   /** The remote that last refused a push from this device for lack of rights, or "". */
@@ -6361,6 +6483,7 @@ export default class NativeGitBridgePlugin extends Plugin {
 
   async cmdPull(silent = false): Promise<void> {
     if (!this.deviceSettings.allowPull) return this.refuseSwitchedOff("pull", silent);
+    if (this.refuseWithoutRemote("pull", silent)) return;
     const result = await this.runOperation("pull", {
       protectedPaths: this.effectiveProtectedPaths(),
     });
@@ -6513,6 +6636,7 @@ export default class NativeGitBridgePlugin extends Plugin {
 
   async cmdPush(): Promise<void> {
     if (!this.deviceSettings.allowPush) return this.refuseSwitchedOff("push", false);
+    if (this.refuseWithoutRemote("push", false)) return;
     const result = await this.runOperation("push", {
       protectedPaths: this.effectiveProtectedPaths(),
     });
@@ -6562,6 +6686,10 @@ export default class NativeGitBridgePlugin extends Plugin {
   }
 
   async cmdSync(message?: string, silent = false): Promise<void> {
+    // An automatic sync without a remote goes on and commits (see
+    // `allowedSteps`); a person pressing Sync is told what is missing.
+    const localOnly = silent && this.noRemote();
+    if (!localOnly && this.refuseWithoutRemote("sync", false)) return;
     if (!(await this.guardPathLimits())) return;
     // Use Git's prepared message when completing a merge. Ordinary sync uses the
     // rendered template.
@@ -6573,14 +6701,20 @@ export default class NativeGitBridgePlugin extends Plugin {
     // themselves, and it is they who stop committing after a refused push.
     const plan = planSync(this.allowedSteps(silent));
     if (plan.kind === "none") {
-      this.log.add("info", "sync", "Not run: pull, commit and push are all switched off on this device.");
+      this.log.add(
+        "info",
+        "sync",
+        localOnly
+          ? "Not run: this repository has no remote, and commit is switched off or held back on this device."
+          : "Not run: pull, commit and push are all switched off on this device."
+      );
       if (!silent) {
         new Notice("Native Git: pull, commit and push are all switched off on this device (Settings, Automatic actions).");
       }
       return;
     }
     if (plan.kind === "steps") {
-      return this.runSyncSteps(plan.steps, message ?? mergeMsg ?? this.renderedSlotMessage("sync"), silent, editsAtStart);
+      return this.runSyncSteps(plan.steps, message ?? mergeMsg ?? this.renderedSlotMessage("sync"), silent, editsAtStart, localOnly);
     }
     const result = await this.runOperation("sync", {
       protectedPaths: this.effectiveProtectedPaths(),
@@ -6621,7 +6755,13 @@ export default class NativeGitBridgePlugin extends Plugin {
    * Run permitted steps in sync order when the device cannot perform a full
    * sync.
    */
-  private async runSyncSteps(steps: SyncStep[], message: string, silent: boolean, editsAtStart: number): Promise<void> {
+  private async runSyncSteps(
+    steps: SyncStep[],
+    message: string,
+    silent: boolean,
+    editsAtStart: number,
+    noRemote = false
+  ): Promise<void> {
     const done: string[] = [];
     for (const step of steps) {
       const args: Record<string, unknown> = { protectedPaths: this.effectiveProtectedPaths() };
@@ -6641,7 +6781,9 @@ export default class NativeGitBridgePlugin extends Plugin {
       this.editsSyncedUpTo = Math.max(this.editsSyncedUpTo, editsAtStart);
     }
     const skipped = (["pull", "commit", "push"] as const).filter((s) => !steps.includes(s));
-    const summary = `Done: ${done.join(", ")}. Switched off on this device: ${skipped.join(", ")}.`;
+    const summary = noRemote
+      ? `Done: ${done.join(", ")}. No remote, so nothing was pulled or pushed.`
+      : `Done: ${done.join(", ")}. Switched off on this device: ${skipped.join(", ")}.`;
     this.log.add("info", "sync", `Partial sync. ${summary}`);
     if (silent) this.notify(`Native Git: ${done.join(", ")}.`);
     else this.reportSuccess("Native Git: partial sync", [summary]);
@@ -8018,6 +8160,8 @@ export default class NativeGitBridgePlugin extends Plugin {
       lastSyncAt: this.store.getValue(LAST_SYNC_KEY) ?? undefined,
       fetchedAt: this.lastStatus?.fetchedAt,
       bridge: this.bridgeLabel(false),
+      repoMissing: this.noRepository,
+      noRemote: this.noRemote(),
     };
     for (const leaf of leaves) {
       const view = leaf.view;

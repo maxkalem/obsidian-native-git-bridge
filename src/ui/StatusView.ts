@@ -76,6 +76,16 @@ export interface StatusViewData {
   mergeInProgress?: boolean;
   /** An unfinished rebase (a rebase-merge/rebase-apply state directory). */
   rebaseInProgress?: boolean;
+  /**
+   * There is no repository here. The panel then offers the two ways to get
+   * one and nothing else: every other control would only fail.
+   */
+  repoMissing?: boolean;
+  /**
+   * The repository has no remote, as a status reported it. Sync, fetch, pull
+   * and push are switched off and the panel offers to add one.
+   */
+  noRemote?: boolean;
 }
 
 export interface StatusViewActions {
@@ -93,6 +103,12 @@ export interface StatusViewActions {
   toggleTree: () => void;
   /** Open the repository-wide history panel. */
   openHistory: () => void;
+  /** Create a repository where there is none (the empty panel's first button). */
+  createRepository: () => void;
+  /** Clone a remote into a vault that has no repository. */
+  cloneRepository: () => void;
+  /** Ask for the remote of a repository that has none. */
+  addRemote: () => void;
   /**
    * Finish the unfinished merge or rebase the banner is showing: commit the
    * merge, or `rebase --continue`. Only called when the banner enabled it.
@@ -302,6 +318,10 @@ export class StatusView extends ItemView {
    * the user back to the top of the list mid-scroll.
    */
   private savedScroll = 0;
+  /** The operation strip, kept so it can be hidden while nothing runs. */
+  private stripEl: HTMLElement | null = null;
+  /** Set by the panel without a repository: an idle strip has nothing to say there. */
+  private hideIdleStrip = false;
 
   constructor(leaf: WorkspaceLeaf, private actions: StatusViewActions) {
     super(leaf);
@@ -346,6 +366,9 @@ export class StatusView extends ItemView {
     detail: string | null
   ): void {
     const running = progress !== null && progress !== "";
+    const hide = this.hideIdleStrip && !running && !activeOperation;
+    this.stripEl?.toggleClass("ngb-sv-hidden", hide);
+    this.progressDetailEl?.toggleClass("ngb-sv-hidden", hide);
     if (this.cancelBtn) {
       this.cancelBtn.toggleClass("ngb-slot-inactive", !running);
       this.cancelBtn.setAttribute("aria-disabled", running ? "false" : "true");
@@ -411,21 +434,33 @@ export class StatusView extends ItemView {
     const footBar = c.createDiv({ cls: "ngb-sv-footbar" });
     this.bodyEl = body;
     const mobile = Platform.isPhone;
+    const noRepo = d?.repoMissing === true;
+    this.hideIdleStrip = noRepo;
 
-    // --- toolbar: fixed order, animated while the matching action runs ---
-    // Created before the strip and the branch line so that on desktop it comes
-    // first inside the head; on a phone it lands in the bottom bar instead.
-    const bar = (mobile ? footBar : headEl).createDiv({ cls: "ngb-sv-toolbar" });
+    // Hide the toolbar until repository actions are available.
+    const bar = noRepo ? null : (mobile ? footBar : headEl).createDiv({ cls: "ngb-sv-toolbar" });
     const running = d?.runningAction;
+    const noRemote = d?.noRemote === true;
     const iconBtn = (
       icon: string,
       tooltip: string,
       cb: () => void,
       actionName?: string,
       /** Activity animation: rotation is reserved for refresh. */
-      anim: "spin" | "pulse" | "sweep-down" | "sweep-up" = "pulse"
+      anim: "spin" | "pulse" | "sweep-down" | "sweep-up" = "pulse",
+      /** Talks to the remote, so it is off while the repository has none. */
+      needsRemote = false
     ) => {
+      if (!bar) return;
       const b = bar.createEl("button", { cls: "clickable-icon ngb-sv-icon" });
+      if (needsRemote && noRemote) {
+        b.setAttribute("aria-label", `${tooltip}: add a remote first`);
+        b.setAttribute("aria-disabled", "true");
+        b.disabled = true;
+        b.addClass("ngb-sv-icon-off");
+        setIcon(b, icon);
+        return;
+      }
       b.setAttribute("aria-label", tooltip);
       const active = Boolean(actionName) && running === actionName;
       if (active && (anim === "sweep-down" || anim === "sweep-up")) {
@@ -442,18 +477,19 @@ export class StatusView extends ItemView {
       }
       b.addEventListener("click", cb);
     };
-    iconBtn(NGB_ICON_SYNC, "Sync", this.actions.sync, "sync", "pulse");
+    iconBtn(NGB_ICON_SYNC, "Sync", this.actions.sync, "sync", "pulse", true);
     iconBtn("check", "Commit", this.actions.commit, "commit", "pulse");
     iconBtn(NGB_ICON_STAGE_ALL, "Stage all", this.actions.stageAll, "stage-all", "pulse");
     iconBtn(NGB_ICON_UNSTAGE_ALL, "Unstage all", this.actions.unstageAll, "unstage-all", "pulse");
-    iconBtn(NGB_ICON_FETCH, "Fetch", this.actions.fetch, "fetch", "sweep-down");
-    iconBtn(NGB_ICON_PULL, "Pull", this.actions.pull, "pull", "sweep-down");
-    iconBtn(NGB_ICON_PUSH, "Push", this.actions.push, "push", "sweep-up");
+    iconBtn(NGB_ICON_FETCH, "Fetch", this.actions.fetch, "fetch", "sweep-down", true);
+    iconBtn(NGB_ICON_PULL, "Pull", this.actions.pull, "pull", "sweep-down", true);
+    iconBtn(NGB_ICON_PUSH, "Push", this.actions.push, "push", "sweep-up", true);
     iconBtn("refresh-cw", "Refresh status", this.actions.refresh, "status", "spin");
 
     // --- operation strip: one operation runs at a time, so it lives here,
     // directly above the repository state. Cancel on the left, log on the right.
     const strip = headEl.createDiv({ cls: "ngb-sv-strip" });
+    this.stripEl = strip;
     const stripLeft = strip.createDiv({ cls: "ngb-sv-strip-left" });
     // The cancel slot is ALWAYS created so the row never reflows and the button
     // cannot go missing when only the elapsed-time text is refreshed.
@@ -477,16 +513,18 @@ export class StatusView extends ItemView {
     const stripRight = strip.createDiv({ cls: "ngb-sv-strip-right" });
     // Tree/list layout toggle (took the operation-log slot; the log moved to
     // settings). The icon shows the CURRENT layout; a tap switches to the other.
-    const treeBtn = stripRight.createEl("button", { cls: "clickable-icon ngb-sv-icon" });
-    const treeOn = d?.treeView === true;
-    treeBtn.setAttribute("aria-label", treeOn ? "Tree layout (tap for list)" : "List layout (tap for tree)");
-    setIcon(treeBtn, treeOn ? "folder-tree" : "list");
-    treeBtn.addEventListener("click", this.actions.toggleTree);
-    // Repository history uses the SAME icon as the history panel itself.
-    const histBtn = stripRight.createEl("button", { cls: "clickable-icon ngb-sv-icon" });
-    histBtn.setAttribute("aria-label", "Repository history");
-    setIcon(histBtn, "history");
-    histBtn.addEventListener("click", this.actions.openHistory);
+    if (!noRepo) {
+      const treeBtn = stripRight.createEl("button", { cls: "clickable-icon ngb-sv-icon" });
+      const treeOn = d?.treeView === true;
+      treeBtn.setAttribute("aria-label", treeOn ? "Tree layout (tap for list)" : "List layout (tap for tree)");
+      setIcon(treeBtn, treeOn ? "folder-tree" : "list");
+      treeBtn.addEventListener("click", this.actions.toggleTree);
+      // Repository history uses the SAME icon as the history panel itself.
+      const histBtn = stripRight.createEl("button", { cls: "clickable-icon ngb-sv-icon" });
+      histBtn.setAttribute("aria-label", "Repository history");
+      setIcon(histBtn, "history");
+      histBtn.addEventListener("click", this.actions.openHistory);
+    }
 
     // --- runner detail line ---
     // What the runner said it is doing, on its own line so the state line above
@@ -498,6 +536,25 @@ export class StatusView extends ItemView {
     detailEl.addEventListener("click", () => this.actions.openOutput());
     this.progressDetailEl = detailEl;
     this.applyStripState(d?.progress ?? null, d?.activeOperation ?? null, d?.progressDetail ?? null);
+
+    // --- no repository: the two ways to get one, and nothing else ---
+    if (d && noRepo) {
+      const empty = body.createDiv({ cls: "ngb-sv-empty" });
+      empty.createEl("p", { cls: "ngb-sv-empty-title", text: "No repository here yet." });
+      empty.createEl("p", {
+        cls: "ngb-settings-note",
+        text: "Create one for this vault, or clone one that already exists.",
+      });
+      const buttons = empty.createDiv({ cls: "ngb-sv-empty-actions" });
+      const busy = Boolean(d.activeOperation) || Boolean(d.progress);
+      const create = buttons.createEl("button", { cls: "mod-cta", text: "Create repository" });
+      create.disabled = busy;
+      create.addEventListener("click", () => this.actions.createRepository());
+      const clone = buttons.createEl("button", { text: "Clone a repository" });
+      clone.disabled = busy;
+      clone.addEventListener("click", () => this.actions.cloneRepository());
+      return;
+    }
 
     // --- header line ---
     const head = headEl.createDiv({ cls: "ngb-sv-header" });
@@ -530,6 +587,17 @@ export class StatusView extends ItemView {
     if (!d) {
       body.createEl("p", { cls: "ngb-settings-note", text: "Press refresh to query native Git." });
       return;
+    }
+
+    // --- no remote: the one thing that switches the network buttons back on ---
+    if (noRemote) {
+      const note = body.createDiv({ cls: "ngb-sv-no-remote" });
+      note.createSpan({
+        cls: "ngb-settings-note",
+        text: "No remote yet, so there is nowhere to sync to.",
+      });
+      const add = note.createEl("button", { cls: "mod-cta", text: "Add a remote" });
+      add.addEventListener("click", () => this.actions.addRemote());
     }
 
     // --- file groups ---

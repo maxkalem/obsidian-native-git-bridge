@@ -1660,6 +1660,12 @@ PI_TOKEN="$(jq -r .token "$PI_RT/pairing.json")"; PI_PID="$(jq -r .profileId "$P
 breq "$PC_RT" "r-20260806T108000Z-pc01" "$PC_TOKEN" clone-into-vault "$PC_PID" "{\"url\":\"file://$ROOT/remote.git\"}"
 breq "$PI_RT" "r-20260806T108001Z-pi01" "$PI_TOKEN" init-repo "$PI_PID" '{"branch":"scratch","initialCommit":false}'
 brun >/dev/null
+# A repository with no commit yet has an empty history, not a failed one.
+breq "$PI_RT" "r-20260806T108001Z-pi1a" "$PI_TOKEN" repo-log "$PI_PID" '{"limit":10,"skip":0}'
+breq "$PI_RT" "r-20260806T108001Z-pi1b" "$PI_TOKEN" file-log "$PI_PID" '{"path":"mine.md","limit":10,"skip":0}'
+brun >/dev/null
+check 'jq -e ".ok == true and .data.log == \"\"" "$PI_RT/results/r-20260806T108001Z-pi1a.json" >/dev/null' "repo-log of a repository with no commit is an empty list"
+check 'jq -e ".ok == true and .data.log == \"\"" "$PI_RT/results/r-20260806T108001Z-pi1b.json" >/dev/null' "file-log of a repository with no commit is an empty list"
 breq "$PI_RT" "r-20260806T108002Z-pi02" "$PI_TOKEN" set-remote "$PI_PID" "{\"url\":\"file://$ROOT/remote.git\"}"
 brun >/dev/null
 RES="$PI_RT/results/r-20260806T108002Z-pi02.json"

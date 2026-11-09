@@ -1294,3 +1294,24 @@
 .ngb-setup-url { width: 100%; }
 .ngb-setup-nav { display: flex; gap: var(--size-4-2); justify-content: flex-end; margin-top: var(--size-4-3); flex-wrap: wrap; }
 .ngb-setup-error { margin-top: var(--size-4-2); }
+
+/* A panel with no repository shows the two ways to get one and nothing else.
+   The strip appears only while one of them runs. */
+.ngb-sv-hidden { display: none; }
+.ngb-sv-empty {
+  display: flex; flex-direction: column; align-items: center;
+  gap: var(--size-4-2); padding: var(--size-4-6) var(--size-4-3);
+  text-align: center;
+}
+.ngb-sv-empty p { margin: 0; }
+.ngb-sv-empty-title { font-weight: var(--font-semibold); }
+.ngb-sv-empty-actions {
+  display: flex; flex-direction: column; gap: var(--size-4-2);
+  margin-top: var(--size-4-2); width: 100%; max-width: 16em;
+}
+/* No remote: the network buttons stay in their places, visibly off. */
+.ngb-sv-icon-off, .ngb-sv-icon-off:hover { opacity: 0.35; cursor: default; color: var(--text-faint); }
+.ngb-sv-no-remote {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+  gap: var(--size-4-2); margin-bottom: var(--size-4-3);
+}

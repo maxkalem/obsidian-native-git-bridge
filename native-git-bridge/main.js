@@ -1,6 +1,6 @@
 /*
 Obsidian Native Git Bridge - bundled output.
-Build: 261214.1130458
+Build: 261214.1836392
 */
 "use strict";
 var __defProp = Object.defineProperty;
@@ -37,7 +37,7 @@ var import_obsidian17 = require("obsidian");
 // src/constants.ts
 var PLUGIN_ID = "native-git-bridge";
 var PROTOCOL_VERSION = 1;
-var BUILD_STAMP = true ? "261214.1130458" : "dev";
+var BUILD_STAMP = true ? "261214.1836392" : "dev";
 var RUNNER_MIN_VERSION = 12;
 var RUNNER_SHIPPED_VERSION = 18;
 var COMPANION_MIN_VERSION = "0.4.1";
@@ -6323,6 +6323,10 @@ var StatusView = class extends import_obsidian9.ItemView {
      * the user back to the top of the list mid-scroll.
      */
     this.savedScroll = 0;
+    /** The operation strip, kept so it can be hidden while nothing runs. */
+    this.stripEl = null;
+    /** Set by the panel without a repository: an idle strip has nothing to say there. */
+    this.hideIdleStrip = false;
   }
   getViewType() {
     return NGB_STATUS_VIEW;
@@ -6356,6 +6360,9 @@ var StatusView = class extends import_obsidian9.ItemView {
   /** Toggle the reserved cancel slot and the label without rebuilding the row. */
   applyStripState(progress, activeOperation, detail) {
     const running = progress !== null && progress !== "";
+    const hide = this.hideIdleStrip && !running && !activeOperation;
+    this.stripEl?.toggleClass("ngb-sv-hidden", hide);
+    this.progressDetailEl?.toggleClass("ngb-sv-hidden", hide);
     if (this.cancelBtn) {
       this.cancelBtn.toggleClass("ngb-slot-inactive", !running);
       this.cancelBtn.setAttribute("aria-disabled", running ? "false" : "true");
@@ -6394,10 +6401,22 @@ var StatusView = class extends import_obsidian9.ItemView {
     const footBar = c.createDiv({ cls: "ngb-sv-footbar" });
     this.bodyEl = body;
     const mobile = import_obsidian9.Platform.isPhone;
-    const bar = (mobile ? footBar : headEl).createDiv({ cls: "ngb-sv-toolbar" });
+    const noRepo = d?.repoMissing === true;
+    this.hideIdleStrip = noRepo;
+    const bar = noRepo ? null : (mobile ? footBar : headEl).createDiv({ cls: "ngb-sv-toolbar" });
     const running = d?.runningAction;
-    const iconBtn = (icon, tooltip, cb, actionName, anim = "pulse") => {
+    const noRemote = d?.noRemote === true;
+    const iconBtn = (icon, tooltip, cb, actionName, anim = "pulse", needsRemote = false) => {
+      if (!bar) return;
       const b = bar.createEl("button", { cls: "clickable-icon ngb-sv-icon" });
+      if (needsRemote && noRemote) {
+        b.setAttribute("aria-label", `${tooltip}: add a remote first`);
+        b.setAttribute("aria-disabled", "true");
+        b.disabled = true;
+        b.addClass("ngb-sv-icon-off");
+        (0, import_obsidian9.setIcon)(b, icon);
+        return;
+      }
       b.setAttribute("aria-label", tooltip);
       const active = Boolean(actionName) && running === actionName;
       if (active && (anim === "sweep-down" || anim === "sweep-up")) {
@@ -6412,15 +6431,16 @@ var StatusView = class extends import_obsidian9.ItemView {
       }
       b.addEventListener("click", cb);
     };
-    iconBtn(NGB_ICON_SYNC, "Sync", this.actions.sync, "sync", "pulse");
+    iconBtn(NGB_ICON_SYNC, "Sync", this.actions.sync, "sync", "pulse", true);
     iconBtn("check", "Commit", this.actions.commit, "commit", "pulse");
     iconBtn(NGB_ICON_STAGE_ALL, "Stage all", this.actions.stageAll, "stage-all", "pulse");
     iconBtn(NGB_ICON_UNSTAGE_ALL, "Unstage all", this.actions.unstageAll, "unstage-all", "pulse");
-    iconBtn(NGB_ICON_FETCH, "Fetch", this.actions.fetch, "fetch", "sweep-down");
-    iconBtn(NGB_ICON_PULL, "Pull", this.actions.pull, "pull", "sweep-down");
-    iconBtn(NGB_ICON_PUSH, "Push", this.actions.push, "push", "sweep-up");
+    iconBtn(NGB_ICON_FETCH, "Fetch", this.actions.fetch, "fetch", "sweep-down", true);
+    iconBtn(NGB_ICON_PULL, "Pull", this.actions.pull, "pull", "sweep-down", true);
+    iconBtn(NGB_ICON_PUSH, "Push", this.actions.push, "push", "sweep-up", true);
     iconBtn("refresh-cw", "Refresh status", this.actions.refresh, "status", "spin");
     const strip2 = headEl.createDiv({ cls: "ngb-sv-strip" });
+    this.stripEl = strip2;
     const stripLeft = strip2.createDiv({ cls: "ngb-sv-strip-left" });
     const cancel = stripLeft.createEl("button", {
       cls: "clickable-icon ngb-sv-icon ngb-sv-icon-warn ngb-sv-cancel-slot"
@@ -6434,20 +6454,39 @@ var StatusView = class extends import_obsidian9.ItemView {
     this.progressEl.setAttribute("aria-label", "Show what Termux is doing");
     this.progressEl.addEventListener("click", () => this.actions.openOutput());
     const stripRight = strip2.createDiv({ cls: "ngb-sv-strip-right" });
-    const treeBtn = stripRight.createEl("button", { cls: "clickable-icon ngb-sv-icon" });
-    const treeOn = d?.treeView === true;
-    treeBtn.setAttribute("aria-label", treeOn ? "Tree layout (tap for list)" : "List layout (tap for tree)");
-    (0, import_obsidian9.setIcon)(treeBtn, treeOn ? "folder-tree" : "list");
-    treeBtn.addEventListener("click", this.actions.toggleTree);
-    const histBtn = stripRight.createEl("button", { cls: "clickable-icon ngb-sv-icon" });
-    histBtn.setAttribute("aria-label", "Repository history");
-    (0, import_obsidian9.setIcon)(histBtn, "history");
-    histBtn.addEventListener("click", this.actions.openHistory);
+    if (!noRepo) {
+      const treeBtn = stripRight.createEl("button", { cls: "clickable-icon ngb-sv-icon" });
+      const treeOn = d?.treeView === true;
+      treeBtn.setAttribute("aria-label", treeOn ? "Tree layout (tap for list)" : "List layout (tap for tree)");
+      (0, import_obsidian9.setIcon)(treeBtn, treeOn ? "folder-tree" : "list");
+      treeBtn.addEventListener("click", this.actions.toggleTree);
+      const histBtn = stripRight.createEl("button", { cls: "clickable-icon ngb-sv-icon" });
+      histBtn.setAttribute("aria-label", "Repository history");
+      (0, import_obsidian9.setIcon)(histBtn, "history");
+      histBtn.addEventListener("click", this.actions.openHistory);
+    }
     const detailEl = headEl.createDiv({ cls: "ngb-sv-progress-detail ngb-sv-progress-tap" });
     detailEl.setAttribute("aria-label", "Show what Termux is doing");
     detailEl.addEventListener("click", () => this.actions.openOutput());
     this.progressDetailEl = detailEl;
     this.applyStripState(d?.progress ?? null, d?.activeOperation ?? null, d?.progressDetail ?? null);
+    if (d && noRepo) {
+      const empty = body.createDiv({ cls: "ngb-sv-empty" });
+      empty.createEl("p", { cls: "ngb-sv-empty-title", text: "No repository here yet." });
+      empty.createEl("p", {
+        cls: "ngb-settings-note",
+        text: "Create one for this vault, or clone one that already exists."
+      });
+      const buttons = empty.createDiv({ cls: "ngb-sv-empty-actions" });
+      const busy = Boolean(d.activeOperation) || Boolean(d.progress);
+      const create = buttons.createEl("button", { cls: "mod-cta", text: "Create repository" });
+      create.disabled = busy;
+      create.addEventListener("click", () => this.actions.createRepository());
+      const clone = buttons.createEl("button", { text: "Clone a repository" });
+      clone.disabled = busy;
+      clone.addEventListener("click", () => this.actions.cloneRepository());
+      return;
+    }
     const head = headEl.createDiv({ cls: "ngb-sv-header" });
     const loaded = d != null && d.statusLoaded !== false;
     const working = d?.state === "syncing";
@@ -6468,6 +6507,15 @@ var StatusView = class extends import_obsidian9.ItemView {
     if (!d) {
       body.createEl("p", { cls: "ngb-settings-note", text: "Press refresh to query native Git." });
       return;
+    }
+    if (noRemote) {
+      const note2 = body.createDiv({ cls: "ngb-sv-no-remote" });
+      note2.createSpan({
+        cls: "ngb-settings-note",
+        text: "No remote yet, so there is nowhere to sync to."
+      });
+      const add = note2.createEl("button", { cls: "mod-cta", text: "Add a remote" });
+      add.addEventListener("click", () => this.actions.addRemote());
     }
     const stageable = d.unstaged.length + d.untracked.length > 0;
     this.renderGroup(body, "conflicted", "Conflicts", d.conflicted.map((e) => entry(e, "U")), true);
@@ -10481,6 +10529,16 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
      * reach, and a profile the installer paired for bootstrap has none yet.
      */
     this.repoMissingReported = false;
+    /**
+     * Require a confirmed absence before offering Create. An unavailable
+     * repository may still exist.
+     */
+    this.noRepository = false;
+    /**
+     * Whether a status has said what the remote is. Until one has, an empty
+     * `lastRemoteUrl` means "not asked", and nothing is switched off for it.
+     */
+    this.remoteKnown = false;
     /** Remote URL of the repository as of the last status (already redacted by the runner). */
     this.lastRemoteUrl = "";
     /**
@@ -10578,6 +10636,9 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
         toggleTree: () => void this.setSharedPref({ treeView: !this.sharedPrefs.treeView }),
         folderAction: (group, folderPath, kind) => this.folderAction(group, folderPath, kind),
         openHistory: () => void this.openHistoryPanel(),
+        createRepository: () => void this.startRepositoryFromPanel("create"),
+        cloneRepository: () => void this.startRepositoryFromPanel("clone"),
+        addRemote: () => this.promptSetRemote(),
         finishInProgressOp: (kind) => kind === "merge" ? void this.cmdCommit() : void this.cmdContinueRebase(),
         abortInProgressOp: (kind) => kind === "merge" ? void this.cmdAbortMerge() : void this.cmdAbortRebase(),
         cancel: () => void this.cmdCancel(),
@@ -10587,7 +10648,10 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
         stage: (p) => void this.cmdStageFile(p),
         unstage: (p) => void this.cmdUnstageFile(p),
         discard: (p, group) => this.discardPath(p, group),
-        syncState: () => this.pushStatusToView(),
+        syncState: () => {
+          this.pushStatusToView();
+          if (!this.lastStatus) void this.probeRepository();
+        },
         panelShown: () => void this.refreshStatusIfStale(),
         openOutput: () => void this.openOutputPanel(),
         showChangeWords: () => this.sharedPrefs.showChangeWords,
@@ -12103,6 +12167,58 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
         return "this vault";
     }
   }
+  /** Look for the repository and tell the panel when the answer changed. */
+  async probeRepository() {
+    let missing = false;
+    const canLook = this.bridgeKind === "direct" ? this.deviceSettings.enabledOnThisDevice && this.desktop !== null : import_obsidian17.Platform.isAndroidApp;
+    if (canLook) {
+      try {
+        missing = !await this.vaultHasRepository();
+      } catch {
+        missing = false;
+      }
+    }
+    if (missing === this.noRepository) return;
+    this.noRepository = missing;
+    this.pushStatusToView();
+  }
+  /**
+   * The empty panel's two buttons. A phone that is not paired yet goes
+   * through the first-run window, which pairs before it creates or clones.
+   */
+  async startRepositoryFromPanel(mode) {
+    if (this.bridgeKind !== "direct" && this.deviceSettings.authToken === "") {
+      await this.cmdSetupRepository();
+      return;
+    }
+    if (mode === "create") await this.cmdCreateRepository();
+    else await this.cmdCloneRepository();
+  }
+  /** The repository has no remote, by the last status that was read. */
+  noRemote() {
+    return this.lastStatus !== null && this.remoteKnown && this.lastRemoteUrl === "";
+  }
+  /**
+   * Fetch, pull, push and sync have nowhere to go without a remote. Said
+   * before git is asked, with the way out on the same window. An automatic
+   * caller gets a log line and no window.
+   */
+  refuseWithoutRemote(action, silent) {
+    if (!this.noRemote()) return false;
+    this.log.add("info", action, "Not run: this repository has no remote.");
+    if (!silent) {
+      new ResultModal(
+        this.app,
+        "No remote yet",
+        [
+          `${action.charAt(0).toUpperCase()}${action.slice(1)} needs a remote, and this repository has none.`,
+          "Committing works without one. Add a remote to sync with other devices."
+        ],
+        { actions: [{ label: "Add a remote", cta: true, keepOpen: true, onClick: () => this.promptSetRemote() }] }
+      ).open();
+    }
+    return true;
+  }
   /**
    * The folder a NEW pairing would put the repository in, typed by the user,
    * checked before it goes anywhere near a claim. Returns the normalised
@@ -12457,6 +12573,9 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
    */
   afterRemoteSet(url, d) {
     const shown = redactRemoteUrl(url);
+    this.lastRemoteUrl = shown;
+    this.remoteKnown = true;
+    this.pushStatusToView();
     const remoteBranches = (d.remoteBranches ?? "").split("\n").filter((b) => b.trim() !== "");
     const localCommits = d.localCommits === "true";
     if (d.remoteReachable !== "true") {
@@ -13097,7 +13216,12 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
         failureDetail(result)
       );
       this.lastVerdict = result.ok ? `${action} finished` : `${action} failed: ${result.error?.message ?? `exit ${result.exitCode}`}`;
-      if (!result.ok && result.error?.code === "REPO_MISSING") this.repoMissingReported = true;
+      if (!result.ok && result.error?.code === "REPO_MISSING") {
+        this.repoMissingReported = true;
+        await this.probeRepository();
+      } else if (result.ok && this.noRepository) {
+        await this.probeRepository();
+      }
       if (!result.ok && result.error?.code === "REPO_MISSING" && action !== "status" && !await this.vaultHasRepository()) {
         this.log.add("info", action, "No repository in this vault; opening the repository setup window.");
         await this.cmdSetupRepository();
@@ -13666,6 +13790,7 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
   }
   /** Hide (exclude=true) or materialize a path via non-cone sparse patterns. */
   async cmdSparseExclude(path, exclude, skipConfirm = false) {
+    if (!exclude && this.releaseStaleSparseProtection(path)) return;
     const go = async () => {
       const result = await this.runOperation(exclude ? "sparse-exclude-add" : "sparse-exclude-remove", { path });
       if (!result) return;
@@ -13698,6 +13823,24 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
     } else {
       await go();
     }
+  }
+  /**
+   * Only flag a mismatch when status confirms that a protected path is no longer
+   * hidden.
+   */
+  releaseStaleSparseProtection(path) {
+    const sparse = this.lastStatus?.sparse;
+    if (!sparse || !this.deviceSettings.derivedProtectedPaths.includes(path)) return false;
+    const hidden = sparse.enabled ? sparseExclusionPaths(sparse.patterns) : [];
+    if (hidden.includes(path)) return false;
+    const before = this.ruleListsStamp();
+    const remaining = this.deviceSettings.derivedProtectedPaths.filter((p) => p !== path);
+    this.deviceSettings = this.store.write({ derivedProtectedPaths: remaining });
+    this.log.add("info", "sparse", `Protection released for ${path}: the repository no longer hides it.`);
+    new import_obsidian17.Notice(`No longer protected: ${path}. This repository was not hiding it any more.`);
+    this.refreshRulePagesIfChanged(before);
+    this.pushStatusToView();
+    return true;
   }
   /**
    * Add/remove a line in .git/info/exclude (device-local ignore, via the runner).
@@ -14562,7 +14705,10 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
   }
   /** Parse the status fields every mutating action returns and refresh UI. */
   absorbStatusData(d) {
-    if (typeof d.remoteUrl === "string") this.lastRemoteUrl = d.remoteUrl;
+    if (typeof d.remoteUrl === "string") {
+      this.lastRemoteUrl = d.remoteUrl;
+      this.remoteKnown = true;
+    }
     if (typeof d.nestedExcluded === "string" && d.nestedExcluded !== "") {
       const folders = d.nestedExcluded.split("\n");
       this.log.add("info", "exclude-add", `Nested repositories excluded on this device: ${folders.join(", ")}`);
@@ -14599,7 +14745,10 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
   absorbStatusParts(d) {
     this.absorbGitignoreList(d.gitignoreList);
     this.absorbExcludeList(d.excludeList);
-    if (d.branchInfo) this.repoMissingReported = false;
+    if (d.branchInfo) {
+      this.repoMissingReported = false;
+      this.noRepository = false;
+    }
     if (typeof d.rescueBranches === "string") this.offerRescueCleanup(d.rescueBranches);
     if (!d.branchInfo) return;
     const status = parseStatusPorcelainV2(d.branchInfo);
@@ -15259,6 +15408,7 @@ ${procs.join("\n")}`
     else new import_obsidian17.Notice(`Cannot open ${path} (not found in vault).`);
   }
   async cmdFetch() {
+    if (this.refuseWithoutRemote("fetch", false)) return;
     const result = await this.runOperation("fetch");
     if (!result) return;
     if (!result.ok) return this.renderMutationError("Native Git: fetch failed", result);
@@ -15274,7 +15424,9 @@ ${procs.join("\n")}`
   allowedSteps(automatic = false) {
     const s = this.deviceSettings;
     const allowed = { pull: s.allowPull, commit: s.allowCommit, push: s.allowPush };
-    return automatic ? allowedForAutomatic(allowed, this.pushDeniedRemote() !== "") : allowed;
+    if (!automatic) return allowed;
+    const reachable = this.noRemote() ? { pull: false, commit: allowed.commit, push: false } : allowed;
+    return allowedForAutomatic(reachable, this.pushDeniedRemote() !== "");
   }
   /** The remote that last refused a push from this device for lack of rights, or "". */
   pushDeniedRemote() {
@@ -15418,6 +15570,7 @@ ${err?.message ?? ""}`)) return;
   }
   async cmdPull(silent = false) {
     if (!this.deviceSettings.allowPull) return this.refuseSwitchedOff("pull", silent);
+    if (this.refuseWithoutRemote("pull", silent)) return;
     const result = await this.runOperation("pull", {
       protectedPaths: this.effectiveProtectedPaths()
     });
@@ -15544,6 +15697,7 @@ ${err?.message ?? ""}`)) return;
   }
   async cmdPush() {
     if (!this.deviceSettings.allowPush) return this.refuseSwitchedOff("push", false);
+    if (this.refuseWithoutRemote("push", false)) return;
     const result = await this.runOperation("push", {
       protectedPaths: this.effectiveProtectedPaths()
     });
@@ -15582,19 +15736,25 @@ ${err?.message ?? ""}`)) return;
     this.store.setValue(RECENT_COMMIT_MESSAGES_KEY, JSON.stringify(next));
   }
   async cmdSync(message, silent = false) {
+    const localOnly = silent && this.noRemote();
+    if (!localOnly && this.refuseWithoutRemote("sync", false)) return;
     if (!await this.guardPathLimits()) return;
     const mergeMsg = this.lastStatus?.mergeInProgress ? this.lastStatus.mergeMsg : void 0;
     const editsAtStart = this.editCount;
     const plan = planSync(this.allowedSteps(silent));
     if (plan.kind === "none") {
-      this.log.add("info", "sync", "Not run: pull, commit and push are all switched off on this device.");
+      this.log.add(
+        "info",
+        "sync",
+        localOnly ? "Not run: this repository has no remote, and commit is switched off or held back on this device." : "Not run: pull, commit and push are all switched off on this device."
+      );
       if (!silent) {
         new import_obsidian17.Notice("Native Git: pull, commit and push are all switched off on this device (Settings, Automatic actions).");
       }
       return;
     }
     if (plan.kind === "steps") {
-      return this.runSyncSteps(plan.steps, message ?? mergeMsg ?? this.renderedSlotMessage("sync"), silent, editsAtStart);
+      return this.runSyncSteps(plan.steps, message ?? mergeMsg ?? this.renderedSlotMessage("sync"), silent, editsAtStart, localOnly);
     }
     const result = await this.runOperation("sync", {
       protectedPaths: this.effectiveProtectedPaths(),
@@ -15627,7 +15787,7 @@ ${err?.message ?? ""}`)) return;
    * Run permitted steps in sync order when the device cannot perform a full
    * sync.
    */
-  async runSyncSteps(steps, message, silent, editsAtStart) {
+  async runSyncSteps(steps, message, silent, editsAtStart, noRemote = false) {
     const done = [];
     for (const step of steps) {
       const args = { protectedPaths: this.effectiveProtectedPaths() };
@@ -15646,7 +15806,7 @@ ${err?.message ?? ""}`)) return;
       this.editsSyncedUpTo = Math.max(this.editsSyncedUpTo, editsAtStart);
     }
     const skipped = ["pull", "commit", "push"].filter((s) => !steps.includes(s));
-    const summary = `Done: ${done.join(", ")}. Switched off on this device: ${skipped.join(", ")}.`;
+    const summary = noRemote ? `Done: ${done.join(", ")}. No remote, so nothing was pulled or pushed.` : `Done: ${done.join(", ")}. Switched off on this device: ${skipped.join(", ")}.`;
     this.log.add("info", "sync", `Partial sync. ${summary}`);
     if (silent) this.notify(`Native Git: ${done.join(", ")}.`);
     else this.reportSuccess("Native Git: partial sync", [summary]);
@@ -16820,7 +16980,9 @@ ${(d.fsckMissing ?? "").trim()}` : "still missing: nothing"
       rowsPerGroup: this.deviceSettings.rowsPerGroup,
       lastSyncAt: this.store.getValue(LAST_SYNC_KEY) ?? void 0,
       fetchedAt: this.lastStatus?.fetchedAt,
-      bridge: this.bridgeLabel(false)
+      bridge: this.bridgeLabel(false),
+      repoMissing: this.noRepository,
+      noRemote: this.noRemote()
     };
     for (const leaf of leaves) {
       const view = leaf.view;

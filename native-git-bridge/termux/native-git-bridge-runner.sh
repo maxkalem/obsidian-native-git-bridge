@@ -2415,6 +2415,9 @@ trim_diff_to_hunks() {
 # against its parent (history view). Still no ranges, no refs, no pathspecs.
 valid_commitish() { printf '%s' "$1" | grep -Eq '^(HEAD|[0-9a-fA-F]{4,40})\^?$'; }
 
+# An unborn branch has an empty history.
+head_is_born() { git rev-parse --verify -q HEAD >/dev/null 2>&1; }
+
 # git log --follow with rename tracking; fields separated by \x1f, records by \x1e,
 # plus --name-status lines so the TS side knows the file's path AT each commit.
 action_file_log() {
@@ -2432,6 +2435,9 @@ action_file_log() {
   # both paths of a rename), the numstat line the added/deleted counts, which
   # is what the file-history view shows per commit. Requesting only
   # --name-status loses the counts; only --numstat loses added-vs-modified.
+  if ! head_is_born; then
+    DATA=$(obj_from_fields log "" path "$path" limit "$limit" skip "$skip"); return 0
+  fi
   if ! run_git log --follow --raw --numstat --max-count="$limit" --skip="$skip" \
       --format='%x1e%H%x1f%cI%x1f%an%x1f%s' -- "$path"; then
     ERROR=$(err_json GIT_FAILED "git log failed." "$GIT_OUT" "$GIT_ERR"); return 1
@@ -2451,6 +2457,9 @@ action_repo_log() {
   [ "$limit" -gt 100 ] && limit=100
   [ "$limit" -lt 1 ] && limit=1
   printf '%s' "$skip" | grep -Eq '^[0-9]{1,6}$' || skip=0
+  if ! head_is_born; then
+    DATA=$(obj_from_fields log "" limit "$limit" skip "$skip"); return 0
+  fi
   if ! run_git log --name-status --find-renames --max-count="$limit" --skip="$skip" \
       --format='%x1e%H%x1f%cI%x1f%an%x1f%s'; then
     ERROR=$(err_json GIT_FAILED "git log failed." "$GIT_OUT" "$GIT_ERR"); return 1
@@ -3531,6 +3540,14 @@ git_version_num() { # "git version 2.55.0" -> 255; unparsable -> 0
   git version 2>/dev/null | awk '{ n = split($3, v, "."); if (n < 2) print 0; else print v[1] * 100 + v[2] }'
 }
 
+# The size of all packs, in KiB, as git counts it; 0 when it cannot be read.
+packed_kb() {
+  local kb
+  kb="$(git count-objects -v 2>/dev/null | awk '$1 == "size-pack:" { print $2; exit }')"
+  case "$kb" in ''|*[!0-9]*) kb=0 ;; esac
+  printf '%s' "$kb"
+}
+
 # Mark the repository as a permanent partial clone (blob:none): the same
 # marking that object recovery uses temporarily. Blobs are fetched when something needs them, and blobs of files a
 # sparse checkout hides are never fetched at all. Two follow-up steps run only
@@ -3554,7 +3571,7 @@ action_repo_partial_enable() {
   # never had. With anything unpushed, the shed waits; the marking itself is
   # still safe, because on-demand fetching only ever concerns objects git no
   # longer holds.
-  local shed=false prefetched=false gitv unpushed
+  local shed=false prefetched=false gitv unpushed before
   gitv="$(git_version_num)"
   unpushed="$(git rev-list --count --branches --not --remotes 2>/dev/null || echo 0)"
   case "$unpushed" in ''|*[!0-9]*) unpushed=0 ;; esac
@@ -3562,7 +3579,11 @@ action_repo_partial_enable() {
     progress_note "partial: NOT shedding local content — $unpushed unpushed commit(s) hold data the remote cannot give back; push them (or delete a leftover rescue branch) and run the storage cleanup"
   elif [ "$gitv" -ge 242 ]; then # repack --filter, git 2.42+
     progress_note "partial: shedding blob content the filter no longer keeps (git repack --filter)"
-    run_git repack -a -d --filter=blob:none && shed=true
+    # "Shed" means the packs got smaller, not that the command returned:
+    # git 2.43 and 2.45 answer a filtered repack by moving the filtered
+    # content into a pack of its own and deleting none of it.
+    before="$(packed_kb)"
+    if run_git repack -a -d --filter=blob:none && [ "$(packed_kb)" -lt "$before" ]; then shed=true; fi
   fi
   if [ "$gitv" -ge 249 ]; then # git backfill, 2.49+
     progress_note "partial: prefetching the current checkout's content (git backfill --sparse)"
