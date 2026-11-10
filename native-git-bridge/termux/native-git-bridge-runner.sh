@@ -4018,6 +4018,17 @@ action_set_remote() {
   fi
   NGB_NET_TIMEOUT="$saved"
   git rev-parse --verify -q HEAD >/dev/null 2>&1 && local_commits=true
+  # A branch that follows nothing cannot be pulled. When the remote has a
+  # branch of the same name, follow it, the way a clone would have. Whether
+  # the two histories can be merged is still git's call at pull time.
+  local cur
+  cur="$(git symbolic-ref --short -q HEAD 2>/dev/null || true)"
+  if [ "$local_commits" = "true" ] && [ -n "$cur" ] &&
+     [ -z "$(git config --get "branch.$cur.remote" 2>/dev/null || true)" ] &&
+     printf '%s\n' "$remote_branches" | grep -Fxq -- "$cur"; then
+    git config "branch.$cur.remote" origin &&
+      git config "branch.$cur.merge" "refs/heads/$cur" || true
+  fi
   collect_status_fields
   DATA=$(merge_data "$DATA" "$(obj_from_fields \
     remoteSet "true" \

@@ -389,6 +389,14 @@ const LAST_SYNC_KEY = "last-sync";
 /** This device's typed commit messages (JSON array, newest first). */
 const RECENT_COMMIT_MESSAGES_KEY = "recent-commit-messages";
 
+/** The actions that need a remote. */
+type RemoteAction = "sync" | "fetch" | "pull" | "push";
+/** What to run once the remote that an action was missing is saved. */
+interface RemoteResume {
+  action: RemoteAction;
+  run: () => void;
+}
+
 export default class NativeGitBridgePlugin extends Plugin {
   store!: DeviceLocalSettingsStore;
   deviceSettings!: DeviceLocalSettings;
@@ -1356,6 +1364,26 @@ export default class NativeGitBridgePlugin extends Plugin {
   }
 
   // --------------------------------------------------------------- messaging
+
+  /** Whether the Git panel is on screen right now (open and not behind another tab). */
+  statusPanelVisible(): boolean {
+    return this.app.workspace.getLeavesOfType(NGB_STATUS_VIEW).some((leaf) => {
+      const el = (leaf.view as { containerEl?: HTMLElement } | undefined)?.containerEl;
+      return el !== undefined && el.isConnected && el.offsetParent !== null;
+    });
+  }
+
+  /**
+   * Avoid duplicating the visible panel's staging feedback. Always record the
+   * result in the log.
+   */
+  private notifyStaging(message: string): void {
+    if (this.statusPanelVisible()) {
+      this.log.add("info", "notify", message);
+      return;
+    }
+    this.notify(message);
+  }
 
   /**
    * Route a short informational message according to the device setting.
@@ -2453,23 +2481,15 @@ export default class NativeGitBridgePlugin extends Plugin {
   }
 
   /**
-   * Fetch, pull, push and sync have nowhere to go without a remote. Said
-   * before git is asked, with the way out on the same window. An automatic
-   * caller gets a log line and no window.
+   * Check for a remote before running network commands. Automatic requests log
+   * the problem without opening a dialog.
    */
-  private refuseWithoutRemote(action: string, silent: boolean): boolean {
+  private refuseWithoutRemote(action: RemoteAction, silent: boolean, resume?: () => void): boolean {
     if (!this.noRemote()) return false;
     this.log.add("info", action, "Not run: this repository has no remote.");
     if (!silent) {
-      new ResultModal(
-        this.app,
-        "No remote yet",
-        [
-          `${action.charAt(0).toUpperCase()}${action.slice(1)} needs a remote, and this repository has none.`,
-          "Committing works without one. Add a remote to sync with other devices.",
-        ],
-        { actions: [{ label: "Add a remote", cta: true, keepOpen: true, onClick: () => this.promptSetRemote() }] }
-      ).open();
+      new Notice(`No remote is set. Add one to ${action}.`);
+      this.promptSetRemote(resume ? { action, run: resume } : undefined);
     }
     return true;
   }
@@ -2748,7 +2768,7 @@ export default class NativeGitBridgePlugin extends Plugin {
     ).open();
   }
 
-  private promptSetRemote(): void {
+  private promptSetRemote(resume?: RemoteResume): void {
     new CommitMessageModal(
       this.app,
       {
@@ -2770,7 +2790,7 @@ export default class NativeGitBridgePlugin extends Plugin {
         if (!result) return;
         if (!result.ok) return this.renderMutationError("Native Git: set remote failed", result);
         this.absorbStatusData(result.data ?? {});
-        this.afterRemoteSet(verdict.url, result.data ?? {});
+        this.afterRemoteSet(verdict.url, result.data ?? {}, resume);
       }
     ).open();
   }
@@ -2869,7 +2889,7 @@ export default class NativeGitBridgePlugin extends Plugin {
    * local repository has no commits yet, the remote's history can simply be
    * taken over, which lands in exactly the state cloning would have produced.
    */
-  private afterRemoteSet(url: string, d: Record<string, string>): void {
+  private afterRemoteSet(url: string, d: Record<string, string>, resume?: RemoteResume): void {
     const shown = redactRemoteUrl(url);
     // The answer to set-remote need not repeat the URL, and the panel's
     // network buttons wait on it.
@@ -2878,6 +2898,19 @@ export default class NativeGitBridgePlugin extends Plugin {
     this.pushStatusToView();
     const remoteBranches = (d.remoteBranches ?? "").split("\n").filter((b) => b.trim() !== "");
     const localCommits = d.localCommits === "true";
+    // Resume the original operation after adding a usable remote. Keep setup
+    // open when the repository still needs initialization.
+    if (resume && d.remoteReachable === "true") {
+      const empty = remoteBranches.length === 0;
+      const fits = empty
+        ? resume.action === "sync" || (resume.action === "push" && localCommits)
+        : localCommits;
+      if (fits) {
+        new Notice(`Remote saved: ${shown}.`);
+        resume.run();
+        return;
+      }
+    }
     if (d.remoteReachable !== "true") {
       new ResultModal(this.app, "Remote saved", [
         `Origin is now ${shown}.`,
@@ -5585,6 +5618,9 @@ export default class NativeGitBridgePlugin extends Plugin {
       this.offerSparseReconcile(missing, derived);
       return;
     }
+    // Everything protected is hidden again, so the question is settled. If
+    // the same path comes back later, that is a new event and is asked anew.
+    this.sparseReconcileOffered.clear();
     if (derived.length === prev.length && derived.every((p, i) => p === prev[i])) return;
     this.deviceSettings = this.store.write({ derivedProtectedPaths: derived });
     this.log.add(
@@ -6300,7 +6336,7 @@ export default class NativeGitBridgePlugin extends Plugin {
   }
 
   async cmdFetch(): Promise<void> {
-    if (this.refuseWithoutRemote("fetch", false)) return;
+    if (this.refuseWithoutRemote("fetch", false, () => void this.cmdFetch())) return;
     const result = await this.runOperation("fetch");
     if (!result) return;
     if (!result.ok) return this.renderMutationError("Native Git: fetch failed", result);
@@ -6483,7 +6519,7 @@ export default class NativeGitBridgePlugin extends Plugin {
 
   async cmdPull(silent = false): Promise<void> {
     if (!this.deviceSettings.allowPull) return this.refuseSwitchedOff("pull", silent);
-    if (this.refuseWithoutRemote("pull", silent)) return;
+    if (this.refuseWithoutRemote("pull", silent, () => void this.cmdPull())) return;
     const result = await this.runOperation("pull", {
       protectedPaths: this.effectiveProtectedPaths(),
     });
@@ -6636,7 +6672,7 @@ export default class NativeGitBridgePlugin extends Plugin {
 
   async cmdPush(): Promise<void> {
     if (!this.deviceSettings.allowPush) return this.refuseSwitchedOff("push", false);
-    if (this.refuseWithoutRemote("push", false)) return;
+    if (this.refuseWithoutRemote("push", false, () => void this.cmdPush())) return;
     const result = await this.runOperation("push", {
       protectedPaths: this.effectiveProtectedPaths(),
     });
@@ -6689,7 +6725,7 @@ export default class NativeGitBridgePlugin extends Plugin {
     // An automatic sync without a remote goes on and commits (see
     // `allowedSteps`); a person pressing Sync is told what is missing.
     const localOnly = silent && this.noRemote();
-    if (!localOnly && this.refuseWithoutRemote("sync", false)) return;
+    if (!localOnly && this.refuseWithoutRemote("sync", false, () => void this.cmdSync(message))) return;
     if (!(await this.guardPathLimits())) return;
     // Use Git's prepared message when completing a merge. Ordinary sync uses the
     // rendered template.
@@ -8620,7 +8656,7 @@ export default class NativeGitBridgePlugin extends Plugin {
     if (!result) return;
     if (!result.ok) return this.renderMutationError("Native Git: stage all failed", result);
     this.absorbStatusData(result.data ?? {});
-    this.notify("Staged all permitted changes (protected paths excluded).");
+    this.notifyStaging("Staged all permitted changes (protected paths excluded).");
   }
 
   async cmdUnstageAll(): Promise<void> {
@@ -8630,7 +8666,7 @@ export default class NativeGitBridgePlugin extends Plugin {
     if (!result) return;
     if (!result.ok) return this.renderMutationError("Native Git: unstage all failed", result);
     this.absorbStatusData(result.data ?? {});
-    this.notify("Unstaged all changes.");
+    this.notifyStaging("Unstaged all changes.");
   }
 
   async cmdStageFile(path: string, mode: "all" | "update" = "all"): Promise<void> {
@@ -8719,7 +8755,7 @@ export default class NativeGitBridgePlugin extends Plugin {
       if (!result.ok) return this.renderMutationError("Native Git: stage failed", result);
       this.absorbStatusData(result.data ?? {});
     }
-    this.notify(`Staged ${paths.length} new entr${paths.length === 1 ? "y" : "ies"}.`);
+    this.notifyStaging(`Staged ${paths.length} new entr${paths.length === 1 ? "y" : "ies"}.`);
   }
 
   /**

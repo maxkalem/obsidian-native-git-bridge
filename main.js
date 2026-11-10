@@ -1,6 +1,6 @@
 /*
 Obsidian Native Git Bridge - bundled output.
-Build: 261214.1836392
+Build: 261215.0013440
 */
 "use strict";
 var __defProp = Object.defineProperty;
@@ -37,7 +37,7 @@ var import_obsidian17 = require("obsidian");
 // src/constants.ts
 var PLUGIN_ID = "native-git-bridge";
 var PROTOCOL_VERSION = 1;
-var BUILD_STAMP = true ? "261214.1836392" : "dev";
+var BUILD_STAMP = true ? "261215.0013440" : "dev";
 var RUNNER_MIN_VERSION = 12;
 var RUNNER_SHIPPED_VERSION = 18;
 var COMPANION_MIN_VERSION = "0.4.1";
@@ -4155,6 +4155,11 @@ async function actionSetRemote(req, deps) {
   const reachable = listed.code === 0;
   const remoteBranches = reachable ? listed.stdout.split(/\r?\n/).map((l) => /refs\/heads\/(.+)$/.exec(l)?.[1] ?? "").filter((b) => b !== "").join("\n") : "";
   const localCommits = (await git(deps, ["rev-parse", "--verify", "-q", "HEAD"])).code === 0;
+  const cur = await out(deps, ["symbolic-ref", "--short", "-q", "HEAD"]);
+  if (localCommits && cur !== "" && remoteBranches.split("\n").includes(cur) && await out(deps, ["config", "--get", `branch.${cur}.remote`]) === "") {
+    await git(deps, ["config", `branch.${cur}.remote`, "origin"]);
+    await git(deps, ["config", `branch.${cur}.merge`, `refs/heads/${cur}`]);
+  }
   return {
     ...await collectStatusFields(deps),
     remoteSet: "true",
@@ -6411,10 +6416,9 @@ var StatusView = class extends import_obsidian9.ItemView {
       const b = bar.createEl("button", { cls: "clickable-icon ngb-sv-icon" });
       if (needsRemote && noRemote) {
         b.setAttribute("aria-label", `${tooltip}: add a remote first`);
-        b.setAttribute("aria-disabled", "true");
-        b.disabled = true;
         b.addClass("ngb-sv-icon-off");
         (0, import_obsidian9.setIcon)(b, icon);
+        b.addEventListener("click", cb);
         return;
       }
       b.setAttribute("aria-label", tooltip);
@@ -11270,6 +11274,24 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
     this.activeCancel?.cancel();
   }
   // --------------------------------------------------------------- messaging
+  /** Whether the Git panel is on screen right now (open and not behind another tab). */
+  statusPanelVisible() {
+    return this.app.workspace.getLeavesOfType(NGB_STATUS_VIEW).some((leaf) => {
+      const el = leaf.view?.containerEl;
+      return el !== void 0 && el.isConnected && el.offsetParent !== null;
+    });
+  }
+  /**
+   * Avoid duplicating the visible panel's staging feedback. Always record the
+   * result in the log.
+   */
+  notifyStaging(message) {
+    if (this.statusPanelVisible()) {
+      this.log.add("info", "notify", message);
+      return;
+    }
+    this.notify(message);
+  }
   /**
    * Route a short informational message according to the device setting.
    * Failures never go through here — they always surface as a modal.
@@ -12199,23 +12221,15 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
     return this.lastStatus !== null && this.remoteKnown && this.lastRemoteUrl === "";
   }
   /**
-   * Fetch, pull, push and sync have nowhere to go without a remote. Said
-   * before git is asked, with the way out on the same window. An automatic
-   * caller gets a log line and no window.
+   * Check for a remote before running network commands. Automatic requests log
+   * the problem without opening a dialog.
    */
-  refuseWithoutRemote(action, silent) {
+  refuseWithoutRemote(action, silent, resume) {
     if (!this.noRemote()) return false;
     this.log.add("info", action, "Not run: this repository has no remote.");
     if (!silent) {
-      new ResultModal(
-        this.app,
-        "No remote yet",
-        [
-          `${action.charAt(0).toUpperCase()}${action.slice(1)} needs a remote, and this repository has none.`,
-          "Committing works without one. Add a remote to sync with other devices."
-        ],
-        { actions: [{ label: "Add a remote", cta: true, keepOpen: true, onClick: () => this.promptSetRemote() }] }
-      ).open();
+      new import_obsidian17.Notice(`No remote is set. Add one to ${action}.`);
+      this.promptSetRemote(resume ? { action, run: resume } : void 0);
     }
     return true;
   }
@@ -12454,7 +12468,7 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
       }
     ).open();
   }
-  promptSetRemote() {
+  promptSetRemote(resume) {
     new CommitMessageModal(
       this.app,
       {
@@ -12476,7 +12490,7 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
         if (!result) return;
         if (!result.ok) return this.renderMutationError("Native Git: set remote failed", result);
         this.absorbStatusData(result.data ?? {});
-        this.afterRemoteSet(verdict.url, result.data ?? {});
+        this.afterRemoteSet(verdict.url, result.data ?? {}, resume);
       }
     ).open();
   }
@@ -12571,13 +12585,22 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
    * local repository has no commits yet, the remote's history can simply be
    * taken over, which lands in exactly the state cloning would have produced.
    */
-  afterRemoteSet(url, d) {
+  afterRemoteSet(url, d, resume) {
     const shown = redactRemoteUrl(url);
     this.lastRemoteUrl = shown;
     this.remoteKnown = true;
     this.pushStatusToView();
     const remoteBranches = (d.remoteBranches ?? "").split("\n").filter((b) => b.trim() !== "");
     const localCommits = d.localCommits === "true";
+    if (resume && d.remoteReachable === "true") {
+      const empty = remoteBranches.length === 0;
+      const fits = empty ? resume.action === "sync" || resume.action === "push" && localCommits : localCommits;
+      if (fits) {
+        new import_obsidian17.Notice(`Remote saved: ${shown}.`);
+        resume.run();
+        return;
+      }
+    }
     if (d.remoteReachable !== "true") {
       new ResultModal(this.app, "Remote saved", [
         `Origin is now ${shown}.`,
@@ -14804,6 +14827,7 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
       this.offerSparseReconcile(missing, derived);
       return;
     }
+    this.sparseReconcileOffered.clear();
     if (derived.length === prev.length && derived.every((p, i) => p === prev[i])) return;
     this.deviceSettings = this.store.write({ derivedProtectedPaths: derived });
     this.log.add(
@@ -15408,7 +15432,7 @@ ${procs.join("\n")}`
     else new import_obsidian17.Notice(`Cannot open ${path} (not found in vault).`);
   }
   async cmdFetch() {
-    if (this.refuseWithoutRemote("fetch", false)) return;
+    if (this.refuseWithoutRemote("fetch", false, () => void this.cmdFetch())) return;
     const result = await this.runOperation("fetch");
     if (!result) return;
     if (!result.ok) return this.renderMutationError("Native Git: fetch failed", result);
@@ -15570,7 +15594,7 @@ ${err?.message ?? ""}`)) return;
   }
   async cmdPull(silent = false) {
     if (!this.deviceSettings.allowPull) return this.refuseSwitchedOff("pull", silent);
-    if (this.refuseWithoutRemote("pull", silent)) return;
+    if (this.refuseWithoutRemote("pull", silent, () => void this.cmdPull())) return;
     const result = await this.runOperation("pull", {
       protectedPaths: this.effectiveProtectedPaths()
     });
@@ -15697,7 +15721,7 @@ ${err?.message ?? ""}`)) return;
   }
   async cmdPush() {
     if (!this.deviceSettings.allowPush) return this.refuseSwitchedOff("push", false);
-    if (this.refuseWithoutRemote("push", false)) return;
+    if (this.refuseWithoutRemote("push", false, () => void this.cmdPush())) return;
     const result = await this.runOperation("push", {
       protectedPaths: this.effectiveProtectedPaths()
     });
@@ -15737,7 +15761,7 @@ ${err?.message ?? ""}`)) return;
   }
   async cmdSync(message, silent = false) {
     const localOnly = silent && this.noRemote();
-    if (!localOnly && this.refuseWithoutRemote("sync", false)) return;
+    if (!localOnly && this.refuseWithoutRemote("sync", false, () => void this.cmdSync(message))) return;
     if (!await this.guardPathLimits()) return;
     const mergeMsg = this.lastStatus?.mergeInProgress ? this.lastStatus.mergeMsg : void 0;
     const editsAtStart = this.editCount;
@@ -17367,7 +17391,7 @@ ${(d.fsckMissing ?? "").trim()}` : "still missing: nothing"
     if (!result) return;
     if (!result.ok) return this.renderMutationError("Native Git: stage all failed", result);
     this.absorbStatusData(result.data ?? {});
-    this.notify("Staged all permitted changes (protected paths excluded).");
+    this.notifyStaging("Staged all permitted changes (protected paths excluded).");
   }
   async cmdUnstageAll() {
     const result = await this.runOperation("unstage-all", {
@@ -17376,7 +17400,7 @@ ${(d.fsckMissing ?? "").trim()}` : "still missing: nothing"
     if (!result) return;
     if (!result.ok) return this.renderMutationError("Native Git: unstage all failed", result);
     this.absorbStatusData(result.data ?? {});
-    this.notify("Unstaged all changes.");
+    this.notifyStaging("Unstaged all changes.");
   }
   async cmdStageFile(path, mode = "all") {
     const result = await this.runOperation("stage-file", {
@@ -17452,7 +17476,7 @@ ${(d.fsckMissing ?? "").trim()}` : "still missing: nothing"
       if (!result.ok) return this.renderMutationError("Native Git: stage failed", result);
       this.absorbStatusData(result.data ?? {});
     }
-    this.notify(`Staged ${paths.length} new entr${paths.length === 1 ? "y" : "ies"}.`);
+    this.notifyStaging(`Staged ${paths.length} new entr${paths.length === 1 ? "y" : "ies"}.`);
   }
   /**
    * The group's own context menu: the bulk versions of the per-file entries,

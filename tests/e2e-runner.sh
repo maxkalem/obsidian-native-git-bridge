@@ -1688,11 +1688,15 @@ echo "mine" > "$BOOT/PathOwn/note.md"
 brun >/dev/null
 PO_RT="$BOOT/PathOwn/.obsidian/plugins/native-git-bridge/runtime"
 PO_TOKEN="$(jq -r .token "$PO_RT/pairing.json")"; PO_PID="$(jq -r .profileId "$PO_RT/pairing.json")"
-breq "$PO_RT" "r-20260806T109000Z-po01" "$PO_TOKEN" init-repo "$PO_PID" '{"branch":"main","initialCommit":true,"message":"e2e: own history"}'
+# The local branch takes the remote's branch name, whatever this machine's
+# default is: following is by name.
+PO_BR="$(git -C "$ROOT/remote.git" symbolic-ref --short HEAD)"
+breq "$PO_RT" "r-20260806T109000Z-po01" "$PO_TOKEN" init-repo "$PO_PID" "{\"branch\":\"$PO_BR\",\"initialCommit\":true,\"message\":\"e2e: own history\"}"
 brun >/dev/null
 breq "$PO_RT" "r-20260806T109001Z-po02" "$PO_TOKEN" set-remote "$PO_PID" "{\"url\":\"file://$ROOT/remote.git\"}"
 brun >/dev/null
 check '[ "$(jq -r .data.localCommits "$PO_RT/results/r-20260806T109001Z-po02.json")" = "true" ]' "set-remote reports that this side has its own history"
+check '[ "$(git -C "$BOOT/PathOwn" config --get "branch.$PO_BR.remote")" = "origin" ] && [ "$(git -C "$BOOT/PathOwn" config --get "branch.$PO_BR.merge")" = "refs/heads/$PO_BR" ]' "set-remote makes the branch follow the remote branch of the same name"
 breq "$PO_RT" "r-20260806T109002Z-po03" "$PO_TOKEN" adopt-remote "$PO_PID" '{}'
 brun >/dev/null
 RES="$PO_RT/results/r-20260806T109002Z-po03.json"

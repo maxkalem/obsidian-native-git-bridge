@@ -3702,6 +3702,25 @@ describe("repository footprint (runner v14)", () => {
     expect(__modalTitles).not.toContain("Protected paths are no longer hidden");
   });
 
+  it("asks again when a path is hidden once more and then comes back", async () => {
+    const h = await loadPlugin();
+    await enableBridge(h);
+    h.useFastClient();
+    await h.plugin.updateDeviceSettings({ derivedProtectedPaths: ["Private/Hidden"] });
+    const gone = { sparseEnabled: "false", sparseList: "", skipWorktreeCount: "0" };
+    answeringStatus(h, 15, gone);
+    await h.plugin.cmdStatus(true);
+    expect(__modalTitles).toContain("Protected paths are no longer hidden");
+    // Hidden again: the question is settled.
+    answeringStatus(h, 15, { sparseEnabled: "true", sparseList: "/*\n!Private/Hidden/", skipWorktreeCount: "1" });
+    await h.plugin.cmdStatus(true);
+    // Unhidden outside the plugin a second time: a new event, asked anew.
+    __modalTitles.length = 0;
+    answeringStatus(h, 15, gone);
+    await h.plugin.cmdStatus(true);
+    expect(__modalTitles).toContain("Protected paths are no longer hidden");
+  });
+
   it("showing a protected path the repository no longer hides releases it without asking git", async () => {
     const h = await loadPlugin();
     await enableBridge(h);
@@ -3752,8 +3771,11 @@ describe("repository footprint (runner v14)", () => {
       () => h.plugin.cmdSync(),
     ]) {
       __modalTitles.length = 0;
+      __notices.length = 0;
       await run();
-      expect(__modalTitles).toContain("No remote yet");
+      // Said in a notice, and the window that takes the remote is already open.
+      expect(__notices.join(" ")).toContain("No remote is set");
+      expect(__modalTitles).toEqual(["Remote for this vault"]);
     }
     expect(asked).toBe(0);
   });
@@ -3775,7 +3797,66 @@ describe("repository footprint (runner v14)", () => {
     __modalTitles.length = 0;
     await h.plugin.cmdSync(undefined, true);
     expect(actions).toEqual(["commit"]);
-    expect(__modalTitles).not.toContain("No remote yet");
+    expect(__modalTitles).not.toContain("Remote for this vault");
+  });
+
+  it("runs the action that was missing a remote once the remote is saved", async () => {
+    const h = await loadPlugin();
+    await enableBridge(h);
+    h.useFastClient();
+    const p = h.plugin as Any;
+    const url = "https://example.com/vault.git";
+    const ran: string[] = [];
+    const resume = (action: string) => ({ action, run: () => ran.push(action) });
+    const both = { remoteReachable: "true", remoteBranches: "main", localCommits: "true" };
+    for (const action of ["sync", "fetch", "pull", "push"]) {
+      __modalTitles.length = 0;
+      __notices.length = 0;
+      p.afterRemoteSet(url, both, resume(action));
+      expect(__modalTitles).toEqual([]);
+      expect(__notices.join(" ")).toContain("Remote saved");
+    }
+    expect(ran).toEqual(["sync", "fetch", "pull", "push"]);
+    // An empty remote can take a push or a sync, and has nothing to fetch.
+    ran.length = 0;
+    const empty = { remoteReachable: "true", remoteBranches: "", localCommits: "true" };
+    for (const action of ["sync", "fetch", "pull", "push"]) p.afterRemoteSet(url, empty, resume(action));
+    expect(ran).toEqual(["sync", "push"]);
+    // Out of reach, or a repository to take over first: the window stays.
+    ran.length = 0;
+    __modalTitles.length = 0;
+    p.afterRemoteSet(url, { remoteReachable: "false" }, resume("fetch"));
+    p.afterRemoteSet(url, { remoteReachable: "true", remoteBranches: "main", localCommits: "false" }, resume("pull"));
+    expect(ran).toEqual([]);
+    expect(__modalTitles).toEqual(["Remote saved", "Remote saved — it already has content"]);
+    // Added from the panel's own button: nothing was asked for, nothing runs.
+    __modalTitles.length = 0;
+    p.afterRemoteSet(url, both);
+    expect(__modalTitles).toEqual(["Remote saved; histories are unrelated"]);
+  });
+
+  it("says what staging did in a notice only while the panel is out of sight", async () => {
+    const h = await loadPlugin();
+    await enableBridge(h);
+    h.useFastClient();
+    const p = h.plugin as Any;
+    h.runner.onTrigger = (id) => {
+      h.adapter.files.set(paths.resultFile(id), okStatusResult(id, 15, {}));
+    };
+    const logged = () =>
+      (p.log.list() as { message: string }[]).filter((e) => e.message.startsWith("Staged all")).length;
+    p.statusPanelVisible = () => false;
+    __notices.length = 0;
+    await h.plugin.cmdStageAll();
+    expect(__notices.join(" ")).toContain("Staged all permitted changes");
+    // On screen the file list has said it already, and a notice would lie
+    // over the toolbar and take the press meant for Commit.
+    p.statusPanelVisible = () => true;
+    __notices.length = 0;
+    await h.plugin.cmdStageAll();
+    await h.plugin.cmdUnstageAll();
+    expect(__notices).toEqual([]);
+    expect(logged()).toBe(2);
   });
 
   it("does not hold a repository with a remote back", async () => {
@@ -3785,7 +3866,7 @@ describe("repository footprint (runner v14)", () => {
     answeringStatus(h, 15, {});
     await h.plugin.cmdStatus(true);
     await h.plugin.cmdFetch();
-    expect(__modalTitles).not.toContain("No remote yet");
+    expect(__modalTitles).not.toContain("Remote for this vault");
   });
 
   it("keeps quiet while the sparse list still carries every protected path", async () => {

@@ -12,7 +12,8 @@ const leaf = {} as Any;
 function panel(over: Partial<StatusViewData>, calls: string[] = []): Any {
   const noop = () => undefined;
   const actions = {
-    refresh: noop, sync: () => calls.push("sync"), pull: noop, push: noop, fetch: noop, commit: noop,
+    refresh: noop, sync: () => calls.push("sync"), pull: () => calls.push("pull"), push: () => calls.push("push"),
+    fetch: () => calls.push("fetch"), commit: noop,
     stageAll: noop, unstageAll: noop, openLog: noop, toggleTree: noop, openHistory: noop,
     finishInProgressOp: noop, abortInProgressOp: noop, cancel: noop, openFile: noop,
     openDiff: noop, openConflict: noop, stage: noop, unstage: noop, discard: noop,
@@ -65,7 +66,7 @@ describe("the status panel without a repository", () => {
 describe("the status panel of a repository without a remote", () => {
   beforeEach(() => __resetObsidianMock());
 
-  it("switches off the four buttons that talk to a remote and keeps the rest", () => {
+  it("dims the four buttons that talk to a remote and keeps them pressable", () => {
     const calls: string[] = [];
     const c = panel({ noRemote: true }, calls);
     const bar = __findByClass(c, "ngb-sv-toolbar").children;
@@ -78,8 +79,14 @@ describe("the status panel of a repository without a remote", () => {
     ]);
     const on = bar.filter((b: Any) => !b.hasClass("ngb-sv-icon-off")).map(label);
     expect(on).toEqual(["Commit", "Stage all", "Unstage all", "Refresh status"]);
-    __fire(bar[0], "click");
-    expect(calls).toEqual([]);
+    // Dimmed, not dead: a press still reaches the plugin, which says what is
+    // missing and opens the window that takes the remote.
+    for (const b of bar) {
+      expect(b.disabled).not.toBe(true);
+      expect(b.getAttribute("aria-disabled")).toBeFalsy();
+    }
+    for (const b of bar.filter((x: Any) => x.hasClass("ngb-sv-icon-off"))) __fire(b, "click");
+    expect(calls).toEqual(["sync", "fetch", "pull", "push"]);
   });
 
   it("offers to add the remote", () => {

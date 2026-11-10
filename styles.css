@@ -157,7 +157,7 @@
 /* Equal widths so neither exit looks like the default on a narrow phone, and
    the labels truncate rather than wrap the row into two lines. */
 .ngb-sv-banner-actions {
-  display: flex; gap: var(--size-4-2); margin-top: var(--size-4-2);
+  display: flex; gap: var(--ngb-btn-gap); margin-top: var(--size-4-2);
 }
 .ngb-sv-banner-actions button {
   flex: 1 1 0; min-width: 0;
@@ -180,7 +180,7 @@
    set in a smaller font: this is the one control that must not be missed. */
 .ngb-sv-banner-compact { padding: var(--size-4-1) var(--size-4-2); }
 .ngb-sv-banner-compact .ngb-sv-banner-detail { margin-top: 2px; }
-.ngb-sv-banner-compact .ngb-sv-banner-actions { margin-top: var(--size-4-1); gap: var(--size-4-1); }
+.ngb-sv-banner-compact .ngb-sv-banner-actions { margin-top: var(--size-4-1); }
 .ngb-sv-banner-compact .ngb-sv-banner-actions button {
   padding-top: var(--size-4-1); padding-bottom: var(--size-4-1);
   height: auto; min-height: 0; line-height: 1.4;
@@ -473,6 +473,17 @@
 @media (prefers-reduced-motion: reduce) {
   .ngb-sv-file-busy { animation-duration: 2.4s; }
 }
+/*
+ * Increase gaps between adjacent actions on touch screens to reduce accidental
+ * taps.
+ */
+body { --ngb-btn-gap: var(--size-4-3); }
+body.is-mobile { --ngb-btn-gap: var(--size-4-4); }
+.ngb-buttons {
+  display: flex; flex-wrap: wrap; align-items: center;
+  gap: var(--ngb-btn-gap);
+  margin-top: var(--ngb-btn-gap);
+}
 .ngb-buttons-top { justify-content: flex-start; margin: 0 0 var(--size-4-2); }
 
 /* Install command block: must wrap inside narrow settings panes */
@@ -522,7 +533,7 @@
 .ngb-entry-row { display: flex; align-items: center; justify-content: space-between; gap: var(--size-4-2); padding: var(--size-2-2) 0; border-top: 1px solid var(--background-modifier-border); }
 .ngb-entry-text { font-family: var(--font-monospace); font-size: var(--font-smaller); overflow-wrap: anywhere; }
 .ngb-entry-row button, .ngb-add-row button { font-size: var(--font-ui-small); }
-.ngb-add-row { display: flex; gap: var(--size-4-2); margin-top: var(--size-4-2); }
+.ngb-add-row { display: flex; flex-wrap: wrap; gap: var(--ngb-btn-gap); margin-top: var(--size-4-2); }
 .ngb-add-row input { flex: 1 1 auto; }
 .ngb-invalid { color: var(--color-red, #e93147); font-size: var(--font-ui-small); }
 .ngb-settings-note { color: var(--text-muted); font-size: var(--font-ui-small); }
@@ -543,7 +554,7 @@
 /* The commit window's two dropdowns (Recent messages, Templates), side by
    side; the platform's own picker scrolls and keeps one open at a time.
    Entries APPEND to the message. */
-.ngb-msg-pick-row { display: flex; gap: var(--size-4-2); margin-top: var(--size-4-2); }
+.ngb-msg-pick-row { display: flex; gap: var(--ngb-btn-gap); margin-top: var(--size-4-2); }
 .ngb-msg-pick { flex: 1 1 0; min-width: 0; }
 /* The ? in the commit window's corner (mirrors the mobile action button's
    top-left slot on the OTHER side). */
@@ -707,7 +718,7 @@
 .ngb-hunk-bar {
   display: flex; flex-wrap: wrap; align-items: center;
   justify-content: flex-start;
-  gap: var(--size-4-1);
+  gap: var(--ngb-btn-gap);
   padding: var(--size-4-1) 0.5em var(--size-4-2);
   font-family: var(--font-interface);
   /* Pinned to the left edge of the horizontal scroller, like the number gutter
@@ -1126,7 +1137,7 @@
    phone: equal share of the width, small type, labels truncated instead of
    wrapped (the full text is in the aria-label and in the note below them). */
 .ngb-fix-row {
-  display: flex; gap: var(--size-4-2); margin: var(--size-4-2) 0;
+  display: flex; gap: var(--ngb-btn-gap); margin: var(--size-4-2) 0;
 }
 .ngb-fix-btn {
   flex: 1 1 0; min-width: 0;
@@ -1292,7 +1303,7 @@
 .ngb-setup-option.is-selected .ngb-setup-option-label::after { content: " \2713"; color: var(--interactive-accent); }
 .ngb-setup-option-desc { color: var(--text-muted); font-size: var(--font-ui-small); margin-top: var(--size-2-1); }
 .ngb-setup-url { width: 100%; }
-.ngb-setup-nav { display: flex; gap: var(--size-4-2); justify-content: flex-end; margin-top: var(--size-4-3); flex-wrap: wrap; }
+.ngb-setup-nav { display: flex; gap: var(--ngb-btn-gap); justify-content: flex-end; margin-top: var(--size-4-3); flex-wrap: wrap; }
 .ngb-setup-error { margin-top: var(--size-4-2); }
 
 /* A panel with no repository shows the two ways to get one and nothing else.
@@ -1306,11 +1317,12 @@
 .ngb-sv-empty p { margin: 0; }
 .ngb-sv-empty-title { font-weight: var(--font-semibold); }
 .ngb-sv-empty-actions {
-  display: flex; flex-direction: column; gap: var(--size-4-2);
+  display: flex; flex-direction: column; gap: var(--ngb-btn-gap);
   margin-top: var(--size-4-2); width: 100%; max-width: 16em;
 }
 /* No remote: the network buttons stay in their places, visibly off. */
-.ngb-sv-icon-off, .ngb-sv-icon-off:hover { opacity: 0.35; cursor: default; color: var(--text-faint); }
+.ngb-sv-icon-off { opacity: 0.4; color: var(--text-faint); }
+.ngb-sv-icon-off:hover { opacity: 0.7; }
 .ngb-sv-no-remote {
   display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
   gap: var(--size-4-2); margin-bottom: var(--size-4-3);

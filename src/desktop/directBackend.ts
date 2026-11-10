@@ -1430,6 +1430,19 @@ async function actionSetRemote(req: BridgeRequest, deps: DirectDeps): Promise<Re
         .join("\n")
     : "";
   const localCommits = (await git(deps, ["rev-parse", "--verify", "-q", "HEAD"])).code === 0;
+  // A branch that follows nothing cannot be pulled. When the remote has a
+  // branch of the same name, follow it, the way a clone would have. Whether
+  // the two histories can be merged is still git's call at pull time.
+  const cur = await out(deps, ["symbolic-ref", "--short", "-q", "HEAD"]);
+  if (
+    localCommits &&
+    cur !== "" &&
+    remoteBranches.split("\n").includes(cur) &&
+    (await out(deps, ["config", "--get", `branch.${cur}.remote`])) === ""
+  ) {
+    await git(deps, ["config", `branch.${cur}.remote`, "origin"]);
+    await git(deps, ["config", `branch.${cur}.merge`, `refs/heads/${cur}`]);
+  }
   return {
     ...(await collectStatusFields(deps)),
     remoteSet: "true",

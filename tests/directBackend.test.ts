@@ -1614,6 +1614,16 @@ describe.skipIf(!haveGit)("giving a vault a repository: create, remote, clone", 
     expect((await go(newVault(), "set-remote", { url: fileUrl(remote) })).error?.code).toBe("REPO_MISSING");
   });
 
+  it("makes a branch with commits follow the remote's branch of the same name", async () => {
+    const vault = newVault();
+    await go(vault, "init-repo", { branch: "main" });
+    identify(vault);
+    expect((await go(vault, "commit", { message: "own history" })).ok).toBe(true);
+    expect((await go(vault, "set-remote", { url: fileUrl(remote) })).ok).toBe(true);
+    expect(run(vault, "config", "--get", "branch.main.remote").trim()).toBe("origin");
+    expect(run(vault, "config", "--get", "branch.main.merge").trim()).toBe("refs/heads/main");
+  });
+
   it("takes a remote's history into a new repository and keeps the vault's own files", async () => {
     const vault = newVault();
     await go(vault, "init-repo", { branch: "main" });

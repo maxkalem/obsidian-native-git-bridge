@@ -83,7 +83,7 @@ export interface StatusViewData {
   repoMissing?: boolean;
   /**
    * The repository has no remote, as a status reported it. Sync, fetch, pull
-   * and push are switched off and the panel offers to add one.
+   * and push are dimmed and lead to adding one, and the panel offers it too.
    */
   noRemote?: boolean;
 }
@@ -448,17 +448,18 @@ export class StatusView extends ItemView {
       actionName?: string,
       /** Activity animation: rotation is reserved for refresh. */
       anim: "spin" | "pulse" | "sweep-down" | "sweep-up" = "pulse",
-      /** Talks to the remote, so it is off while the repository has none. */
+      /** Talks to the remote, so it is dimmed while the repository has none. */
       needsRemote = false
     ) => {
       if (!bar) return;
       const b = bar.createEl("button", { cls: "clickable-icon ngb-sv-icon" });
       if (needsRemote && noRemote) {
+        // Dimmed, not dead: pressing it says what is missing and opens the
+        // window that takes the remote.
         b.setAttribute("aria-label", `${tooltip}: add a remote first`);
-        b.setAttribute("aria-disabled", "true");
-        b.disabled = true;
         b.addClass("ngb-sv-icon-off");
         setIcon(b, icon);
+        b.addEventListener("click", cb);
         return;
       }
       b.setAttribute("aria-label", tooltip);
