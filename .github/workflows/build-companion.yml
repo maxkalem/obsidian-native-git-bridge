@@ -15,8 +15,6 @@ jobs:
           distribution: temurin
           java-version: "17"
       - uses: gradle/actions/setup-gradle@v5
-        with:
-          gradle-version: "8.7"
       - name: Build debug APK
         run: gradle -p companion :app:assembleDebug
       - name: Name the APK after the version it was built from

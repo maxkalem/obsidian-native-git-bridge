@@ -6,8 +6,7 @@ name: Release
 on:
   push:
     tags: ["[0-9]+.[0-9]+.[0-9]+"]
-  # Select the release tag for a manual run. The version check rejects branch
-  # names.
+  # Select the release tag for a manual run. The version check rejects branch names.
   workflow_dispatch:
 
 permissions:
@@ -87,8 +86,6 @@ jobs:
           distribution: temurin
           java-version: "17"
       - uses: gradle/actions/setup-gradle@v5
-        with:
-          gradle-version: "8.7"
 
       # Without a keystore, each run signs the debug APK with a new key. Android
       # requires a reinstall after a key change. See docs/release.md.
