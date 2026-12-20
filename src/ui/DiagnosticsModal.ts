@@ -41,7 +41,7 @@ export class DiagnosticsModal extends Modal {
     else
       c.createEl("p", {
         cls: "ngb-settings-note",
-        text: "Runner-side diagnostics unavailable (no response from Termux — run the GitBridge shortcut or check the integration settings).",
+        text: "Runner-side diagnostics unavailable (no response from Termux: run the GitBridge shortcut or check the integration settings).",
       });
   }
 

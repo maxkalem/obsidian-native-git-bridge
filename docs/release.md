@@ -2,9 +2,9 @@
 
 ## One source of truth, three install paths
 
-`manifest.json` and `styles.css` are edited at the repository **root** only (the layout the community-plugins review expects). Every `npm run build` copies them into `native-git-bridge/` next to the freshly bundled `main.js`, and CI fails when the committed copies differ from the build. The result: a manual copy of `native-git-bridge/`, a BRAT install from a release, and a community-plugins install all ship byte-identical files. Never edit the files inside `native-git-bridge/` by hand; they are build output.
+Edit `manifest.json` and `styles.css` at the repository root. The build copies both and the new `main.js` into `native-git-bridge/` for manual installation. CI compares these files with the committed copies before the optional GitHub OAuth build. BRAT and the community directory receive the GitHub release assets.
 
-The Termux scripts live in `native-git-bridge/termux/` and are edited there — they are **not** build output and there is no second copy. That is deliberate: it is the folder users copy into their vault, so a device that has the plugin already has everything needed to install or update the runner with no network at all. The release workflow attaches the three files from that folder, so the asset names on a release are unchanged.
+The Termux scripts live in `native-git-bridge/termux/` and are edited there: they are **not** build output and there is no second copy. That is deliberate: it is the folder users copy into their vault, so a device that has the plugin already has everything needed to install or update the runner with no network at all. The release workflow attaches the three files from that folder, so the asset names on a release are unchanged.
 
 `package-lock.json` is committed so `npm ci` pins the toolchain: without it, an esbuild patch release would change `main.js` bytes and turn the CI freshness check into noise.
 
@@ -13,23 +13,25 @@ The Termux scripts live in `native-git-bridge/termux/` and are edited there — 
 | File | Field | Consumer |
 |------|-------|----------|
 | `manifest.json`<br>(root; synced to `native-git-bridge/` by the build) | `version` | Obsidian (must equal the release tag) |
-| `package.json` | `version` | npm scripts / CI consistency check |
+| `package.json` | `version` | npm and the build |
+| `package-lock.json` | `version` and `packages[""].version` | reproducible installation and the build |
 | `versions.json` | new <br>`"x.y.z": "minAppVersion"`<br> entry | Obsidian update mechanism (the build fails if the manifest version is missing here) |
 | `native-git-bridge/termux/native-git-bridge-runner.sh` | `RUNNER_VERSION` | handshake (bump only when the runner changes) |
 | `src/constants.ts` | `RUNNER_MIN_VERSION` | handshake (bump **only** when the plugin cannot work with the older runner) |
 | `companion/app/build.gradle.kts` | (none) | derived automatically from the root `manifest.json` (`versionName` = release version, `versionCode` = major×10000 + minor×100 + patch); nothing to bump by hand |
 
-The `build-plugin` workflow fails if the first three disagree.
+The build checks the package and lockfile versions against the manifest and verifies the matching `minAppVersion` in `versions.json`.
 
-The two handshake numbers move for different reasons, and confusing them is how everyone is forced to reinstall for nothing. `RUNNER_VERSION` goes up whenever the runner script changes at all, because a number is never reused and the developer's own device may already carry that one. `RUNNER_MIN_VERSION` goes up only when the plugin genuinely cannot work with the older runner — a new argument an old runner would reject, or a changed result it cannot read. A runner that only changes how it does something it already did leaves the minimum alone.
+The two handshake numbers move for different reasons, and confusing them is how everyone is forced to reinstall for nothing. `RUNNER_VERSION` goes up whenever the runner script changes at all, because a number is never reused and the developer's own device may already carry that one. `RUNNER_MIN_VERSION` goes up only when the plugin genuinely cannot work with the older runner: a new argument an old runner would reject, or a changed result it cannot read. A runner that only changes how it does something it already did leaves the minimum alone.
 
 A brand new action needs neither: name it in `ACTION_MIN_RUNNER` instead, and the plugin refuses that one action on an older runner with a message naming the version, while everything else keeps working.
 
 ## Cutting a release
 
-1. Bump the version fields above; run `npm test`, `npm run test:e2e`, `npm run build`, then **commit the regenerated `native-git-bridge/` files** (the freshness check rejects a tag whose committed artifacts are stale).
-2. Commit, then tag with the bare version (Obsidian convention, no `v` prefix): `git tag 0.5.0 && git push origin main 0.5.0`.
-3. The `release` workflow verifies tag == manifest version, re-runs both test suites, builds the plugin and the companion APKs, and creates a **draft** GitHub release with `main.js`, `manifest.json`, `styles.css`, the Termux scripts and the APKs attached. Review and publish the draft.
+1. Update the version fields and the runner table in [protocol.md](protocol.md). Check the platform descriptions and the test counts in [submission.md](submission.md).
+2. Run `npm ci`, `npm test` and `npm run test:e2e` on Linux. Run `npm run build` with a fresh build stamp. Include the root files and the copies in `native-git-bridge/` in the release commit.
+3. Push the release commit and tag it with the exact manifest version, such as `0.7.0`. The release workflow builds the companion with Gradle 8.7 and JDK 17 and checks the APK signature and version.
+4. Review the draft release. Check the plugin assets, the three Termux scripts and the signed APK. Test the Android upgrade and the runner before publishing.
 
 ## Publishing to the community directory (one-time)
 
@@ -42,11 +44,17 @@ The current process goes through the directory itself, not a PR:
 
 After acceptance, users install from within Obsidian and receive every new GitHub release automatically; no resubmission needed.
 
-Honest caveat for this plugin: it is Android-only by nature (Termux + companion APK). Say so prominently in the README before submitting, and expect review questions about desktop behaviour (`isDesktopOnly` is `false` because the plugin loads fine on desktop, it just has nothing to bridge to).
+Describe Android’s Termux and companion requirements separately from desktop Git in the listing.
+
+## GitHub sign-in through the browser
+
+The release workflow first verifies a build without OAuth credentials. If the repository secret `NGB_GITHUB_OAUTH_SECRET` is set, the workflow rebuilds `main.js` with the same stamp and the client credential for the app in `src/desktop/oauth.ts`. It then attests and publishes that bundle in the draft. Without the secret, GitHub users can use existing Git credentials or an access token.
+
+The client credential is visible to anyone who downloads the release. Treat the desktop app as a public OAuth client. It uses PKCE and a loopback redirect. User tokens are acquired at sign-in and passed to Git’s credential helper. Never put a personal token in the build variable. See [GitHub’s guidance for public clients](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/best-practices-for-creating-an-oauth-app#secure-your-apps-credentials).
 
 ## Companion APK signing
 
-Without a keystore, the release carries `git-bridge-companion-DEBUG-SIGNATURE.apk`: installable, but signed with a FRESH debug key on every CI run, so Android refuses to update-install it across releases (uninstall/reinstall each time). With a keystore configured, the release carries only the properly signed `git-bridge-companion.apk`, and updates install over the previous version. To set it up:
+With signing enabled, the release contains `git-bridge-companion-<version>.apk`. Without it the workflow produces `git-bridge-companion-<version>-DEBUG-SIGNATURE.apk` with a temporary debug key. Android requires the same signing key to update an existing installation.
 
 1. Create a keystore once, locally: `keytool -genkeypair -v -keystore ngb-release.jks -alias ngb -keyalg RSA -keysize 2048 -validity 10000`
 2. Add repository **secrets**: `NGB_KEYSTORE_BASE64` (`base64 -w0 ngb-release.jks`), `NGB_KEYSTORE_PASSWORD`, `NGB_KEY_ALIAS`, `NGB_KEY_PASSWORD`.
@@ -56,30 +64,17 @@ Rejected alternative, the Termux approach: Termux signs its GitHub builds with a
 
 Keep the keystore private and back it up: Android updates install only when the new APK is signed with the same key as the installed one. Personal devices that already run the debug APK must uninstall it before switching to the signed one (different signature). This is standard Android behaviour, not a bridge limitation.
 
-## Before tagging: the checks worth running by hand
+## Reproducing a committed build
 
-CI runs all of this too, but a release is the one path where finding out afterwards is expensive.
+Run this check in a clean checkout. Use the existing stamp only for verification.
 
-```
-# the version fields agree
-jq -r .version manifest.json package.json native-git-bridge/manifest.json
-jq -r --arg v "$(jq -r .version manifest.json)" '.[$v]' versions.json   # == minAppVersion
-jq -r '.version, .packages."".version' package-lock.json               # CI does not check this one
-
-# the runner handshake moves as a pair
-grep -m1 '^RUNNER_VERSION=' native-git-bridge/termux/native-git-bridge-runner.sh
-grep -n 'RUNNER_MIN_VERSION' src/constants.ts
-
-# the committed artifacts match a fresh build
-npm run build && git status --porcelain -- main.js styles.css native-git-bridge/
-
-# and the suites
-npm test && npm run test:e2e
+```sh
+npm ci
+NGB_BUILD_STAMP="$(sed -n 's/^Build: //p' main.js | head -n 1)" npm run build
+git diff --exit-code -- main.js manifest.json styles.css versions.json native-git-bridge/
 ```
 
-One thing no machine checks, and it was wrong once: LF line endings on the three Termux scripts, `file native-git-bridge/termux/*.sh`. A CRLF checkout of those dies on Android with `$'\r': command not found`.
-
-Three things go stale first and none of them is checked by a machine: the runner version table in [protocol.md](protocol.md), the test counts in [submission.md](submission.md), and `package-lock.json`. The lockfile was correct as of 0.6.2, saying 0.6.2 and GPL-3.0-only; it had been wrong on both counts one release earlier.
+Keep LF line endings on all three Termux scripts. Check `RUNNER_SHIPPED_VERSION` against `RUNNER_VERSION` and confirm the oldest supported runner before raising `RUNNER_MIN_VERSION`.
 
 ## What CI cannot verify
 

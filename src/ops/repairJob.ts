@@ -15,7 +15,7 @@ export interface RepairFindings {
 export interface RepairContext {
   /** Commits on this branch that the upstream does not have. */
   ahead: number;
-  /** fsck named the index's cache-tree — damage inside device-local state. */
+  /** fsck named the index's cache-tree: damage inside device-local state. */
   cacheTreeBroken: boolean;
   hasUpstream: boolean;
   /**
@@ -32,7 +32,7 @@ export type RepairDecision =
   | { kind: "clean" }
   /** Still missing after a refetch, but the history here is SHORTENED. */
   | { kind: "missing-shallow" }
-  /** Nothing missing, but damaged (non-empty) objects remain — left alone by design. */
+  /** Nothing missing, but damaged (non-empty) objects remain: left alone by design. */
   | { kind: "damaged" }
   /** Objects are missing; ask the remote for exactly those. */
   | { kind: "fetch-missing"; oids: string[] }
@@ -120,7 +120,7 @@ export interface RepairTriageFacts {
   globalCredHelper: boolean;
   /**
    * A credential.helper in the LOCAL scope: this repository has a credential
-   * source of its own. Presence, never a value — the scopes are all the
+   * source of its own. Presence, never a value: the scopes are all the
    * triage reports. It gates the removal of the global one and nothing else.
    */
   localCredHelper: boolean;
@@ -132,14 +132,16 @@ export interface RepairTriageFacts {
     /** git's own emptying default (the `!` + `/*` + `/` line) is present. */
     hasEmptyingDefault: boolean;
     /**
-     * The list holds patterns this plugin's own model never writes: an
-     * include line other than `/*`, or the exclude-everything `!` + `/*`.
-     * That is somebody's hand-made definition (a whitelist, usually) —
-     * exactly like cone mode, it is a setup, not damage. The released 0.6.6
-     * repair rebuilt one into `/*` + `!/*` and destroyed the only copy.
+     * Preserve unfamiliar sparse patterns. Rebuilding them from the plugin's
+     * simpler model can hide the entire tree.
      */
     foreign: boolean;
   };
+  /**
+   * A shallow boundary can hide the merge base. Deepen until Git finds the
+   * common history.
+   */
+  historyCut: boolean;
   rescueBranches: string[];
   previousGitDirs: string[];
 }
@@ -165,6 +167,8 @@ export type RepairPlanItem =
   | { step: "sparse"; act: "cone-needs-decision" }
   /** A hand-made pattern set (whitelist): reported, never rewritten. */
   | { step: "sparse"; act: "foreign-needs-decision" }
+  /** The shallow cut hid the common commit: deepen until branch and upstream meet. */
+  | { step: "history"; act: "deepen" }
   | { step: "leftovers"; act: "rescue-branches" }
   | { step: "leftovers"; act: "previous-git" };
 
@@ -205,6 +209,9 @@ export function planRepair(f: RepairTriageFacts): RepairPlanItem[] {
       plan.push({ step: "sparse", act: "repair-definition" });
     }
   }
+  // After the blockers: deepening needs the network and the credentials, and
+  // a lock or a refused identity would only make it fail for another reason.
+  if (f.historyCut) plan.push({ step: "history", act: "deepen" });
   if (f.rescueBranches.length > 0) plan.push({ step: "leftovers", act: "rescue-branches" });
   if (f.previousGitDirs.length > 0) plan.push({ step: "leftovers", act: "previous-git" });
   return plan;
@@ -235,10 +242,8 @@ export function decideRepair(
 }
 
 /**
- * fsck names the same broken link once per referencing entry, so ten missing
- * trees arrived at a phone as forty identical lines filling the whole window. For DISPLAY only: collapse repeats into one line
- * with a count, keeping first-seen order. Logs and the stderr fold keep the
- * raw text — the repetition count is itself evidence there.
+ * Group repeated fsck findings for display and retain the full evidence in the
+ * log.
  */
 export function summarizeFsckMissing(text: string): string {
   const counts = new Map<string, number>();
@@ -250,3 +255,37 @@ export function summarizeFsckMissing(text: string): string {
   return [...counts.entries()].map(([line, n]) => (n > 1 ? `${line} (×${n})` : line)).join("\n");
 }
 
+
+/** Non-empty lines of a newline-separated runner field. */
+export function countLines(field: string | undefined): number {
+  return (field ?? "").split("\n").filter((l) => l.trim() !== "").length;
+}
+
+/**
+ * In partial clones fsck accepts promised objects. Report removals separately
+ * because offline operations may still need them.
+ */
+export function repairRefetchLine(refetched: number, pending: number): string {
+  const parts: string[] = [];
+  if (refetched > 0) parts.push(` Downloaded ${refetched === 1 ? "it" : `${refetched} of them`} again from the remote.`);
+  if (pending > 0) {
+    parts.push(
+      ` ${pending === 1 ? "One" : String(pending)} could not be downloaded again because the remote cannot be reached;` +
+        " git fetches " +
+        (pending === 1 ? "it" : "them") +
+        " when the device is online, and until then some actions (unstage, reset) ask for the network."
+    );
+  }
+  return parts.join("");
+}
+
+/**
+ * What an unstage did to protected (hidden) paths: their staged changes were
+ * undone and the last commit's version put back into the index, the files on
+ * disk untouched. Empty when there were none.
+ */
+export function hiddenPutBackLine(total: string | undefined): string {
+  const n = Number(total ?? "0");
+  if (!Number.isFinite(n) || n <= 0) return "";
+  return ` ${n === 1 ? "1 hidden file was" : `${n} hidden files were`} put back as in the last commit (nothing on disk changed).`;
+}

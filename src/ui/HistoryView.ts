@@ -4,10 +4,41 @@ import { buildPathTree, type PathTreeNode } from "./pathTree";
 import { renderCountBadge } from "./countBadge";
 import { describeMove, revealOnTap } from "./revealOnTap";
 import { attachContextMenu } from "./contextMenu";
+import {
+  assignLanes,
+  LANE_COLORS,
+  LANE_DOT_RADIUS,
+  laneColumnWidth,
+  laneX,
+  parseRefLabels,
+  PENDING_MERGE,
+  pendingLanes,
+  rowStrokes,
+} from "./laneGraph";
 
 export const NGB_HISTORY_VIEW = "native-git-bridge-history";
 /** One icon for the panel AND the strip button that opens it. */
 export const NGB_HISTORY_ICON = "history";
+
+/** The branch graph and the two switches that say which branches the log follows; shared preferences. */
+export interface HistoryGraphActions {
+  on(): boolean;
+  allBranches(): boolean;
+  remotes(): boolean;
+  /** Each toggle saves the preference and reloads the panel. */
+  toggle(): void;
+  toggleAllBranches(): void;
+  toggleRemotes(): void;
+  /** Open the branches window (switch, create, delete). */
+  openBranches(): void;
+  /**
+   * A merge that stopped halfway, as the last first page of the log reported
+   * it: the commit that is checked out, the commit being merged in, and how
+   * many files are still in conflict. Null when no merge is in progress.
+   */
+  /** `conflicts` is null when neither the log nor a status has counted them. */
+  merge(): { head: string; mergeHead: string; conflicts: number | null } | null;
+}
 
 export interface HistoryViewActions {
   /** Page of repository commits; null when the operation failed (error already shown). */
@@ -26,25 +57,21 @@ export interface HistoryViewActions {
   treeView(): boolean;
   /** Flip the shared tree/list preference. */
   toggleTree(): void;
+  graph: HistoryGraphActions;
   /** Open (or focus) the status panel; the mirror of its "history" button. */
   openStatusPanel(): void;
-  /** Open the live output panel — the state line answers here, as everywhere. */
+  /** Open the live output panel: the state line answers here, as everywhere. */
   openOutput(): void;
   /**
-   * Device-local row budget, the same number the status panel uses.
-   *
-   * A commit that touched 2400 files drew 2400 rows here, which is the cost the
-   * status panel got a budget for — and it is worse in this panel, because
-   * several commits can be expanded at once.
+   * Limit each expanded commit separately because several diffs can stay open at
+   * once.
    */
   rowsPerGroup(): number;
 }
 
 /**
- * Repository-wide history panel (obsidian-git style): a list of commits, each
- * expandable to its changed files; tapping a file opens the diff that commit
- * introduced for it. Data comes from ONE `repo-log` round trip per page — the
- * name-status block rides along with every commit, so expanding is free.
+ * Each history entry already contains its changed files. Expanding a row needs
+ * no further request.
  */
 export class HistoryView extends ItemView {
   private entries: RepoLogEntry[] = [];
@@ -66,13 +93,7 @@ export class HistoryView extends ItemView {
   /** State line in the strip, mirroring the status panel's. */
   private progressEl: HTMLElement | null = null;
   private progressDetailEl: HTMLElement | null = null;
-  /**
-   * The refresh button, kept so its animation can follow `loading`.
-   *
-   * It used to be decided once, inside `renderShell`, from a flag that
-   * `loadMore` sets afterwards — so the button never span at all, no matter how
-   * long the runner took.
-   */
+  /** Keep a reference to Refresh so the animation follows the entire request. */
   private refreshBtn: HTMLElement | null = null;
   /**
    * Interval behind the in-list wait indicator. One per load, cleared when the
@@ -96,6 +117,19 @@ export class HistoryView extends ItemView {
   private refreshQueued = false;
   /** The in-list wait indicator while one is showing; see `startWaiting`. */
   private waitingEl: HTMLElement | null = null;
+  /**
+   * Scroll the graph and commit rows together to keep their vertical positions
+   * aligned.
+   */
+  private graphEl: HTMLElement | null = null;
+  /** One element per loaded commit, in order; the graph measures them. */
+  private commitEls: HTMLElement[] = [];
+  private graphObserver: ResizeObserver | null = null;
+  private graphFrame: number | null = null;
+  /** The merge row on screen, when there is one; the drawing starts from it. */
+  private mergeShown: { head: string; mergeHead: string } | null = null;
+  /** Said once per list: this runner cannot answer what the switches ask. */
+  private olderRunnerNoted = false;
 
   constructor(leaf: WorkspaceLeaf, private actions: HistoryViewActions) {
     super(leaf);
@@ -148,9 +182,12 @@ export class HistoryView extends ItemView {
   /** Redraw from the already-loaded commits (layout toggles; no round trip). */
   rerender(): void {
     this.renderShell();
+    this.noteOlderRunner(this.entries);
+    this.renderMergeRow();
     for (const e of this.entries) this.renderCommit(e);
     if (this.moreBtn && this.entries.length > 0 && !this.exhausted) this.moreBtn.show();
     this.restoreScroll();
+    this.scheduleGraph();
   }
 
   private renderShell(): void {
@@ -175,6 +212,32 @@ export class HistoryView extends ItemView {
     setIcon(refreshBtn, "refresh-cw");
     refreshBtn.addEventListener("click", () => void this.refresh());
     this.refreshBtn = refreshBtn;
+    const g = this.actions.graph;
+    const switches: Array<[string, boolean, string, () => void]> = [];
+    const switchBtn = (icon: string, on: boolean, label: string, toggle: () => void) => {
+      switches.push([icon, on, label, toggle]);
+    };
+    const drawSwitch = (row: HTMLElement, icon: string, on: boolean, label: string, toggle: () => void) => {
+      const btn = row.createEl("button", { cls: "clickable-icon ngb-sv-icon ngb-hist-switch" });
+      btn.setAttribute("aria-label", label);
+      btn.setAttribute("aria-pressed", on ? "true" : "false");
+      btn.toggleClass("ngb-sv-icon-active", on);
+      setIcon(btn, icon);
+      btn.addEventListener("click", toggle);
+    };
+    switchBtn("git-fork", g.on(), g.on() ? "Branch graph: on" : "Branch graph: off", () => g.toggle());
+    switchBtn(
+      "layers",
+      g.allBranches(),
+      g.allBranches() ? "All branches (tap for the current branch only)" : "Current branch only (tap for all branches)",
+      () => g.toggleAllBranches()
+    );
+    switchBtn(
+      "cloud",
+      g.remotes(),
+      g.remotes() ? "Local and remote branches (tap for local only)" : "Local branches only (tap to add the remote's)",
+      () => g.toggleRemotes()
+    );
 
     // The strip mirrors the status panel's: state on the left, the two view
     // controls on the right.
@@ -204,9 +267,33 @@ export class HistoryView extends ItemView {
     this.progressDetailEl = headEl.createDiv({ cls: "ngb-sv-progress-detail ngb-sv-progress-tap" });
     this.progressDetailEl.setAttribute("aria-label", "Show what Termux is doing");
     this.progressDetailEl.addEventListener("click", () => this.actions.openOutput());
+    // Keep each graph option independently selectable and use the accent color
+    // for active switches.
+    const switchRow = headEl.createDiv({ cls: "ngb-hist-switches" });
+    for (const s of switches) drawSwitch(switchRow, ...s);
+    const branchesBtn = switchRow.createEl("button", { cls: "clickable-icon ngb-sv-icon ngb-hist-branches" });
+    branchesBtn.setAttribute("aria-label", "Branches (switch, create, merge, delete)");
+    setIcon(branchesBtn, "git-compare");
+    branchesBtn.addEventListener("click", () => g.openBranches());
     this.applyLoadingState();
 
-    this.listEl = body.createDiv({ cls: "ngb-hist-list" });
+    this.stopGraph();
+    this.commitEls = [];
+    this.mergeShown = null;
+    this.olderRunnerNoted = false;
+    if (g.on()) {
+      const rows = body.createDiv({ cls: "ngb-hist-rows" });
+      this.graphEl = rows.createDiv({ cls: "ngb-hist-graph" });
+      this.listEl = rows.createDiv({ cls: "ngb-hist-list" });
+      // Expanding a commit, a wider panel, a wrapped subject: each moves the
+      // rows, and each changes the size of the list.
+      if (typeof ResizeObserver !== "undefined") {
+        this.graphObserver = new ResizeObserver(() => this.scheduleGraph());
+        this.graphObserver.observe(this.listEl);
+      }
+    } else {
+      this.listEl = body.createDiv({ cls: "ngb-hist-list" });
+    }
     // "Load more" belongs after the commits, inside the scrolled region: it is
     // the end of the list, not a panel control.
     const btns = body.createDiv({ cls: "ngb-buttons" });
@@ -314,7 +401,145 @@ export class HistoryView extends ItemView {
     }
     this.entries.push(...page);
     this.skip += page.length;
+    this.noteOlderRunner(page);
+    if (this.entries.length === page.length) this.renderMergeRow();
     for (const e of page) this.renderCommit(e);
+    this.scheduleGraph();
+  }
+
+  /**
+   * The merge that is not a commit yet, as a row above the newest commit: the
+   * graph draws its two lines dashed, down to the two commits it will join.
+   * Only with the graph on; without it the Git panel already says the same.
+   */
+  private renderMergeRow(): void {
+    this.mergeShown = null;
+    const merge = this.actions.graph.merge();
+    if (!this.listEl || !this.graphEl || merge === null) return;
+    if (this.entries.length === 0 || this.entries[0]!.parents === undefined) return;
+    this.mergeShown = { head: merge.head, mergeHead: merge.mergeHead };
+    const wrap = this.listEl.createDiv({ cls: "ngb-hist-commit ngb-hist-merge" });
+    this.commitEls.push(wrap);
+    const header = wrap.createDiv({ cls: "ngb-sv-group-header ngb-hist-header" });
+    const titles = header.createDiv({ cls: "ngb-hist-titles" });
+    titles.createDiv({ cls: "ngb-hist-subject", text: "Merge in progress" });
+    titles.createDiv({
+      cls: "ngb-hist-meta",
+      text:
+        merge.conflicts === null
+          ? "Tap to see what is left to resolve."
+          : merge.conflicts === 0
+            ? "No conflicts left. Commit to finish it."
+          : `${merge.conflicts} ${merge.conflicts === 1 ? "conflict" : "conflicts"}. Tap to resolve.`,
+    });
+    header.setAttribute("aria-label", "Open the Git panel to finish the merge");
+    header.addEventListener("click", () => this.actions.openStatusPanel());
+  }
+
+  /**
+   * A runner from before the graph ignores the request for more and answers
+   * with the plain log. The list is still right for the current branch, so it
+   * is shown, with one line that says why the switches did nothing.
+   */
+  private noteOlderRunner(page: RepoLogEntry[]): void {
+    const g = this.actions.graph;
+    if (this.olderRunnerNoted || !this.listEl) return;
+    if (!(g.on() || g.allBranches() || g.remotes())) return;
+    if (page.length === 0 || page[0]!.parents !== undefined) return;
+    this.olderRunnerNoted = true;
+    this.listEl.createEl("p", {
+      cls: "ngb-settings-note ngb-hist-older-runner",
+      text: "The Termux scripts on this device are older than the branch graph, so the list shows the current branch without it. Update them from the plugin's settings.",
+    });
+  }
+
+  private stopGraph(): void {
+    this.graphObserver?.disconnect();
+    this.graphObserver = null;
+    if (this.graphFrame !== null) window.cancelAnimationFrame(this.graphFrame);
+    this.graphFrame = null;
+    this.graphEl = null;
+  }
+
+  /** Draws on the next frame, once the rows have their final places. */
+  private scheduleGraph(): void {
+    if (!this.graphEl || this.graphFrame !== null) return;
+    this.graphFrame = window.requestAnimationFrame(() => {
+      this.graphFrame = null;
+      this.drawGraph();
+    });
+  }
+
+  private drawGraph(): void {
+    const graph = this.graphEl;
+    const list = this.listEl;
+    if (!graph || !list) return;
+    graph.empty();
+    const merge = this.mergeShown;
+    const commits = [
+      ...(merge ? [{ hash: PENDING_MERGE, parents: [merge.head, merge.mergeHead] }] : []),
+      ...this.entries.map((e) => ({ hash: e.hash, parents: e.parents ?? [] })),
+    ];
+    const pending = merge ? pendingLanes(commits, assignLanes(commits).rows, merge.head, merge.mergeHead) : [];
+    const drawable = this.entries.length > 0 && this.entries[0]!.parents !== undefined;
+    const layout = drawable ? assignLanes(commits) : { rows: [], laneCount: 0 };
+    // One width for every row, as wide as the lanes in play; the stylesheet
+    // caps the column at a quarter of the panel and lets it scroll past that.
+    const width = laneColumnWidth(layout.laneCount);
+    graph.style.width = `${width}px`;
+    if (width === 0) return;
+    const height = list.offsetHeight;
+    // Plain DOM calls with the class as an attribute. Obsidian's helper sets
+    // `className`, which an SVG element does not let anyone assign: the first
+    // build drew nothing at all for that reason.
+    const doc = graph.ownerDocument;
+    const el = (parent: Element, tag: string, attrs: Record<string, string | number>): Element => {
+      const node = doc.createElementNS("http://www.w3.org/2000/svg", tag);
+      for (const [name, value] of Object.entries(attrs)) node.setAttribute(name, String(value));
+      parent.appendChild(node);
+      return node;
+    };
+    const svg = el(graph, "svg", {
+      class: "ngb-hist-graph-svg",
+      width,
+      height,
+      viewBox: `0 0 ${width} ${height}`,
+    });
+    layout.rows.forEach((row, i) => {
+      const wrap = this.commitEls[i];
+      const header = wrap?.firstElementChild;
+      if (!wrap || !(header instanceof HTMLElement)) return;
+      const next = this.commitEls[i + 1];
+      const box = {
+        top: wrap.offsetTop,
+        dot: header.offsetTop + header.offsetHeight / 2,
+        bottom: next ? next.offsetTop : height,
+      };
+      const mergeRow = merge !== null && i === 0;
+      for (const stroke of rowStrokes(row, box)) {
+        // Draw pending merge edges as dashed lines. Use the conflict color for
+        // the incoming branch.
+        const side = mergeRow
+          ? stroke.lane === row.outgoing[0]
+            ? "mine"
+            : "theirs"
+          : stroke.kind === "out"
+            ? undefined
+            : pending[i]?.get(stroke.lane);
+        const extra = side === undefined ? "" : side === "mine" ? " ngb-lane-pending" : " ngb-lane-pending ngb-lane-theirs";
+        el(svg, "path", { class: `ngb-lane ngb-lane-${stroke.lane % LANE_COLORS}${extra}`, d: stroke.d });
+      }
+      el(svg, "circle", {
+        class: mergeRow ? "ngb-lane-dot ngb-lane-merge-dot" : `ngb-lane-dot ngb-lane-${row.lane % LANE_COLORS}`,
+        cx: laneX(row.lane),
+        cy: box.dot,
+        r: mergeRow ? LANE_DOT_RADIUS + 0.75 : LANE_DOT_RADIUS,
+      });
+    });
+  }
+
+  async onClose(): Promise<void> {
+    this.stopGraph();
   }
 
   /**
@@ -375,12 +600,22 @@ export class HistoryView extends ItemView {
   private renderCommit(e: RepoLogEntry): void {
     if (!this.listEl) return;
     const wrap = this.listEl.createDiv({ cls: "ngb-hist-commit" });
+    this.commitEls.push(wrap);
     const header = wrap.createDiv({ cls: "ngb-sv-group-header ngb-hist-header" });
     const chevron = header.createSpan({ cls: "ngb-sv-chevron" });
     const open = this.expanded.has(e.hash);
     setIcon(chevron, open ? "chevron-down" : "chevron-right");
     const titles = header.createDiv({ cls: "ngb-hist-titles" });
     titles.createDiv({ cls: "ngb-hist-subject", text: e.subject || "(no subject)" });
+    // Branch and tag names sit on the row, cut like any other label, and
+    // never inside the drawing.
+    const labels = e.refs !== undefined ? parseRefLabels(e.refs) : [];
+    if (labels.length > 0) {
+      const refs = titles.createDiv({ cls: "ngb-hist-refs" });
+      for (const label of labels) {
+        refs.createSpan({ cls: `ngb-hist-ref ngb-hist-ref-${label.kind}`, text: label.name });
+      }
+    }
     titles.createDiv({
       cls: "ngb-settings-note ngb-hist-meta",
       text: `${e.hash.slice(0, 8)} · ${e.date.slice(0, 16).replace("T", " ")} · ${e.author}`,
@@ -445,7 +680,7 @@ export class HistoryView extends ItemView {
     const main = row.createDiv({ cls: "ngb-sv-file-main" });
     main.createSpan({
       cls: "ngb-settings-note",
-      text: `${shown} of ${e.files.length} shown — tap for more`,
+      text: `${shown} of ${e.files.length} shown: tap for more`,
     });
     row.addEventListener("click", () => {
       const page = Math.max(1, Math.floor(this.actions.rowsPerGroup()));

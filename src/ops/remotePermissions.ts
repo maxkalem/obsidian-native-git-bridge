@@ -72,3 +72,32 @@ export function looksLikePushDenied(stderr?: string, stdout?: string): boolean {
     /unable to create temporary object directory|insufficient permission for adding an object/i.test(s)
   );
 }
+
+/**
+ * Distinguish explicit size limits from interrupted uploads. An idle timeout
+ * alone does not establish a size problem.
+ */
+export function pushRefusedForSize(stderr?: string, stdout?: string): "certain" | "likely" | null {
+  const s = `${stderr ?? ""}\n${stdout ?? ""}`;
+  if (
+    /GH001: Large files detected/i.test(s) ||
+    /exceeds GitHub's file size limit/i.test(s) ||
+    /this exceeds .{0,40}file size limit/i.test(s) ||
+    /pack exceeds maximum allowed size/i.test(s) ||
+    /(file|object|push|pack) .{0,60}(is )?(too large|larger than the maximum)/i.test(s) ||
+    /The requested URL returned error: 413/i.test(s) ||
+    /RPC failed; HTTP 413/i.test(s)
+  ) {
+    return "certain";
+  }
+  if (/stopped: nothing arrived from the remote/i.test(s)) return null;
+  if (
+    /RPC failed; HTTP 5\d\d/i.test(s) ||
+    /RPC failed; curl \d+/i.test(s) ||
+    /send-pack: unexpected disconnect while reading sideband packet/i.test(s) ||
+    (/the remote end hung up unexpectedly/i.test(s) && /Writing objects|send-pack|pack-objects/i.test(s))
+  ) {
+    return "likely";
+  }
+  return null;
+}

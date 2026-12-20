@@ -6,7 +6,7 @@ export default defineConfig({
     alias: {
       // The real `obsidian` package is types-only; tests that import src/main.ts
       // need a runtime stand-in. tsc still typechecks src/ against the real
-      // typings — this alias applies to vitest only.
+      // typings: this alias applies to vitest only.
       obsidian: fileURLToPath(new URL("./tests/mocks/obsidian.ts", import.meta.url)),
     },
   },

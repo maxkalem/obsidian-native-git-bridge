@@ -12,7 +12,7 @@ import { renderCountBadge } from "../src/ui/countBadge";
 
 /**
  * A label that had to be shortened has to be able to answer in full, and the
- * two places that shorten one — the count badge and the rename hint — have to
+ * two places that shorten one, the count badge and the rename hint, have to
  * answer the same way. This is the shared half.
  */
 

@@ -1,20 +1,6 @@
 /**
- * Filename limits that another machine will enforce even though this one does
- * not.
- *
- * A note created on Android can carry a name of any length Obsidian accepts,
- * commit cleanly, push cleanly — and then break every other clone: checkout on
- * the other machine fails with "Filename too long" (Windows' 260-character
- * path limit, counted from the drive letter through the clone location this
- * side cannot know) or "File name too long" (the 255-BYTE per-segment limit of
- * most filesystems, which Cyrillic reaches at ~127 characters and emoji at
- * ~63). The commit is the last moment this side can still fix it, so the
- * check runs before sync and commit, and the fix is a rename Obsidian itself
- * performs so links keep working.
- *
- * The thresholds are deliberately under the hard limits: the hard limits are
- * someone else's, measured from a clone location this vault cannot see, so
- * headroom is the whole point.
+ * Leave room for an unknown Windows checkout prefix. Check each path component
+ * in bytes because multibyte names can exceed 255 bytes on another device.
  */
 
 /** Per-segment budget in UTF-8 bytes; filesystems refuse at 255. */
@@ -77,10 +63,8 @@ function truncateToBytes(s: string, maxBytes: number): string {
 }
 
 /**
- * A shorter name for the same file: the extension survives, the name is cut to
- * fit both budgets, and `taken` (plus a numeric suffix) keeps it unique. Null
- * when renaming the file cannot fix the path — the caller then names the
- * folder instead of pretending.
+ * Preserve the extension. If the parent path alone exceeds the limit, flag the
+ * folder for renaming.
  */
 export function proposeRename(path: string, taken: ReadonlySet<string>): string | null {
   const issue = checkPathLimits([path])[0];

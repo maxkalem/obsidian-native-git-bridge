@@ -4,6 +4,7 @@ import { buildPathTree, type PathTreeNode } from "./pathTree";
 import { renderCountBadge } from "./countBadge";
 import { describeMove, revealOnTap } from "./revealOnTap";
 import { attachContextMenu } from "./contextMenu";
+import { describeSubmodule, submoduleAt, type SubmoduleInfo } from "../git/submodules";
 import {
   NGB_ICON_FETCH,
   NGB_ICON_PULL,
@@ -38,14 +39,8 @@ export interface StatusViewData {
    */
   rowsPerGroup?: number;
   /**
-   * `false` when no status has been read from the repository yet, so the empty
-   * lists above mean "not asked" rather than "nothing there".
-   *
-   * The panel has to say which, because the two look identical and one of them
-   * is a lie the user can act on: it reported "Clean — working tree clean, ↑0
-   * ↓0" on a device that was sitting in an unfinished merge with six conflicts,
-   * because the push builds an empty summary when it has none. Absent means
-   * loaded, so nothing that already sets real data has to change.
+   * Before the first status, empty lists mean unknown. Do not show a clean
+   * repository yet.
    */
   statusLoaded?: boolean;
   sparse?: SparseStateSummary;
@@ -61,10 +56,8 @@ export interface StatusViewData {
   /** Action currently running; its toolbar button is animated. */
   runningAction?: string;
   /**
-   * Target of the running action when it is per-path (stage-file,
-   * unstage-file, discard-file). Scopes the row animation to the acted file —
-   * or, for a folder, to the folder row and its visible descendants — instead
-   * of every row whose button happens to share the action name.
+   * Animate only the matching path so another row with the same action stays
+   * still.
    */
   runningPath?: string;
   lastSyncAt?: string;
@@ -86,6 +79,12 @@ export interface StatusViewData {
    * and push are dimmed and lead to adding one, and the panel offers it too.
    */
   noRemote?: boolean;
+  /**
+   * Submodules with their state (runner v18, desktop alike). A changed one
+   * also appears in the file groups, marked; all of them are listed in their
+   * own short section, so one that is not downloaded is visible too.
+   */
+  submodules?: SubmoduleInfo[];
 }
 
 export interface StatusViewActions {
@@ -103,6 +102,8 @@ export interface StatusViewActions {
   toggleTree: () => void;
   /** Open the repository-wide history panel. */
   openHistory: () => void;
+  /** Open the branches window (switch, create, delete). */
+  openBranches: () => void;
   /** Create a repository where there is none (the empty panel's first button). */
   createRepository: () => void;
   /** Clone a remote into a vault that has no repository. */
@@ -157,7 +158,7 @@ export interface StatusViewActions {
    * idea what a round trip costs on this device.
    */
   panelShown: () => void;
-  /** Open the live output panel — what Termux is saying while it says it. */
+  /** Open the live output panel: what Termux is saying while it says it. */
   openOutput: () => void;
   /**
    * Shared preference: spell the change out beside the file name (`modified`,
@@ -214,11 +215,8 @@ export function actionSlots(scope: "group" | "folder", group: Group, hasItems = 
       return [
         none,
         { icon: "plus", tooltip: `Stage the new files${where}`, action: "stage" },
-        // `trash`, not `undo-2`: there is nothing to revert to. The icon says
-        // which of the two things a control does, at every scope — revert to
-        // what is committed, or delete something git never had. The wording
-        // stays neutral about the trash because a device setting decides
-        // whether the deletion is reversible; the confirmation says which.
+        // Use trash for untracked files because there is no committed version to
+        // restore.
         { icon: "trash", tooltip: `Delete the new files${where}`, action: "discard", warn: true },
       ];
     default:
@@ -254,16 +252,8 @@ export function groupFileCount(
 export const DEFAULT_ROWS_PER_GROUP = 30;
 
 /**
- * How many pages a group may draw in TREE layout before it stops altogether.
- *
- * The per-folder budget below puts the truncation where the user can see it,
- * which a per-group one cannot: with several folders cut short, a single row at
- * the end of the group says nothing about where the missing files are. But a
- * budget that is only per folder is not a budget at all — fifty folders at
- * thirty files each is fifteen hundred rows, which is the cost this whole
- * mechanism exists to bound. So the per-folder rule decides placement and this
- * one decides cost, and they are separate because they answer different
- * questions.
+ * Cap the whole tree as well as individual folders. Many small folders can
+ * exceed the panel budget together.
  */
 export const GROUP_PAGES_CEILING = 10;
 
@@ -388,15 +378,8 @@ export class StatusView extends ItemView {
 
   async onOpen(): Promise<void> {
     this.render();
-    // Ask for the current state instead of waiting to be told.
-    //
-    // A panel gets its data from the plugin's push, and that push returns early
-    // when no panel exists yet. So a panel that appears WHILE an operation runs
-    // — restored by the workspace at startup, or opened by hand a second later
-    // — was built with no running action, and the per-second progress update
-    // deliberately does not re-render (it would restart the toolbar
-    // animations), so the refresh icon stayed still for the whole operation
-    // while the progress line ticked beside it.
+    // Read current progress when the panel opens. The operation may have started
+    // before the panel subscribed.
     this.actions.syncState();
     // A panel that was open before the user went to the history tab comes back
     // showing whatever it last read, and says "Working tree clean" about a
@@ -573,10 +556,14 @@ export class StatusView extends ItemView {
     // The branch and the ahead/behind counts come from a status that was read.
     // Printing "↑0 ↓0" from an empty summary states two facts nobody checked.
     if (loaded) {
-      head.createSpan({
-        cls: "ngb-settings-note",
-        text: ` ${d.branch ?? "—"} ↑${d.ahead} ↓${d.behind}`,
+      // The branch name is the way into the branches window: the thing you
+      // want to change is the thing you tap.
+      const branch = head.createSpan({
+        cls: "ngb-settings-note ngb-sv-branch-tap",
+        text: ` ${d.branch ?? "-"} ↑${d.ahead} ↓${d.behind}`,
       });
+      branch.setAttribute("aria-label", "Branches (switch, create, merge, delete)");
+      branch.addEventListener("click", this.actions.openBranches);
     }
 
     // --- unfinished merge / rebase ---
@@ -623,6 +610,8 @@ export class StatusView extends ItemView {
       false
     );
 
+    this.renderSubmodules(body, d);
+
     if (
       d.conflicted.length + d.staged.length + d.unstaged.length + d.untracked.length === 0
     ) {
@@ -632,7 +621,7 @@ export class StatusView extends ItemView {
       if (d.statusLoaded === false) {
         body.createEl("p", {
           cls: "ngb-settings-note",
-          text: "No status read yet — refresh to see the repository.",
+          text: "No status read yet: refresh to see the repository.",
         });
       } else {
         body.createEl("p", { cls: "ngb-ok", text: "Working tree clean." });
@@ -664,6 +653,38 @@ export class StatusView extends ItemView {
    * The way out of an unfinished merge or rebase. Renders nothing at all when
    * neither is running, which is the normal case.
    */
+  /**
+   * List each submodule's state and keep the bulk update available from the
+   * command palette.
+   */
+  private renderSubmodules(body: HTMLElement, d: StatusViewData): void {
+    const subs = d.submodules ?? [];
+    if (subs.length === 0) return;
+    const box = body.createDiv({ cls: "ngb-sv-group ngb-sv-submodules" });
+    const head = box.createDiv({ cls: "ngb-sv-group-head" });
+    head.createSpan({ cls: "ngb-sv-group-title", text: `Submodules (${subs.length})` });
+    const list = box.createDiv({ cls: "ngb-sv-list" });
+    for (const sub of subs) {
+      const rowEl = list.createDiv({ cls: "ngb-sv-file ngb-sv-submodule" });
+      const main = rowEl.createDiv({ cls: "ngb-sv-file-main" });
+      const icon = main.createSpan({ cls: "ngb-sv-submodule-icon" });
+      setIcon(icon, "package");
+      main.createSpan({ cls: "ngb-sv-file-name", text: sub.path });
+      const state = describeSubmodule(sub);
+      main.createSpan({
+        cls: `ngb-sv-file-kind ngb-sv-submodule-state${state === "up to date" ? "" : " ngb-sv-submodule-attn"}`,
+        text: state,
+      });
+      rowEl.setAttribute("aria-label", `Submodule ${sub.path}: ${state}`);
+      const open = (ev: MouseEvent) => {
+        const r = rowEl.getBoundingClientRect();
+        this.actions.fileMenu(sub.path, "unstaged", { x: ev.clientX || r.left, y: ev.clientY || r.bottom });
+      };
+      main.addEventListener("click", open);
+      attachContextMenu(rowEl, (pos) => this.actions.fileMenu(sub.path, "unstaged", pos));
+    }
+  }
+
   private renderInProgressBanner(parent: HTMLElement, d: StatusViewData, mobile: boolean): void {
     const b = describeInProgressOp({
       mergeInProgress: d.mergeInProgress,
@@ -858,7 +879,7 @@ export class StatusView extends ItemView {
     items: { path: string }[]
   ): void {
     // Tree layout answers per folder, so the group-level row appears only when
-    // the COST ceiling stopped the render — a group with more folders than the
+    // the COST ceiling stopped the render: a group with more folders than the
     // ceiling allows pages. Otherwise every folder speaks for itself.
     if (this.data?.treeView && this.drawn < this.rowLimit(group)) return;
     const total = groupFileCount(items, this.data?.untrackedChildren);
@@ -926,11 +947,8 @@ export class StatusView extends ItemView {
       for (const it of items) {
         const children = this.data?.untrackedChildren?.[it.path];
         if (it.path.endsWith("/") && children && children.length > 0) {
-          // Every child, uncapped. An earlier version capped here and the tree
-          // then knew nothing about the rest, so a folder holding 2415 files
-          // offered "60 of 300" — the cap's own number, reported as the truth.
-          // Building the nodes is cheap; it was drawing them that cost two
-          // seconds, and the row budget is what bounds that.
+          // Keep every child in the tree. Apply the row budget only when
+          // rendering so hidden entries remain reachable.
           for (const c of children) expanded.push({ path: c, code: "?" });
         } else {
           expanded.push(it);
@@ -1039,8 +1057,16 @@ export class StatusView extends ItemView {
         setIcon(warn, "alert-triangle");
         warn.setAttribute("aria-label", "Merge conflict");
       }
+      // A submodule row is a link to another repository, not a note: marked,
+      // so "modified" reads as "its version or its notes changed".
+      const sub = submoduleAt(this.data?.submodules, it.path);
+      if (sub) {
+        const mark = main.createSpan({ cls: "ngb-sv-submodule-icon" });
+        setIcon(mark, "package");
+        mark.setAttribute("aria-label", `Submodule: ${describeSubmodule(sub)}`);
+      }
       const name = main.createSpan({ cls: "ngb-sv-file-name", text: displayName(it.path) });
-      name.setAttribute("aria-label", `${it.path} - ${kind}`);
+      name.setAttribute("aria-label", sub ? `${it.path} - submodule, ${describeSubmodule(sub)}` : `${it.path} - ${kind}`);
       // A rename/copy shows where the file came from, so a move reads as a
       // move instead of a deletion plus an addition.
       if (it.origPath !== undefined && it.origPath !== it.path) {
@@ -1060,6 +1086,12 @@ export class StatusView extends ItemView {
           const r = rowEl.getBoundingClientRect();
           this.actions.openConflict(it.path, { x: ev.clientX || r.left, y: ev.clientY || r.bottom });
         });
+      } else if (sub) {
+        // No diff to show for a link to another repository: its menu instead.
+        main.addEventListener("click", (ev) => {
+          const r = rowEl.getBoundingClientRect();
+          this.actions.fileMenu(it.path, group, { x: ev.clientX || r.left, y: ev.clientY || r.bottom });
+        });
       } else if (group === "untracked" || isDir) {
         main.addEventListener("click", () => this.actions.openFile(it.path));
       } else {
@@ -1070,10 +1102,7 @@ export class StatusView extends ItemView {
       // WHICH GROUP the row came from, so its entries match the state the
       // panel is showing rather than being re-inferred.
       attachContextMenu(rowEl, (pos) => this.actions.fileMenu(it.path, group, pos));
-      // Tooltips are unavailable on touch, so the change is spelled out there —
-      // unless the reader has turned the words off, which is what someone with
-      // long file names wants: `conflicted` and `modified` take room from the
-      // name, and the change letter at the end of the row says the same thing.
+      // Spell out the change on touch screens unless the row already names it.
       if (Platform.isMobile && this.actions.showChangeWords()) {
         main.createSpan({ cls: "ngb-sv-file-kind", text: kind });
       }
@@ -1093,7 +1122,7 @@ export class StatusView extends ItemView {
         });
       };
       // A per-path action animates ONLY the acted row (or, for a folder, the
-      // folder row and its visible descendants) — never sibling rows that
+      // folder row and its visible descendants): never sibling rows that
       // merely share the action name, and never the global toolbar buttons.
       const busy = this.data?.runningAction;
       const hit = isRowAffected(this.data?.runningPath, it.path);

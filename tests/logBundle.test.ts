@@ -2,13 +2,7 @@ import { describe, expect, it } from "vitest";
 import { buildLogBundle, logBundleName, RUNNER_LOG_TAIL_BYTES } from "../src/ops/logBundle";
 import type { LogEntry } from "../src/ops/OperationLog";
 
-/**
- * The bundle exists because a report from a device used to arrive as the
- * visible list and nothing else, which is the one third of the evidence that
- * least often contains the answer. The failure that prompted it — an abort that
- * would not go through — was explained by the SEQUENCE in the log plus git's
- * stderr, and neither travelled.
- */
+/** Include the full log and Git's stderr even if the visible list omits them. */
 
 const entries: LogEntry[] = [
   { ts: "2026-08-09T16:48:25Z", level: "info", action: "abort-merge", message: "Queued request r-1." },
@@ -80,7 +74,7 @@ describe("the log bundle", () => {
 
   it("carries the progress streams, which are the only account of an operation that timed out", () => {
     // A request killed by the timeout leaves no result, so no entry detail and
-    // no runner verdict — but its stream stops at the percentage it reached,
+    // no runner verdict, but its stream stops at the percentage it reached,
     // which is the difference between "it was working" and "it was stuck".
     const out = buildLogBundle({
       ...parts,
@@ -96,7 +90,7 @@ describe("the log bundle", () => {
   });
 
   it("says why there are no streams instead of showing a bare heading", () => {
-    // Absent because the runner is older, or because nothing has run — either
+    // Absent because the runner is older, or because nothing has run: either
     // way an empty section reads like a bridge that produced nothing.
     const out = buildLogBundle(parts);
     expect(out).toContain("## Progress streams (0, newest first)");

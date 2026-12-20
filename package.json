@@ -1,7 +1,7 @@
 {
   "name": "native-git-bridge",
-  "version": "0.6.7",
-  "description": "Native Git frontend for Obsidian on Android, delegating Git operations to the real Git binary in Termux. Sparse-checkout aware, no background services.",
+  "version": "0.7.0",
+  "description": "Use native Git for vaults on Android with Termux and on Windows, macOS and Linux with local Git. Supports sparse checkout and submodules.",
   "main": "main.js",
   "type": "module",
   "scripts": {
@@ -15,7 +15,9 @@
     "git",
     "termux",
     "android",
-    "sparse-checkout"
+    "sparse-checkout",
+    "desktop",
+    "submodules"
   ],
   "author": "maxkalem",
   "license": "GPL-3.0-only",

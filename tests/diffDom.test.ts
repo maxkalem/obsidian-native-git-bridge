@@ -37,11 +37,8 @@ beforeEach(() => __resetObsidianMock());
 
 describe("the structure styles.css depends on", () => {
   it("every table declares its columns: fixed layout reads widths from <col> only", () => {
-    // The wrapped layout is `table-layout: fixed`, and fixed takes column
-    // widths from <col> or the FIRST ROW — which here is always the `@@`
-    // header, one colspan=2 cell naming no widths. Without the colgroup the
-    // browser split the two columns 50/50 and the number gutter swallowed
-    // half the pane.
+    // Fixed layout reads widths from the columns or first row. Later cells
+    // cannot correct an oversized gutter.
     const root = render(SAMPLE);
     const table = __findByClass(root, "d2h-diff-table");
     const colgroup = table.children[0];
@@ -203,10 +200,7 @@ describe("hunk controls and line picking", () => {
   });
 
   it("marks both ends of every hunk so the stylesheet can separate them", () => {
-    // Half the air below the closing row, half above the next header, and the
-    // rule between the two. A gap belonging entirely to one side reads as
-    // attached to it, and the rule has to cross the number gutter as well —
-    // which needs a class on the row, not on the code cell.
+    // Keep the separator on the row so it spans the gutter and code.
     const root = __fakeEl("div", "ngb-diff-view");
     renderUnifiedDiff(root, TWO_HUNKS);
     expect(__findAllByClass(root, "ngb-hunk-start")).toHaveLength(2);
@@ -283,13 +277,8 @@ diff --git a/two.md b/two.md
   });
 
   /**
-   * The checkbox goes into the number column that has NO number.
-   *
-   * It used to sit before both numbers, which widened the gutter by its own
-   * width — so turning line-picking on shifted every number and every +/- to
-   * the right and the diff appeared to move under the reader. Exactly the lines
-   * that can be picked are the lines with a gap: an addition has no old number,
-   * a deletion has no new one.
+   * Place the checkbox in the unused number slot so additions and deletions
+   * align.
    */
   it("puts the checkbox in the empty half of the number column", () => {
     const root = __fakeEl("div", "ngb-diff-view");

@@ -78,8 +78,8 @@ export function describeInProgressOp(s: InProgressState): InProgressBanner | nul
       : "Aborting puts the branch back where it was before the rebase started.";
 
   const title = clean
-    ? `${noun} in progress — everything is resolved`
-    : `${noun} in progress — ${plural(n, "file is", "files are")} still conflicted`;
+    ? `${noun} in progress: everything is resolved`
+    : `${noun} in progress: ${plural(n, "file is", "files are")} still conflicted`;
 
   const detail = clean
     ? kind === "merge"

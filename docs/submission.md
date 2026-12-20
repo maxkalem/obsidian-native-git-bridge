@@ -4,13 +4,13 @@ This page answers, up front, the questions this plugin predictably raises in a r
 
 ## What the plugin is
 
-An Android-only Git frontend. Every Git operation is executed by the **real `git` binary inside Termux**; the plugin never implements Git itself. The reason is data safety rather than preference: on mobile, [obsidian-git](https://github.com/Vinzent03/obsidian-git) uses isomorphic-git, which does not understand a native index containing sparse-checkout / skip-worktree entries and can stage sparse omissions as mass deletions. Vaults that use sparse checkout (this one has ~3900 sparse-hidden files) therefore need native Git.
+Native Git Bridge uses Git in Termux on Android and the installed Git executable on macOS, Windows and Linux. Native Git understands sparse checkout and the index flags that distinguish files absent by design from files deleted by the user.
 
 ## How this differs from the Git plugins already in the directory
 
 Every existing mobile approach avoids the native index rather than using it: isomorphic-git plugins reimplement Git in JavaScript (no sparse checkout, no skip-worktree), and API-based plugins transfer files over HTTP with no repository on the device (no local history, no offline commits, no SSH, a token in plugin settings). Both are perfectly good for a normal full checkout. The README recommends them for that case. This plugin exists for the case they cannot serve: a vault that uses sparse checkout, needs offline commits against a real local repository, and keeps credentials outside the vault entirely.
 
-## Why a companion app is required
+## Why Android needs a companion app
 
 A pure Obsidian plugin **cannot** trigger Termux: sending Termux's `RUN_COMMAND` intent requires the *sending* app to declare `com.termux.permission.RUN_COMMAND` in its own manifest, which a plugin inside Obsidian cannot do. A thin companion APK (`companion/`, ~3 small activities, no state) therefore exists solely to forward that intent. Its scope is deliberately minimal:
 
@@ -20,15 +20,15 @@ A pure Obsidian plugin **cannot** trigger Termux: sending Termux's `RUN_COMMAND`
 
 Rationale and the rejected alternatives (local HTTP server, [Termux:Widget](https://github.com/termux/termux-widget) taps, Tasker) are in [ADR-001](ADR-001-android-invocation.md).
 
-## Nothing runs in the background
+## When processes run
 
-There is no server, no listening port, no daemon, no polling loop at rest. The Termux runner is one-shot: it drains a request queue and exits. The plugin polls a result file **only while an operation is in flight** (400 ms interval), and Termux is contacted only because the user ran a command or an enabled lifecycle event fired.
+The Termux runner drains its request queue and exits. Obsidian checks for pending results during a request and watches for changes to the installed build. Automatic Git operations depend on device settings.
 
 ## Platform behaviour on desktop
 
-`isDesktopOnly` is `false` and correct: on Android, which is where the plugin is used, no Node or Electron API is touched (no `fs`, `path`, `crypto`, `child_process`, no `require`). On Linux it loads, disables every operation and says why; the settings tab shows a single explanation instead of settings, and users are pointed at plain Git or obsidian-git.
+`isDesktopOnly` is `false` because the plugin supports Android. The Android path never loads Node or Electron modules. Unsupported platforms show an explanation and disable Git operations.
 
-macOS and Windows are the exception, and it is confined to `src/desktop/`. There the plugin asks for Node's `child_process`, `fs` and `path` through the global `require`, looked up at run time and only when the platform is a Mac or Windows desktop, so the mobile app never reaches a module it does not have. It uses them to start the git already installed on the computer, one process per request, with arguments passed as an array and never as a command line. It opens no port and leaves no process running. The settings tab shows what was found (git, repository, login) and one field for the path to git. The argument for this mode is the added section of the [threat model](threat-model.md#macos-git-started-by-the-plugin).
+On macOS, Windows and Linux, `src/desktop/` loads Node modules at runtime. It starts Git with an argument array and uses a temporary loopback listener for browser sign-in. See the [desktop threat model](threat-model.md#macos-git-started-by-the-plugin).
 
 ## Answers to the automated review's recommendations
 
@@ -80,7 +80,7 @@ Each is optional, defensively typed (`as unknown as {...}` with `?.`), and degra
 
 ### The settings tab is declarative
 
-The tab implements `getSettingDefinitions()` (1.13.0+; `minAppVersion` is above that) and no `display()`. Controls read and write through `getControlValue` / `setControlValue`, whose keys name the storage (`device.*` for this device's `localStorage` settings, `shared.*` for `data.json`), so the settings search indexes every row. The four rule managers — protected paths, sparse exclusions, `.gitignore`, `.git/info/exclude` — are sub-pages each holding a `list` with delete and add affordances. What is drawn imperatively, through `render` definitions, is only what has no declarative shape: the version badges with their advice buttons, the two install commands (a wrapped code box), the pairing token (a password input), and the notes between sections.
+The tab implements `getSettingDefinitions()` (1.13.0+; `minAppVersion` is above that) and no `display()`. Controls read and write through `getControlValue` / `setControlValue`, whose keys name the storage (`device.*` for this device's `localStorage` settings, `shared.*` for `data.json`), so the settings search indexes every row. The four rule managers, protected paths, sparse exclusions, `.gitignore`, `.git/info/exclude`, are sub-pages each holding a `list` with delete and add affordances. What is drawn imperatively, through `render` definitions, is only what has no declarative shape: the version badges with their advice buttons, the two install commands (a wrapped code box), the pairing token (a password input), and the notes between sections.
 
 ## Several repositories on one device
 
@@ -89,24 +89,24 @@ Since runner v10 the Termux side keeps one profile per paired vault (`~/.config/
 - The plugin never sends a repository path. A request may carry an opaque `profileId`; the runner **looks it up** in files only Termux can write and rejects anything else. A token valid for one vault is rejected for another.
 - Profile files are parsed, never sourced, so a damaged or tampered file cannot execute anything.
 - Each profile is entered with `cd` plus `GIT_CEILING_DIRECTORIES` and a `--show-toplevel` check, so a vault nested inside another vault's repository can never operate on the outer one.
-- A vault nested inside another is excluded from the outer repository through the **outer repository's `.git/info/exclude`** — device-local, never synced, and no tracked file (such as `.gitignore`) is edited.
+- A vault nested inside another is excluded from the outer repository through the **outer repository's `.git/info/exclude`**: device-local, never synced, and no tracked file (such as `.gitignore`) is edited.
 - Pairing a second vault from the plugin writes a claim file that carries no secret; the token is generated in Termux and comes back in `pairing.json`. Nothing the claim contains is trusted. Residual risk and its bounds: [threat-model.md](threat-model.md) T12–T14.
 
 Rationale and the rejected alternatives: [ADR-002](ADR-002-multiple-repositories.md).
 
 ## The repository root need not be the vault root
 
-Since 0.6.8 a vault can be one folder of a larger repository, or hold its repository in one of its folders ([ADR-003](ADR-003-repository-root.md)). What a reviewer may want to check:
+Since 0.7.0 a vault can be one folder of a larger repository, or hold its repository in one of its folders ([ADR-003](ADR-003-repository-root.md)). What a reviewer may want to check:
 
 - The wire is unchanged: requests and results carry repository-relative paths as before, and the conversion to Obsidian's vault-relative paths happens in one pure module at the adapter boundary (`src/git/repoRoot.ts`), which answers `null` rather than guessing when a file has no name on the other side. With one root it is the identity function, so existing installations behave exactly as they did.
-- The plugin still never sends a repository path. The one new thing a pairing claim may carry is a relative offset naming a folder **below** the vault; the runner validates its shape, resolves it, requires the result to stay under the vault, requires the folder to exist and refuses Obsidian's configuration directory. A repository **above** the vault can be set up only by the installer, at a terminal, with both paths typed — a claim that could reach an ancestor could name any directory on shared storage, and the threat model (T13) says why that door stays shut.
+- The plugin still never sends a repository path. The one new thing a pairing claim may carry is a relative offset naming a folder **below** the vault; the runner validates its shape, resolves it, requires the result to stay under the vault, requires the folder to exist and refuses Obsidian's configuration directory. A repository **above** the vault can be set up only by the installer, at a terminal, with both paths typed: a claim that could reach an ancestor could name any directory on shared storage, and the threat model (T13) says why that door stays shut.
 - `.gitignore` is no longer edited by the plugin through the vault adapter, in any arrangement: three runner actions handle it, so the plugin performs no direct write on a tracked file at all.
 
 ## "Install or update themselves or their dependencies"
 
-Worth addressing head-on, because this plugin syncs vaults and many such vaults track `.obsidian/`.
+Users can install updates through Obsidian or replace the plugin files manually. Git operations can also replace them if the repository tracks `.obsidian/`.
 
-The plugin never updates itself. It downloads nothing, contacts no server of ours, and has no auto-update path: a new `main.js` can only arrive the way any other file in the user's repository arrives — because the user ran pull, sync or clone against **their own remote**. The plugin treats its own files exactly like any other tracked path; it does not detect, prefer or reload them. That is the same behaviour any Git client has in a vault whose configuration directory is tracked, including [obsidian-git](https://github.com/Vinzent03/obsidian-git), and it is the user's data rather than a distribution channel.
+The plugin checks the build stamp in its installed `main.js`. When the stamp changes it offers to reload. Users can enable automatic reload on each device. Reload waits for Git requests and active operations to finish. The check never downloads code.
 
 Where it could surprise someone, we say so rather than hide it: after a clone that brings in the configuration directory, the plugin tells the user to restart Obsidian, because the app read that configuration at startup and holds it in memory. The README discloses this under *What this plugin accesses*.
 
@@ -114,7 +114,7 @@ Where it could surprise someone, we say so rather than hide it: after a clone th
 
 - The runner receives **JSON** and calls `git` with **argv arrays** only, never a concatenated shell string, behind an action allow-list.
 - Every path argument is validated on both sides: repository-relative, no `..`, no absolute or home paths, no control characters, no `.git` segment (case-insensitively, because Android shared storage is case-insensitive), and no Git pathspec magic (`:/`, `:(exclude)`).
-- Credentials never touch the plugin: authentication lives entirely in Termux (PAT via credential helper, SSH, or GitHub's OAuth device flow through `gh`). Remote URLs are redacted in logs and results; the pairing token is never logged.
+- Android credentials stay in Termux. Desktop sign-in hands the token to Git’s credential helper. The plugin does not save credentials in vault settings.
 - No force push, no root, no destructive auto-repair. Restores, discards and merge aborts require explicit typed confirmation.
 - Before any commit or push, protected sparse paths must show no Git changes, or the operation is blocked. Staging uses pathspec excludes, so protected paths cannot enter the index through the bridge at all.
 - The diff pane parses git's unified diff and builds the DOM node by node (`src/git/unifiedDiff.ts`, `src/ui/diffDom.ts`). No JavaScript Git implementation is involved, no HTML string is assembled, and no `innerHTML` is written. This replaced the bundled diff2html in 0.6.2 and left the plugin with no runtime dependencies at all.
@@ -123,9 +123,11 @@ Full model, including accepted residual risks and a dated review log: [threat-mo
 
 ## Testing
 
-`npm test` runs 877 unit tests (parsers with seeded fuzzing over unicode, quoted paths, CRLF and truncated output; the plugin id against the id in `manifest.json` and against the segment the Termux scripts hardcode; the panels' wait indicators, so a request that finishes leaves no timer behind and cannot take down the indicator a later request is using; refreshing a panel while a request is in flight, which must neither start a second request nor show the answer to the first as the result of the refresh; the unified-diff parser and the intra-line diff in both units; the rendered diff DOM, asserted against the class names the stylesheet is keyed to; conflict-marker parsing, per-block resolution and the conflict pane’s own intra-line comparison; path-tree grouping; panel layout, including which region each control lands in on a phone versus desktop, and which hunk controls stay usable while nothing is selected; bridge recovery paths; plugin orchestration against an in-memory vault). `npm run test:e2e` runs 858 checks against a **real** Git repository with a non-cone sparse checkout, covering conflicts and their resolution, index-vs-worktree diffs, protected-path violations, payloads above the 128 KB `execve` limit, concurrency, interruption, detached HEAD, non-fast-forward rejection, unborn branches, an expired PAT, several profiles on one device (migration of a single-repo config, sibling and nested vaults, token and profile isolation, a moved repository, a deleted one, a corrupt profile file), repository bootstrap (init, set-remote, and cloning into a vault that already holds files), the three states that had no exit (a protected sparse path stranded in the index, an unfinished rebase, and a file changed locally that the incoming merge also changes — which git refuses to merge over whether or not the content would conflict), and hunk-level staging: the same patch applied to the index and to the working tree, forward and reversed, refused for a second path, a protected path, a traversal path and a patch that no longer applies; what the installer reports about the profiles already on the device, including the ones whose vault is gone; and the two arrangements in which the repository root is not the vault root — the vault inside the repository and the repository inside the vault, each built through the runner's own bootstrap, with the offset reported, the exclusions derived from where the vault is, and a pairing claim that names a folder inside the vault honoured while every claim that reaches out of it (`..`, an absolute path, a symlink, the configuration directory) pairs nothing.
+For 0.7.0, `npm test` runs 1,297 tests across 87 files. They cover parsing, Git operations, desktop authentication, account selection, scheduling, the status panel and build detection.
 
-What is **not** machine-verified: there is no Android device or emulator in CI. The APK builds are verified; RUN_COMMAND forwarding, storage permissions and the Termux round trip are verified by hand on a device. That is also why the companion ships a three-step verified checklist.
+`npm run test:e2e` runs 1,087 checks against local Git repositories on Linux. It exercises sparse checkout, conflict resolution, submodules, interrupted operations, pairing and vaults above or below the repository root.
+
+CI builds the Android APK. Verify installation, storage permissions and the Termux round trip on an Android device using the companion checklist.
 
 ## Distribution of the companion APK
 

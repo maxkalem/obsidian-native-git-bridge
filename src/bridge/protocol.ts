@@ -62,7 +62,7 @@ export function serializeRequest(req: BridgeRequest): string {
 }
 
 /**
- * Parse a result file's text. Returns null when the JSON is not (yet) complete —
+ * Parse a result file's text. Returns null when the JSON is not (yet) complete:
  * the poller treats that as "keep waiting", which also tolerates non-atomic
  * writes on exotic Android storage.
  */

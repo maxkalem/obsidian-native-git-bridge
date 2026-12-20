@@ -1,4 +1,5 @@
 import type { GitFileEntry, GitStatusSummary, SparseStateSummary } from "../types";
+import { parseSubField } from "./submodules";
 
 /**
  * Unquote a path as printed by git when core.quotePath=true:
@@ -85,6 +86,7 @@ export function parseStatusPorcelainV2(text: string): GitStatusSummary {
           path: unquoteGitPath(parts[8]!),
           index: xy[0] ?? ".",
           worktree: xy[1] ?? ".",
+          ...subOf(parts[2]),
         });
       }
     } else if (line.startsWith("2 ")) {
@@ -98,6 +100,7 @@ export function parseStatusPorcelainV2(text: string): GitStatusSummary {
           origPath: orig !== undefined ? unquoteGitPath(orig) : undefined,
           index: xy[0] ?? ".",
           worktree: xy[1] ?? ".",
+          ...subOf(parts[2]),
         });
       }
     } else if (line.startsWith("u ")) {
@@ -109,6 +112,7 @@ export function parseStatusPorcelainV2(text: string): GitStatusSummary {
           path: unquoteGitPath(parts[10]!),
           index: xy[0] ?? ".",
           worktree: xy[1] ?? ".",
+          ...subOf(parts[2]),
         });
       }
     } else if (line.startsWith("? ")) {
@@ -144,6 +148,12 @@ export function groupUntrackedChildren(
     (out[dir] ??= []).push(line);
   }
   return out;
+}
+
+/** The `sub` field as a property to spread in: present only for a submodule. */
+function subOf(sub: string | undefined): Pick<GitFileEntry, "submodule"> {
+  const f = parseSubField(sub);
+  return f ? { submodule: f } : {};
 }
 
 function pushEntry(s: GitStatusSummary, e: GitFileEntry): void {
@@ -225,11 +235,8 @@ export function countSkipWorktree(text: string): number {
 }
 
 /**
- * Repo-relative paths hidden by non-cone sparse EXCLUSION patterns
- * (e.g. `!/Private/Hidden/` -> `Private/Hidden`). Only clean
- * literal exclusions qualify: wildcard patterns cannot be mapped to a single
- * protectable path and are skipped — deriving protection from them would give
- * a false sense of safety.
+ * Infer protected paths only from explicit non-cone exclusions. Other patterns
+ * need Git's interpretation.
  */
 export function sparseExclusionPaths(patterns: readonly string[]): string[] {
   const out: string[] = [];

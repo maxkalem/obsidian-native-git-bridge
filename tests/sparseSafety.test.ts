@@ -125,14 +125,21 @@ describe("planSparseRepair", () => {
     expect(p.unstage).toEqual(["Private/Mem/new.md"]);
   });
 
-  it("refuses anything tracked in HEAD, with a reason instead of silence", () => {
-    const p = planSparseRepair(
-      evaluateSparseSafety(" M Private/Mem/old.md\n", "D\tPrivate/Mem/gone.md\n", prot)
-    );
+  it("refuses a tracked path changed on disk, with a reason instead of silence", () => {
+    const p = planSparseRepair(evaluateSparseSafety(" M Private/Mem/old.md\n", "", prot));
     expect(p.trash).toEqual([]);
     expect(p.unstage).toEqual([]);
-    expect(p.blocked.map((b) => b.path).sort()).toEqual(["Private/Mem/gone.md", "Private/Mem/old.md"]);
+    expect(p.blocked.map((b) => b.path)).toEqual(["Private/Mem/old.md"]);
     expect(p.blocked[0]!.reason).toContain("tracked in the last commit");
+  });
+
+  it("puts back a tracked path whose only change is staged (obsidian-git's staged deletions)", () => {
+    const p = planSparseRepair(
+      evaluateSparseSafety("D  Private/Mem/gone.md\n", "D\tPrivate/Mem/gone.md\nM\tPrivate/Mem/changed.md\n", prot)
+    );
+    expect(p.unstage.sort()).toEqual(["Private/Mem/changed.md", "Private/Mem/gone.md"]);
+    expect(p.blocked).toEqual([]);
+    expect(p.trash).toEqual([]);
   });
 
   it("decides per PATH, not per violation: one tracked column blocks the whole path", () => {
@@ -178,7 +185,7 @@ describe("planSparseRepair", () => {
 
   it("treats both-added as the conflict it is, not as a staged addition", () => {
     // `AA` carries an "A" in the index column, so the plain "is it an addition"
-    // test reads it as an ordinary staged add — and trashing a file that is
+    // test reads it as an ordinary staged add, and trashing a file that is
     // mid-conflict destroys the merge state.
     const p = planSparseRepair(evaluateSparseSafety("AA Private/Mem/c.md\n", "", prot));
     expect(p.trash).toEqual([]);

@@ -4,17 +4,8 @@ import { FileHistoryView, type FileHistoryActions } from "../src/ui/FileHistoryV
 import type { FileLogEntry } from "../src/git/historyParsers";
 
 /**
- * Where the file-history panel puts a hunk's restore control.
- *
- * It used to be a table row of its own, inserted ABOVE the hunk's `@@` header,
- * right aligned across a table as wide as the longest line of code — so on a
- * real diff the button sat off the horizontal scroller and was never seen. It
- * now goes in the `@@` row itself, through the same hook the diff pane uses,
- * with the same class, so the two panels put the same kind of thing in the same
- * place.
- *
- * What this canNOT tell you: whether it is visible on a phone. That is CSS, the
- * mock has no layout engine, and it stays a visual question.
+ * Check the restore control's place in the hunk header. Scrolling and clipping
+ * require a real layout engine.
  */
 
 /* eslint-disable @typescript-eslint/no-explicit-any */

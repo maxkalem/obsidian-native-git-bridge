@@ -28,17 +28,14 @@ jobs:
 
       # The bundle carries a build stamp taken from the clock. Rebuilding with
       # the stamp of the committed main.js keeps the comparison below exact.
-      - name: Type-check and bundle (strict tsc + esbuild)
+      - name: Check versions, type-check and bundle
         run: |
           NGB_BUILD_STAMP=$(sed -n 's/^Build: //p' main.js | head -n 1)
           [ -n "$NGB_BUILD_STAMP" ] || { echo "::error::main.js carries no Build: line."; exit 1; }
           NGB_BUILD_STAMP="$NGB_BUILD_STAMP" npm run build
 
-      # The build syncs root manifest.json/styles.css into native-git-bridge/
-      # and rebuilds main.js. If anything differs from what is committed, the
-      # committed artifacts are STALE (src/ changed without rebuilding, or the
-      # copies were edited by hand) — that would make manual install, BRAT and
-      # releases ship different bytes. Fail loudly.
+      # Fail if a rebuild changes the files shipped by BRAT, manual installs or
+      # releases.
       - name: Committed artifacts must match the build exactly
         run: |
           git diff --exit-code -- \
@@ -47,14 +44,6 @@ jobs:
             native-git-bridge/manifest.json \
             native-git-bridge/styles.css \
           || { echo "::error::Committed build artifacts are stale. Run 'npm run build' and commit the result."; exit 1; }
-
-      - name: Version consistency (manifest vs package vs versions.json)
-        run: |
-          MV=$(jq -r .version manifest.json)
-          PV=$(jq -r .version package.json)
-          [ "$MV" = "$PV" ] || { echo "manifest.json ($MV) != package.json ($PV)"; exit 1; }
-          jq -e --arg v "$MV" 'has($v)' versions.json >/dev/null \
-            || { echo "versions.json has no entry for $MV"; exit 1; }
 
       - name: Upload plugin bundle
         uses: actions/upload-artifact@v5

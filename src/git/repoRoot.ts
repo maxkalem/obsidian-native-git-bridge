@@ -119,21 +119,8 @@ export function toRepo(offset: RootOffset, vaultPath: string): string | null {
 export const VAULT_TRASH_DIR = ".trash";
 
 /**
- * The `.git/info/exclude` line that keeps Obsidian's trash out of git, or
- * `null` when the trash is not inside the repository and no line is needed.
- *
- * Why this exists at all: `.trash` is excluded nowhere in this project, and
- * staging is `git add -A`. Anything that lands there — a note the user
- * deleted in Obsidian, an untracked file this plugin moved out of the way,
- * or a file the sparse repair moved out of a PROTECTED path — is picked up
- * by the next commit. The protected-path case is the bad one: sparse hides
- * those files precisely so they never travel, and the trash carries them
- * straight back in. A user whose own `.gitignore` covers `.trash` never sees
- * any of it, which is why it went unnoticed.
- *
- * The exclude file rather than `.gitignore`: it is per clone, never
- * committed, and never a tracked file, so this stays a decision about this
- * device and cannot arrive on another one as a change.
+ * Keep vault trash local with info/exclude. No rule is needed outside the
+ * repository.
  */
 export function trashExcludePattern(offset: RootOffset): string | null {
   const p = toRepo(offset, VAULT_TRASH_DIR);

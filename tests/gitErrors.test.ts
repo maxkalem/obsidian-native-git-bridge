@@ -3,19 +3,13 @@ import {
   looksLikeDubiousOwnership,
   looksLikeObjectCorruption,
   looksLikeStaleLock,
+  looksLikeUnrelatedHistories,
   needsGitIdentity,
   needsTermuxCredentials,
   summarizeGitError,
 } from "../src/git/gitErrors";
 
-/**
- * A failed sync said "git pull failed during sync." and put the reason behind a
- * collapsed `stderr`. On a repository of this size that block opens with the
- * reason and then buries it under two hundred lines of
- * `Updating index flags: 67% (4590/6783)` — and because progress is written
- * with carriage returns, it arrives as one enormous line that scrolling cannot
- * make readable. The user could not tell why the sync had failed.
- */
+/** The visible error must include Git's reason even when stderr is collapsed. */
 
 const REAL = `error: Your local changes to the following files would be overwritten by merge:
 \t.obsidian/community-plugins.json
@@ -75,16 +69,8 @@ describe("summarizeGitError", () => {
 });
 
 /**
- * A damaged object database announces itself through whichever operation
- * happened to walk into it, so the message never mentions the real cause. This
- * is what it looked like on the device, in the middle of a sync:
- *
- *     error: object file .git/objects/2d/9ebf…af7 is empty
- *     fatal: unable to read tree (2d9ebf…)
- *
- * A zero-byte object file is what git leaves when it was stopped between
- * creating the file and writing to it — routine on Android, where the system
- * stops Termux in the background.
+ * Missing or damaged objects can surface during any operation that walks the
+ * tree.
  */
 describe("looksLikeObjectCorruption", () => {
   it("recognises the empty object file, whatever operation reported it", () => {
@@ -174,6 +160,18 @@ describe("needsGitIdentity", () => {
     ]) {
       expect(needsGitIdentity(s), s).toBe(false);
     }
+  });
+});
+
+describe("looksLikeUnrelatedHistories", () => {
+  it("recognises git's refusal, as the Chromebook's pull printed it", () => {
+    expect(looksLikeUnrelatedHistories("fatal: refusing to merge unrelated histories")).toBe(true);
+    expect(looksLikeUnrelatedHistories("", "fatal: refusing to merge unrelated histories\n")).toBe(true);
+  });
+
+  it("stays quiet on other refusals", () => {
+    expect(looksLikeUnrelatedHistories("fatal: Not possible to fast-forward, aborting.")).toBe(false);
+    expect(looksLikeUnrelatedHistories(undefined, undefined)).toBe(false);
   });
 });
 

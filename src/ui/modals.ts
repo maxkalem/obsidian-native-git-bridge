@@ -5,10 +5,8 @@ import type { GitStatusSummary, SparseSafetyReport, SparseStateSummary } from ".
 import { planSparseRepair, type SparseRepairPlan } from "../git/sparseSafety";
 
 /**
- * The ONE action button of an agree/decline modal. There is no Cancel button
- * anywhere: the modal's close (X) IS the cancel. Placement is platform-aware —
- * mobile puts the button (icon + label) in the TOP-LEFT corner, mirroring the
- * panel toolbar; desktop centers it under the content.
+ * Use the standard dismissal controls for cancellation and center the single
+ * action on desktop.
  */
 export function placeModalAction(
   modal: Modal,
@@ -16,15 +14,7 @@ export function placeModalAction(
     label: string;
     icon: string;
     danger?: boolean;
-    /**
-     * The modal has a text field, so the on-screen keyboard will be open.
-     * The action stays at the bottom of the WINDOW everywhere — one place to
-     * look for it on every platform — and on mobile the window itself is
-     * pinned to the top half of the screen (`ngb-modal-keyboard-safe`), so
-     * the button sits above the keyboard instead of under it. The earlier
-     * answer moved the button to the top-left corner, which put the one
-     * button of these modals in a different place than every other modal's.
-     */
+    /** Keep actions reachable above the on-screen keyboard. */
     hasInput?: boolean;
     onClick: () => void;
   }
@@ -106,14 +96,8 @@ export interface ResultModalAction {
 export type ResultTone = "ok" | "warn" | "bad" | "accent";
 
 /**
- * A body line. A plain string is what almost every window uses and what every
- * existing caller passes; the two structured forms exist because a REPORT of
- * several keys read as a wall of prose on the phone — the identity check is one example.
- *
- * - `fact`: one key and its value, the value carrying the colour. This is the
- *   shape a report wants: the eye finds the values in a column instead of
- *   parsing sentences for them.
- * - `note`: one sentence that matters more than its neighbours.
+ * Accept plain strings for existing dialogs. Structured lines can mark values or
+ * highlight a note.
  */
 export type ResultLine =
   | string
@@ -140,10 +124,8 @@ export class ResultModal extends Modal {
       stderr?: string;
       isError?: boolean;
       /**
-       * A long payload the reader needs available but not in the way — a
-       * pasteable command, a file list. Rendered as a collapsed section like
-       * stdout/stderr, and included in Copy details. A long clone command printed inline as a body line filled the
-       * whole screen with wrapped path noise.
+       * Collapse long commands and paths until needed so they do not obscure the
+       * result.
        */
       collapsed?: { label: string; text: string };
       /** One-tap fix buttons rendered ABOVE Copy/Close. */
@@ -361,7 +343,7 @@ export class SparseSafetyModal extends Modal {
       c.createDiv({ cls: "ngb-warning", text: this.warningText });
       const ul = c.createEl("ul", { cls: "ngb-file-list" });
       for (const v of this.report.violations) {
-        ul.createEl("li", { text: `${v.path} — ${v.status} (${v.source})` });
+        ul.createEl("li", { text: `${v.path} - ${v.status} (${v.source})` });
       }
       c.createEl("p", {
         cls: "ngb-settings-note",
@@ -433,7 +415,7 @@ export class SparseSafetyModal extends Modal {
     }
     if (plan.unstage.length > 0) {
       notes.push(
-        `${plan.unstage.length} entr${plan.unstage.length === 1 ? "y is" : "ies are"} removed from the index only — those are staged additions with no file on disk, which deleting alone cannot clear. Nothing committed is touched.`
+        `${plan.unstage.length} entr${plan.unstage.length === 1 ? "y is" : "ies are"} removed from the index only: those are staged additions with no file on disk, which deleting alone cannot clear. Nothing committed is touched.`
       );
     }
     if (dirs.length > 0) {
@@ -463,7 +445,7 @@ export class SparseSafetyModal extends Modal {
       text: `${plan.blocked.length} path${plan.blocked.length === 1 ? "" : "s"} cannot be repaired from here:`,
     });
     const ul = d.createEl("ul", { cls: "ngb-file-list" });
-    for (const b of plan.blocked.slice(0, 12)) ul.createEl("li", { text: `${b.path} — ${b.reason}` });
+    for (const b of plan.blocked.slice(0, 12)) ul.createEl("li", { text: `${b.path} - ${b.reason}` });
     if (plan.blocked.length > 12) {
       ul.createEl("li", { text: `…and ${plan.blocked.length - 12} more` });
     }
@@ -503,7 +485,7 @@ export class StatusModal extends Modal {
     const s = this.data.status;
     if (s) {
       row("Branch", s.detached ? "(detached)" : s.branch ?? "?");
-      row("Upstream", s.upstream ?? "—");
+      row("Upstream", s.upstream ?? "-");
       row("Ahead / behind", `${s.ahead} / ${s.behind}`);
       row("Staged", String(s.staged.length));
       row("Unstaged", String(s.unstaged.length));
@@ -521,7 +503,7 @@ export class StatusModal extends Modal {
     const sp = this.data.sparse;
     if (sp) {
       row("Sparse checkout", sp.enabled ? "enabled" : "disabled");
-      row("Sparse mode", sp.coneMode === undefined ? "—" : sp.coneMode ? "cone" : "non-cone");
+      row("Sparse mode", sp.coneMode === undefined ? "-" : sp.coneMode ? "cone" : "non-cone");
       row("Sparse patterns", String(sp.patterns.length));
       row("Skip-worktree entries", String(sp.skipWorktreeCount));
     }

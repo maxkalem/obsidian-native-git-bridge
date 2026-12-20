@@ -13,7 +13,7 @@ empty queue.
 
 ## Build
 
-Without a local Android SDK: push this repo to GitHub — the workflow in
+Without a local Android SDK: push this repo to GitHub, the workflow in
 `.github/workflows/build-companion.yml` builds `app-debug.apk` as an artifact.
 
 Locally: open `companion/` in Android Studio, or `gradle assembleDebug`
@@ -25,7 +25,7 @@ Locally: open `companion/` in Android Studio, or `gradle assembleDebug`
 2. Open the **Git Bridge Companion** app: it shows a 4-step checklist with
    live checkmarks. Step 2 asks for the permission with the standard Android
    dialog; step 3 copies the setup command and opens Termux (paste + Enter).
-   The third checkmark is verified by a real probe — the app runs the runner
+   The third checkmark is verified by a real probe: the app runs the runner
    in Termux and receives the result back via the documented RUN_COMMAND
    pending-intent, so "Termux configured ✅" means the whole chain works.
    The probe re-runs automatically every time you return to the screen.

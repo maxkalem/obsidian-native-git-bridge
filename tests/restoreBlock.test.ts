@@ -3,14 +3,8 @@ import { describeRestore, restoreBlockInFile } from "../src/git/restoreBlock";
 import { parseHunks } from "../src/git/hunks";
 
 /**
- * Putting one block back the way it was at a commit.
- *
- * Two surfaces offer it — the file-history panel's hunks and a diff opened from
- * the commit history — and this is the one implementation both call. The order
- * of the steps is the part worth pinning: the patch is built from the texts as
- * they are BEFORE the file is written, because afterwards the "current" text no
- * longer describes what is on disk and git has nothing to match the removals
- * against.
+ * Restoring a block must fail safely if the file no longer contains the expected
+ * lines.
  */
 
 const BASE = "one\ntwo\nthree\nfour\n";
@@ -50,7 +44,7 @@ describe("restoreBlockInFile", () => {
 
     expect(out).toEqual({ kind: "restored", staged: true });
     expect(h.written[0]).toBe("one\nTWO\nthree\nfour\n");
-    // A patch for the file, built from the two texts — not a blanket `git add`,
+    // A patch for the file, built from the two texts, not a blanket `git add`,
     // which would sweep in every other edit in the file.
     expect(h.staged[0]).toContain("note.md");
     expect(h.staged[0]).toContain("+TWO");

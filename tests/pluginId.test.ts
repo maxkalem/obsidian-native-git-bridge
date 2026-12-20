@@ -66,12 +66,8 @@ describe("PLUGIN_ID agrees with everything built from it", () => {
 });
 
 /**
- * The same shape of agreement for the runner version: `RUNNER_SHIPPED_VERSION`
- * is what version advice compares against, and it is a TypeScript copy of a
- * bash literal no type checker can follow. When it lags the script, every
- * correctly updated runner reads as "newer than this plugin knows" — the
- * 0.6.3 release shipped exactly that defect, with the floor standing in for
- * the shipped version.
+ * Compare the bundled runner against RUNNER_SHIPPED_VERSION so the minimum
+ * cannot be mistaken for the installed version.
  */
 describe("RUNNER_SHIPPED_VERSION agrees with the runner script", () => {
   it("equals RUNNER_VERSION in native-git-bridge-runner.sh", () => {

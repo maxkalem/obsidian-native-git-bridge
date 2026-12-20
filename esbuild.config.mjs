@@ -40,32 +40,27 @@ Build: ${stamp}
 const prod = process.argv[2] === "production";
 
 /**
- * Single source of truth lives at the repository ROOT (Obsidian sample-plugin
- * convention): main.js is built there, manifest.json and styles.css are edited
- * there. Every build copies all three into native-git-bridge/ — the folder
- * users copy into .obsidian/plugins/ — so manual install, BRAT and
- * community-plugin releases all ship byte-identical files. CI fails when the
- * copies drift.
+ * Keep the manual install folder in sync with the root files used by BRAT and
+ * releases.
  */
 function syncStaticFiles() {
+  const read = (file) => JSON.parse(fs.readFileSync(file, "utf8"));
+  const { version, minAppVersion } = read("manifest.json");
+  const lock = read("package-lock.json");
+  if (read("package.json").version !== version ||
+      lock.version !== version || lock.packages[""].version !== version) {
+    throw new Error(`Package versions must match manifest.json (${version})`);
+  }
+  if (!minAppVersion || read("versions.json")[version] !== minAppVersion) {
+    throw new Error(`versions.json must map ${version} to ${minAppVersion}`);
+  }
+
   for (const f of ["manifest.json", "styles.css"]) {
     fs.copyFileSync(f, `native-git-bridge/${f}`);
   }
-  /*
-   * The Termux scripts are NOT build output: they live in
-   * native-git-bridge/termux/ and are edited there. That is the folder users
-   * copy into their vault, so a device can install and update the runner with
-   * no network at all — bootstrap.sh takes install.sh and the runner from the
-   * directory it is started from. Nothing to copy, nothing to keep in sync.
-   */
-  // versions.json must know the manifest version (Obsidian update mechanism).
-  const version = JSON.parse(fs.readFileSync("manifest.json", "utf8")).version;
-  const versions = JSON.parse(fs.readFileSync("versions.json", "utf8"));
-  if (!(version in versions)) {
-    console.error(`versions.json has no entry for manifest version ${version}`);
-    process.exit(1);
-  }
 }
+
+syncStaticFiles();
 
 const ctx = await esbuild.context({
   banner: { js: banner },
@@ -77,14 +72,17 @@ const ctx = await esbuild.context({
   logLevel: "info",
   sourcemap: prod ? false : "inline",
   treeShaking: true,
-  define: { __NGB_BUILD__: JSON.stringify(stamp) },
+  // NGB_GITHUB_OAUTH_SECRET is set only by the release workflow (and by hand
+  // for a test build): the committed main.js never carries the secret.
+  define: {
+    __NGB_BUILD__: JSON.stringify(stamp),
+    __NGB_GITHUB_OAUTH_SECRET__: JSON.stringify(process.env.NGB_GITHUB_OAUTH_SECRET ?? ""),
+  },
   // Obsidian's convention (and its release verification) expects main.js in
   // the repository root; the copy under native-git-bridge/ is for manual
   // installs and is written after each build.
   outfile: "main.js",
 });
-
-syncStaticFiles();
 
 if (prod) {
   await ctx.rebuild();

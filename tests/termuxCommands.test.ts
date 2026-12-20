@@ -6,17 +6,12 @@ import {
   safeDirectoryCommand,
 } from "../src/git/termuxCommands";
 
-/**
- * These commands are handed to a person, so every piece has to be right the
- * first time: a wrong path is pasted and run before anyone can check it. The
- * guards mirror manualCloneCommand's — no path, no command — and the values
- * git needs are typed at the terminal, never interpolated here.
- */
+/** Verify the pasted command literally. Credentials are entered in the terminal. */
 
 const REPO = "/storage/emulated/0/Documents/Kalem";
 
 describe("identitySetupCommand", () => {
-  it("refuses an unknown or relative path — there is nothing honest to build", () => {
+  it("refuses an unknown or relative path: there is nothing honest to build", () => {
     expect(identitySetupCommand("")).toBeNull();
     expect(identitySetupCommand("   ")).toBeNull();
     expect(identitySetupCommand("Documents/Kalem")).toBeNull();
@@ -34,7 +29,7 @@ describe("identitySetupCommand", () => {
     // cannot silently replace with the global one.
     expect(cmd).toContain("git config --local user.name");
     expect(cmd).toContain("git config --local user.email");
-    // The closing listing is git answering visibly — names only, no values.
+    // The closing listing is git answering visibly: names only, no values.
     expect(cmd).toContain("--name-only --get-regexp");
     // Nothing here prints a value: no --get without --name-only.
     expect(cmd).not.toMatch(/--get (user|credential)/);
@@ -177,7 +172,7 @@ describe("credentialsSetupCommand", () => {
     }
   });
 
-  it("carries no credential of its own — the token is typed in Termux", () => {
+  it("carries no credential of its own: the token is typed in Termux", () => {
     const cmd = credentialsSetupCommand(base) ?? "";
     expect(cmd).not.toMatch(/password|token|--get credential/i);
   });

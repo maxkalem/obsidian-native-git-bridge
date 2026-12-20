@@ -1,22 +1,7 @@
 /**
- * Trigger transport: the companion app is the only supported mechanism.
- *
- * The plugin opens a custom-scheme URI; the companion app (which holds
- * com.termux.permission.RUN_COMMAND) forwards a RUN_COMMAND intent to Termux
- * that executes the fixed runner script. Only the request id travels in the
- * URI — never the pairing token, never command content.
- *
- * `quiet` is the one other thing the URI may say, and it is still intent
- * rather than content: it asks the companion to forward WITHOUT acknowledging
- * back to Obsidian and without a toast. It exists for the trigger fired as
- * Obsidian leaves the foreground — the companion's ack is a startActivity of
- * obsidian://, which would drag the app the user just left back onto the
- * screen (see the companion's BridgeActivity).
- *
- * The Termux:Widget "tap a shortcut" variant was dropped: it required a manual
- * tap for every operation. The runner can still be launched by hand from
- * Termux (~/.config/native-git-bridge/runner.sh) if the companion app is
- * unavailable, which is documented as a recovery path only.
+ * The Android companion forwards RUN_COMMAND to Termux. The URI carries only a
+ * request ID and optional quiet flag. Quiet triggers skip the acknowledgement to
+ * avoid reopening Obsidian.
  */
 export interface TriggerOutcome {
   kind: "intent" | "direct";
@@ -33,14 +18,13 @@ export interface PlatformFacts {
   isDesktopApp: boolean;
   isMacOS: boolean;
   isWin: boolean;
+  isLinux: boolean;
 }
 
 export function bridgeKindFor(p: PlatformFacts): BridgeKind {
   if (p.isAndroidApp) return "companion";
-  // macOS and Windows. The direct backend is the same code on Linux, but
-  // nobody has watched it run there, and a platform is switched on when it
-  // has been checked, not when it compiles.
-  if (p.isDesktopApp && (p.isMacOS || p.isWin)) return "direct";
+  // Enable desktop support only on recognized platforms.
+  if (p.isDesktopApp && (p.isMacOS || p.isWin || p.isLinux)) return "direct";
   return "none";
 }
 

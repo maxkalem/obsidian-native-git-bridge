@@ -34,13 +34,8 @@ export interface SelfCheckReport {
 const LOG_TAIL_BYTES = 4000;
 
 /**
- * Diagnose the bridge WITHOUT a round trip to Termux, which is exactly what is
- * needed when requests time out (a round trip would time out too).
- *
- * The runner writes runner.log into the runtime directory it was configured
- * with (NGB_RUNTIME_DIR). If the plugin's runtime directory contains no
- * runner.log at all, the runner is pointed at a different path — usually a
- * different vault folder detected by the installer.
+ * Diagnose timeouts locally. A missing response can mean the installer paired a
+ * different vault.
  */
 export async function runSelfCheck(
   fs: RuntimeFS,
@@ -84,13 +79,13 @@ export async function runSelfCheck(
       "or complete the Termux setup.";
   } else if (!runnerLogExists) {
     // The runner writes into the runtime folder of every profile it knows. No
-    // log here means no profile points at THIS vault — which is the normal
+    // log here means no profile points at THIS vault, which is the normal
     // state of a second vault that was never paired, not a broken install.
     headline = claimPending ? "Waiting to be paired" : "Termux has never written here";
     verdict = claimPending
       ? "This vault is waiting to be paired: the pairing request is still lying here, so Termux has not " +
-        "run yet. Open Termux (or tap 'Pair this vault' again) — the runner picks the request up on its next run."
-      : "No runner.log in this vault's runtime folder — the Termux runner has never written here, so " +
+        "run yet. Open Termux (or tap 'Pair this vault' again): the runner picks the request up on its next run."
+      : "No runner.log in this vault's runtime folder: the Termux runner has never written here, so " +
         "no profile points at THIS vault. Fix: run the install command below in Termux with this vault's path " +
         "(each vault gets its own profile and token; other vaults keep working), or use 'Pair this vault' " +
         "if Termux is already set up.";
@@ -106,18 +101,16 @@ export async function runSelfCheck(
     // were fine.
     headline = "Still in the queue";
     verdict =
-      "The runner has not picked your request up yet. Usually it is just slow to start — raise " +
+      "The runner has not picked your request up yet. Usually it is just slow to start: raise " +
       "'Operation timeout' in settings and try again. If the queue never clears, the trigger is not " +
       "reaching Termux: check the companion's permission and Termux's allow-external-apps.";
   } else if (queuedRequests.length > 0) {
     headline = `${queuedRequests.length} request(s) waiting`;
     verdict = `${queuedRequests.length} request(s) waiting to be processed.`;
   } else if (hasQueuedTimeout) {
-    // Healthy folder AND nothing queued, reached from a timeout: the runner
-    // took the request and is still on it. Saying "looks healthy" here is true
-    // and useless — it invites a hunt for a break that is not there. The budget
-    // is the thing that ran out, and it is the thing the user can change.
-    headline = "Timed out — nothing is broken";
+    // A healthy runtime with an empty queue suggests the request was picked up.
+    // Check the timeout first.
+    headline = "Timed out: nothing is broken";
     verdict =
       "The runner has your request and is still working on it. It will finish, and the result is picked " +
       "up when it lands. Raise 'Operation timeout' in settings if this keeps happening.";

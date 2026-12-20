@@ -39,21 +39,24 @@ export interface DeviceLocalSettings {
   autoProtectSparse: boolean;
   opTimeoutSeconds: number;
   /**
-   * What to do when Obsidian opens, if anything.
-   *
-   * "pull" was a boolean and is the default still, because it only brings work
-   * in. "sync" also commits and pushes, which on launch means publishing edits
-   * nobody has looked at yet — in a vault where opening the app already
-   * rewrites `workspace-mobile.json`, that is a commit every single time. It is
-   * offered because some people want exactly that, and it is not the default
-   * because nobody should get it without asking.
+   * Startup sync can publish local edits, including files Obsidian just rewrote.
+   * Require an explicit choice.
    */
   onOpenAction: "nothing" | "pull" | "sync";
   autoSyncOnClose: boolean;
   periodicSyncMinutes: number;
   minAutoSyncIntervalMinutes: number;
+  /** A staged file above this many megabytes asks before the commit; 0 = never. */
+  largeFileWarnMb: number;
+  /** Staged content above this many megabytes in total asks before the commit; 0 = never. */
+  largeCommitWarnMb: number;
   wifiOnly: boolean;
   skipOnLowBattery: boolean;
+  /**
+   * A store update or pull can replace main.js while the plugin is running. Keep
+   * reload preferences on this device.
+   */
+  reloadWhenUpdatedOnDisk: boolean;
   /** URI template for the companion-intent transport; "{id}" is replaced by the request id. */
   companionUriTemplate: string;
   /** Show a result window when an operation SUCCEEDS (failures are always shown). */
@@ -128,7 +131,7 @@ export interface DeviceLocalSettings {
    */
   shallowDepth: number;
   /**
-   * Whether the one-time "sparse is on — partial clone would stop downloading
+   * Whether the one-time "sparse is on: partial clone would stop downloading
    * the hidden files' content" offer has been shown on this device. The offer
    * fires once; the settings toggle stays either way.
    */
@@ -161,7 +164,10 @@ export const CURRENT_SCHEMA_VERSION = 1;
 
 export const DEFAULT_DEVICE_SETTINGS: DeviceLocalSettings = {
   schemaVersion: CURRENT_SCHEMA_VERSION,
-  enabledOnThisDevice: false,
+  // On from the start. Kept in this device's
+  // own storage like every field here, so one device switching it off does
+  // not switch it off anywhere else.
+  enabledOnThisDevice: true,
   termuxIntegrationEnabled: false,
   repoPathHint: "",
   vaultInRepo: "",
@@ -174,13 +180,17 @@ export const DEFAULT_DEVICE_SETTINGS: DeviceLocalSettings = {
   opTimeoutSeconds: DEFAULT_TIMEOUT_SECONDS,
   onOpenAction: "nothing",
   autoSyncOnClose: false,
-  // 15 by default — and a tick with nothing
+  // 15 by default, and a tick with nothing
   // local to send is declined before it reaches Termux (`localWorkPending`),
   // which is what makes a default other than 0 affordable.
   periodicSyncMinutes: 15,
   minAutoSyncIntervalMinutes: 15,
+  // GitHub refuses a file above 100 MB and a push above 2 GB.
+  largeFileWarnMb: 100,
+  largeCommitWarnMb: 2000,
   wifiOnly: false,
   skipOnLowBattery: false,
+  reloadWhenUpdatedOnDisk: false,
   companionUriTemplate: "nativegitbridge://run?id={id}",
   showSuccessModals: false,
   notificationMode: "notice",

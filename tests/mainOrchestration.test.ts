@@ -4,6 +4,7 @@ import {
   __findAllByClass,
   __findByClass,
   __modalActionLabels,
+  __modalActions,
   __modalBodies,
   __autoConfirm,
   __modalTitles,
@@ -23,12 +24,8 @@ import { validateRemoteUrl } from "../src/git/remoteUrl";
 import { NativeGitBridgeSettingTab } from "../src/settings/SettingsTab";
 
 /**
- * Orchestration tests for the plugin entry (src/main.ts): the REAL plugin
- * class is instantiated against an in-memory vault adapter and a fake app,
- * and a fake "Termux runner" is wired through the actual transport seam
- * (window.open receives the companion URI, extracts the request id, and
- * writes the result file — exactly the contract the companion app + runner
- * fulfil in production). Nothing in src/ is modified or special-cased.
+ * Instantiate the plugin against the Obsidian mock so the tests exercise the
+ * real operation handlers.
  */
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -344,7 +341,7 @@ function cancelFiles(adapter: MemAdapter): string[] {
 
 beforeAll(() => {
   // getLocalStorageBackend() probes globalThis.localStorage; absent in node,
-  // so the store runs on its volatile in-memory fallback — deterministic.
+  // so the store runs on its volatile in-memory fallback: deterministic.
 });
 
 beforeEach(() => {
@@ -415,11 +412,8 @@ describe("runOperation guards", () => {
 
 describe("a result that landed while Obsidian was closed", () => {
   /**
-   * The case this recovery exists for is the dangerous one: a pull that
-   * finished in Termux after Obsidian was gone can have left the repository in
-   * a merge with conflict markers in the files. It used to be logged as one
-   * info line and dropped — no error, no status — so the next thing the user
-   * saw was a panel with nothing in it, which then read as a clean repository.
+   * A pull may finish after Obsidian closes. Recover its conflicts before
+   * showing a clean status.
    */
   function conflictResult(id: string): string {
     return JSON.stringify({
@@ -878,6 +872,10 @@ describe("repository bootstrap", () => {
       await h.plugin.cmdStatus(true);
       expect(h.plugin.deviceSettings.repoInVault).toBe("project");
       expect((h.plugin as Any).vaultPathOf("a.md")).toBe("project/a.md");
+      // An answer with no status in it says nothing about the roots and must
+      // not be read as "one root".
+      (h.plugin as Any).absorbStatusData({});
+      expect((h.plugin as Any).vaultPathOf("a.md")).toBe("project/a.md");
       // A second plugin instance over the same device store starts with the
       // layout already in place, before any round trip.
       const again = await loadPlugin();
@@ -1016,10 +1014,8 @@ describe("repository bootstrap", () => {
   // ---- the two roots: the conversion at the adapter boundary ---------------
 
   it("excludes Obsidian's trash before the first file is moved into it", async () => {
-    // `.trash` is excluded nowhere and staging is `git add -A`, so anything
-    // moved there comes back in the next commit — including a file the sparse
-    // repair took out of a PROTECTED path, which sparse hides precisely so it
-    // never travels.
+    // Exclude vault trash before staging so deleted notes cannot return as
+    // tracked trash.
     const h = await loadPlugin();
     await enableBridge(h);
     h.useFastClient();
@@ -1248,7 +1244,7 @@ describe("repository bootstrap", () => {
     }));
     await (h.plugin as Any).cmdCheckIdentity();
     expect(__modalTitles).toContain("Git identity check");
-    // The ordering rule is absolute: no local identity, no removal offer —
+    // The ordering rule is absolute: no local identity, no removal offer,
     // the global one is the only thing letting commits happen.
     expect(__modalActionLabels).toContain("Set the git identity…");
     expect(__modalActionLabels).not.toContain("Remove the global identity…");
@@ -1275,10 +1271,8 @@ describe("repository bootstrap", () => {
       },
     }));
     await (h.plugin as Any).cmdCheckIdentity();
-    // Helpers are asked global-first and the first that ANSWERS wins, so the
-    // global one is authenticating THIS repository too. Removing it with
-    // nothing local in place takes away the only credential source there is —
-    // the identity's ordering rule, applied to the other key.
+    // An inherited helper can answer before the local one. Reset the list to
+    // give the profile precedence.
     expect(__modalActionLabels).toContain("Prefer this repository's credentials…");
     expect(__modalActionLabels).not.toContain("Remove the global credential helper…");
   });
@@ -1415,7 +1409,7 @@ describe("repository bootstrap", () => {
     });
     await (h.plugin as Any).runStaleLockTriage();
     // A running command is not a corpse: nothing is removed, nothing is
-    // killed, and the window says waiting is the safe choice — with the kill
+    // killed, and the window says waiting is the safe choice, with the kill
     // still reachable behind its own confirmation.
     expect(sent).toEqual(["repair-triage"]);
     expect(__modalTitles).toContain("A git command seems to be running");
@@ -1494,10 +1488,8 @@ describe("repository bootstrap", () => {
   });
 
   it("the walk NEVER rewrites a hand-made sparse definition", async () => {
-    // Regression in 0.6.6: a whitelist
-    // (`!/*`, `!/*/`, then include lines) has no `/*` base by design, the
-    // planner read that as damage, and repair-sparse-definition rebuilt the
-    // file into `/*` + `!/*` — the only copy of the include list, destroyed.
+    // A sparse allowlist cannot be reconstructed from exclusions. Preserve the
+    // original patterns.
     const h = await loadPlugin();
     await enableBridge(h);
     h.useFastClient();
@@ -1690,10 +1682,8 @@ describe("repository bootstrap", () => {
   });
 
   it("a v18 repair-scan's counts reach the final window with no extra round trip", async () => {
-    // The device carried 6.3 GB while both lightweight toggles read "small",
-    // and step 7 never looked because it only ran for a partial-clone filter.
-    // v18 attaches count-objects to repair-scan, which only stats the object
-    // directory — so the report costs nothing and needs no maintenance-scan.
+    // Use object counts from the repair scan to detect excess storage without a
+    // second scan.
     const h = await loadPlugin();
     await enableBridge(h);
     h.useFastClient();
@@ -1748,6 +1738,12 @@ describe("repository bootstrap", () => {
     expect(__modalTitles).toContain("Repository repaired");
     expect(__modalActionLabels.some((l: string) => l.startsWith("Free up to 3."))).toBe(true);
     expect(__modalBodies.join("\n")).toContain("loose objects");
+    // The button asks before it cleans, and asks at once: the numbers are
+    // already here, so no request stands between the tap and the question.
+    __modalTitles.length = 0;
+    __modalActions.find((a) => a.label.startsWith("Free up to 3."))!.onClick();
+    expect(__modalTitles.some((t: string) => /^Free up .*\?$/.test(t))).toBe(true);
+    expect(sent).toEqual(["repair-triage", "repair-scan"]);
   });
 
   it("the identity check reports scopes as a column and can re-run itself", async () => {
@@ -1771,20 +1767,15 @@ describe("repository bootstrap", () => {
     const body = __modalBodies.join("\n");
     expect(body).toContain("user.name: local");
     expect(body).toContain("credential.helper: local");
-    expect(body).toContain("Scopes only — no value is ever read.");
+    expect(body).toContain("Scopes only: no value is ever read.");
     // Shorter than the wall it replaced: the healthy case is five lines.
     expect(body.split("\n").length).toBeLessThanOrEqual(6);
     expect(__modalActionLabels).toContain("Check again");
   });
 
   it("a shortened history offers the BOUNDED re-request, not the full download", async () => {
-    // The shipped ending here was "Repository still incomplete — the remote
-    // does not have these objects either, cloning the vault again is the way
-    // out", in red, on a repository where commit, push, pull and sync all
-    // work. Two things were wrong: the inference (a refetch asks for the depth
-    // window, so its silence says nothing about the remote) and the frame (the
-    // user keeps a shortened history ON PURPOSE, so "download everything" is
-    // an answer they would immediately undo).
+    // A shallow fetch only covers the requested depth. Failure to find an older
+    // object does not prove the remote lacks it.
     const h = await loadPlugin();
     await enableBridge(h);
     h.useFastClient();
@@ -1928,7 +1919,7 @@ describe("repository bootstrap", () => {
       return { ok: true, exitCode: 0, data: { cloned: "true", branch: "main" } };
     });
     // ssh: keys never prompt, so this stays on the companion route (a fresh
-    // https clone goes to the Termux terminal since v15 — tested below).
+    // https clone goes to the Termux terminal since v15: tested below).
     await (h.plugin as Any).runClone("git@example.com:v.git");
     expect(sent.action).toBe("clone-into-vault");
     expect(sent.timeoutSeconds).toBe(3600);
@@ -2033,7 +2024,7 @@ describe("repository bootstrap", () => {
     await enableBridge(h);
     h.useFastClient();
     // No repoPathHint: the command addresses the vault by absolute path, so
-    // there is nothing honest to build — a Notice says what to set, nothing
+    // there is nothing honest to build: a Notice says what to set, nothing
     // is queued and nothing is copied.
     await (h.plugin as Any).runClone("https://example.com/v.git");
     expect(requestFiles(h.adapter)).toHaveLength(0);
@@ -2469,7 +2460,7 @@ describe("commit messages", () => {
   it("the automatic sync is declined while nothing local is waiting to be sent", async () => {
     // Sync every 15 minutes by default, but a
     // tick with nothing to send does not contact Termux. Evidence is what the
-    // plugin already holds — vault edits since the last sync, the last status.
+    // plugin already holds: vault edits since the last sync, the last status.
     const h = await loadPlugin();
     await enableBridge(h);
     h.useFastClient();
@@ -2534,7 +2525,7 @@ describe("commit messages", () => {
 
   it("a typed message renders its variables at commit time; the RAW text joins the recents", async () => {
     // {{date}} may sit in ANY
-    // message — typed or picked — and what lands in history is the value.
+    // message, typed or picked, and what lands in history is the value.
     // The recents keep the braces, so a reused entry re-renders next time.
     const h = await loadPlugin();
     await enableBridge(h);
@@ -2686,7 +2677,7 @@ describe("file context menu", () => {
 
   it("drops the header when the preference is off, and keeps every entry", async () => {
     // A deep path costs two or three rows of a short screen, so it is a
-    // preference — but turning the label off must not disturb the actions,
+    // preference, but turning the label off must not disturb the actions,
     // which is the whole point of it being a label.
     const h = await loadPlugin();
     await enableBridge(h);
@@ -2731,7 +2722,7 @@ describe("sync on close (fire and forget)", () => {
   it("queues the request and triggers the transport without polling", async () => {
     const h = await loadPlugin();
     await enableBridge(h);
-    h.runner.onTrigger = null; // nobody will ever answer — must not matter
+    h.runner.onTrigger = null; // nobody will ever answer: must not matter
     await (h.plugin as Any).queueSyncAndForget();
     expect(requestFiles(h.adapter)).toHaveLength(1);
     expect(h.runner.uris).toHaveLength(1);
@@ -2980,10 +2971,8 @@ describe("the vault inside a larger repository (ADR-003, the installer's route)"
 
 describe("git signs in the file explorer", () => {
   /**
-   * The explorer is Obsidian's DOM. The fake here is the shape the controller
-   * relies on and nothing more: title rows carrying `data-path`, files and
-   * folders told apart by class. No MutationObserver in node — the controller
-   * tolerates its absence and the re-render path stays a device check.
+   * Mock the explorer attributes used by the controller. Verify actual rendering
+   * on a device.
    */
   function fakeExplorer(h: Harness, paths: { files: string[]; folders: string[] }) {
     const container = __fakeEl("div", "workspace-leaf-content");
@@ -3190,11 +3179,8 @@ describe("the log bundle note and .git/info/exclude", () => {
 
 describe("the settings tab, declared (getSettingDefinitions)", () => {
   /**
-   * The tab is data now, so its shape can be asserted: every control names a
-   * key the storage actually answers, every key is used once, every row that
-   * can be searched has a name. A wrong key here would render a control that
-   * reads `undefined` and writes into a field nothing reads — exactly the
-   * class of mistake a type checker cannot see.
+   * Verify each control against storage. A valid key can still point to the
+   * wrong setting.
    */
   type Def = Any;
   function walk(items: Def[], into: Def[] = []): Def[] {
@@ -3429,14 +3415,7 @@ describe("panel context menus reflect the row's own group", () => {
   });
 });
 
-/**
- * The teardown at the end of `runOperation` has to reach every surface that
- * shows the plugin's state line, not only the status panel. The history
- * panels' copy is written by the per-second tick, and the ticker is already
- * cleared inside `finally`, so without a final push their line froze at the
- * last rendered second — "diff-file… 4s", forever, after opening a diff from
- * the repository history (seen on the device in 0.6.3).
- */
+/** Check every status surface after an operation, including repository history. */
 describe("teardown reaches the panels that show the state line", () => {
   const historyView = (h: Harness): Any => {
     const view = new HistoryView({} as Any, {
@@ -3448,6 +3427,16 @@ describe("teardown reaches the panels that show the state line", () => {
       progressDetail: () => (h.plugin as Any).progressDetail ?? "",
       treeView: () => false,
       toggleTree: () => undefined,
+    graph: {
+      on: () => false,
+      allBranches: () => false,
+      remotes: () => false,
+      toggle: () => undefined,
+      toggleAllBranches: () => undefined,
+      toggleRemotes: () => undefined,
+      merge: () => null,
+      openBranches: () => undefined,
+    },
       openStatusPanel: () => undefined,
       openOutput: () => undefined,
       rowsPerGroup: () => 30,
@@ -3554,7 +3543,7 @@ describe("an ignore-rule change refreshes the panel", () => {
     await h.plugin.gitignoreAdd("/Notes/x.md");
     // Through the RUNNER now, never the adapter: `.gitignore` is at the
     // repository root, which the vault adapter cannot reach once that is not
-    // the vault root — and the file it would reach instead is a different one.
+    // the vault root, and the file it would reach instead is a different one.
     expect(h.adapter.files.has(".gitignore")).toBe(false);
     // And it costs no follow-up status: the action collects the fields itself.
     expect(sentActions(h)).toEqual(["gitignore-add"]);
@@ -3594,10 +3583,8 @@ describe("an ignore-rule change refreshes the panel", () => {
     };
     (h.plugin as Any).lastRunnerVersion = 18;
     await h.plugin.gitignoreAdd("/.obsidian/workspace-mobile.json");
-    // On any runner that can untrack (v14+) the warning arrives as the OFFER
-    // rather than a bare notice — the plugin fixes what it just explained.
-    // The notice-only branch is what an older runner gets, and this test used
-    // to reach it only because its fixture answered v4.
+    // Runner v14+ can offer to untrack the file directly. Keep the older warning
+    // path covered too.
     expect(__modalTitles).toContain("Stop tracking this file?");
     expect(__modalBodies.join("\n")).toContain("is tracked by git");
   });
@@ -3613,10 +3600,8 @@ describe("an ignore-rule change refreshes the panel", () => {
 });
 
 /**
- * `untrack-file` (runner v14): the missing half of the tracked-file notice.
- * The runner side is proven in e2e phase 17; what is asserted here is the
- * plugin's own flow — status absorbed from the result, the user told what to
- * do next, and the ignore-rule gap named rather than silently left open.
+ * Check both the untrack request and the warning when no ignore rule covers the
+ * file.
  */
 describe("untrack-file flow", () => {
   it("absorbs the result's status and names the missing ignore rule", async () => {
@@ -3658,11 +3643,8 @@ describe("untrack-file flow", () => {
 });
 
 /**
- * Repository footprint (runner v14). The settings toggles show the
- * repository's ACTUAL state, reported with every status; the runner side is
- * proven in e2e phase 18. Asserted here: the state round trip, and the
- * one-time partial-clone offer for sparse users — once per device, never on a
- * runner that cannot serve it.
+ * Footprint toggles must reflect the repository state and respect runner
+ * capabilities.
  */
 describe("repository footprint (runner v14)", () => {
   const answeringStatus = (h: Harness, runnerVersion: number, extra: Record<string, string> = {}) => {
@@ -3754,6 +3736,24 @@ describe("repository footprint (runner v14)", () => {
     expect(h.plugin.deviceSettings.derivedProtectedPaths).toContain(hidden);
   });
 
+  it("the settings list asks before it shows a hidden path again", async () => {
+    const h = await loadPlugin();
+    await enableBridge(h);
+    h.useFastClient();
+    answeringStatus(h, 15, {});
+    await h.plugin.cmdStatus(true);
+    const [hidden] = h.plugin.deviceSettings.derivedProtectedPaths;
+    expect(hidden).toBeDefined();
+    const sent = requestFiles(h.adapter).length;
+    __modalTitles.length = 0;
+    // Nobody answers the question: no request may leave.
+    void h.plugin.cmdSparseShowAgain(hidden as string);
+    await Promise.resolve();
+    expect(__modalTitles).toContain("Show this path again?");
+    expect(requestFiles(h.adapter)).toHaveLength(sent);
+    expect(h.plugin.deviceSettings.derivedProtectedPaths).toContain(hidden);
+  });
+
   it("refuses fetch, pull, push and sync before asking git when there is no remote", async () => {
     const h = await loadPlugin();
     await enableBridge(h);
@@ -3828,7 +3828,7 @@ describe("repository footprint (runner v14)", () => {
     p.afterRemoteSet(url, { remoteReachable: "false" }, resume("fetch"));
     p.afterRemoteSet(url, { remoteReachable: "true", remoteBranches: "main", localCommits: "false" }, resume("pull"));
     expect(ran).toEqual([]);
-    expect(__modalTitles).toEqual(["Remote saved", "Remote saved — it already has content"]);
+    expect(__modalTitles).toEqual(["Remote saved", "Remote saved: it already has content"]);
     // Added from the panel's own button: nothing was asked for, nothing runs.
     __modalTitles.length = 0;
     p.afterRemoteSet(url, both);
@@ -3874,7 +3874,7 @@ describe("repository footprint (runner v14)", () => {
     const h = await loadPlugin();
     await enableBridge(h);
     h.useFastClient();
-    // The fixture's sparse list is /* + !Private/Hidden/ — derive from it once…
+    // The fixture's sparse list is /* + !Private/Hidden/: derive from it once…
     answeringStatus(h, 15, {});
     await h.plugin.cmdStatus(true);
     const derived = h.plugin.deviceSettings.derivedProtectedPaths;
@@ -3891,7 +3891,7 @@ describe("repository footprint (runner v14)", () => {
     h.useFastClient();
     // partialFilter present keeps the one-time sparse offer out of the count.
     answeringStatus(h, 14, { partialFilter: "blob:none" });
-    expect(h.plugin.footprintState()).toBeNull(); // nothing heard yet — the old code disabled the toggle here
+    expect(h.plugin.footprintState()).toBeNull(); // nothing heard yet: the old code disabled the toggle here
     // Not awaited: the confirmation window the flow ends in only resolves when
     // a human answers it, and the mock's modals never do.
     void h.plugin.cmdShallowEnable();
@@ -3945,11 +3945,8 @@ describe("repository footprint (runner v14)", () => {
 });
 
 /**
- * Version advice compares the runner against the RANGE a correct installation
- * can be in, [RUNNER_MIN_VERSION, RUNNER_SHIPPED_VERSION]. It used to compare
- * against the floor alone, so 0.6.3 (floor 12, shipping v13) told every
- * correctly installed device its runner was "NEWER than this plugin expects" —
- * the user met the same message the moment they installed v14.
+ * Every runner from the minimum through the bundled version is compatible. Only
+ * the minimum is a hard limit.
  */
 describe("runner version advice", () => {
   const adviceFor = async (runnerVersion: number) => {
@@ -4384,5 +4381,56 @@ describe("asking the remote about push rights before the first automatic commit"
     // One window, the question; not the refusal window as well.
     expect(__modalTitles.filter((t) => t === "This account cannot push to the remote")).toHaveLength(1);
     expect(__modalBodies.join(" ")).toContain("can never leave");
+  });
+});
+
+describe("two read-only requests that overlap", () => {
+  it("an answer hands the panel's slots to the request still running", async () => {
+    const h = await loadPlugin();
+    __setPlatformAndroid(true);
+    await enableBridge(h);
+    h.useFastClient();
+    const p = h.plugin as Any;
+    // The runner is started but answers nothing until the test writes a result.
+    const triggered: string[] = [];
+    h.runner.onTrigger = (id) => void triggered.push(id);
+    const answer = (id: string): void => {
+      const req = JSON.parse(h.adapter.files.get(paths.requestFile(id))!);
+      h.adapter.files.set(
+        paths.resultFile(id),
+        JSON.stringify({ protocolVersion: 1, id, action: req.action, runnerVersion: RUNNER_MIN_VERSION, ok: true, exitCode: 0, data: { log: "" } })
+      );
+    };
+    const waitFor = async (cond: () => boolean): Promise<void> => {
+      for (let i = 0; i < 2000 && !cond(); i++) await new Promise((r) => setImmediate(r));
+      expect(cond()).toBe(true);
+    };
+    const actionOf = (id: string): string => JSON.parse(h.adapter.files.get(paths.requestFile(id))!).action;
+
+    const first = p.runOperation("repo-log", { limit: 1 });
+    await waitFor(() => requestFiles(h.adapter).length === 1);
+    const firstId = triggered[0]!;
+    const second = p.runOperation("file-log", { path: "Notes/a.md", limit: 1 });
+    await waitFor(() => requestFiles(h.adapter).length === 2);
+    const secondId = triggered.find((id) => id !== firstId)!;
+    expect(actionOf(firstId)).toBe("repo-log");
+    expect(actionOf(secondId)).toBe("file-log");
+
+    // The newer request owns the slots while both run.
+    expect(p.runningId).toBe(secondId);
+    // It finishes first: the slots go back to the older one, not to nobody.
+    answer(secondId);
+    await second;
+    expect(p.runningId).toBe(firstId);
+    expect(p.runningAction).toBe("repo-log");
+    expect(p.activeCancel).not.toBeNull();
+    expect(p.progressText).toContain("repo-log");
+
+    answer(firstId);
+    await first;
+    expect(p.runningId).toBeNull();
+    expect(p.runningAction).toBeNull();
+    expect(p.activeCancel).toBeNull();
+    expect(p.progressText).toBeNull();
   });
 });

@@ -28,6 +28,11 @@ export class SetupWizardModal extends Modal {
       vaultName: string;
       configDir: string;
       paired: boolean;
+      /**
+       * A computer: git runs here, so every layout is direct (no Termux
+       * command to paste) and the texts say so.
+       */
+      desktop?: boolean;
       /** The runner on this device answers; the direct route can be taken. */
       onDone: (choice: SetupChoice, route: SetupRoute) => void;
       /** The former window with every route on it. */
@@ -149,7 +154,11 @@ export class SetupWizardModal extends Modal {
     if (this.choice.mode === "clone") {
       new Setting(c)
         .setName("Repository URL")
-        .setDesc("https://…, ssh://…, git@host:owner/repo.git. Never a password: credentials stay in Termux.")
+        .setDesc(
+          this.ctx.desktop === true
+            ? "https://…, ssh://…, git@host:owner/repo.git. Never a password: the login this computer already has is used."
+            : "https://…, ssh://…, git@host:owner/repo.git. Never a password: credentials stay in Termux."
+        )
         .addText((t) => {
           t.setPlaceholder("https://github.com/you/vault.git");
           t.setValue(this.choice.url);
@@ -185,7 +194,10 @@ export class SetupWizardModal extends Modal {
         {
           value: "above",
           label: "This vault is one folder of a bigger repository",
-          desc: "For example a documentation folder in a code repository. The repository root is the folder that contains this vault; the rest of it is hidden on this device.",
+          desc:
+            this.ctx.desktop === true
+              ? "For example a documentation folder in a code repository. The repository root is a folder that contains this vault."
+              : "For example a documentation folder in a code repository. The repository root is the folder that contains this vault; the rest of it is hidden on this device.",
         },
         {
           value: "inside",
@@ -230,13 +242,20 @@ export class SetupWizardModal extends Modal {
     this.titleEl.setText("Ready");
     const sec = c.createDiv({ cls: "ngb-section" });
     for (const line of describeChoice(this.choice, this.ctx.vaultName)) sec.createDiv({ text: line });
-    const route = setupRoute(this.choice, this.ctx.paired);
+    const route: SetupRoute = this.ctx.desktop === true ? "direct" : setupRoute(this.choice, this.ctx.paired);
     const how = c.createDiv({ cls: "ngb-setup-lead" });
     if (route === "paste") {
       how.setText(
         this.choice.layout === "above"
           ? "This layout is set up from Termux: one pasted command installs or updates the runner, shows both folders for you to confirm, pairs, and does the rest. No git knowledge needed."
           : "Termux is not paired with this vault yet. One pasted command installs or updates the runner, pairs this vault, and does the rest. If this phone already has the runner, pairing directly also works."
+      );
+    } else if (this.ctx.desktop === true) {
+      how.setText(
+        (this.choice.mode === "clone"
+          ? "The clone runs on this computer with its own git; if the repository has several branches, you choose one first."
+          : "The repository is created on this computer with its own git.") +
+          " If there is a repository in that place already, this vault simply uses it. The place is saved for this computer only."
       );
     } else {
       how.setText(

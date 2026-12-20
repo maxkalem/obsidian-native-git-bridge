@@ -226,6 +226,8 @@ export function computeExplorerSigns(
       continue;
     }
     if (p.sign === "deleted") {
+      // Counted with the confirmed ones on purpose: the folder's dot for a
+      // deletion is the same muted grey whether git has seen it yet or not.
       if (have !== "conflict") files.set(path, "deleted");
       continue;
     }
@@ -235,7 +237,7 @@ export function computeExplorerSigns(
   }
   // Every ancestor of a marked path carries the worst thing below it. Walked
   // once per file, so the cost is the number of changed files times their
-  // depth — never the size of the vault.
+  // depth: never the size of the vault.
   const folders = new Map<string, FolderSign>();
   const mark = (path: string, sign: FileSign) => {
     const parts = path.split("/");

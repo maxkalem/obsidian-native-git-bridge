@@ -75,6 +75,51 @@ describe("BridgeClient", () => {
     expect(outcome.kind).toBe("timeout");
   });
 
+  describe("a wait that follows the progress stream", () => {
+    // The clock moves a second per poll; `grow` says until when the stream grows.
+    const run = async (growUntilMs: number, capMs: number | undefined, firstLine = true) => {
+      const fs = memFS();
+      const nowRef = { t: 0 };
+      const id = "r-1T1Z-net";
+      if (firstLine) fs.files.set(paths.progressFile(id), "-- fetch started\n");
+      const c = new BridgeClient(fs, paths, {
+        pollIntervalMs: 1,
+        now: () => nowRef.t,
+        sleep: async () => {
+          nowRef.t += 1000;
+          if (nowRef.t <= growUntilMs) fs.files.set(paths.progressFile(id), `Receiving objects: ${nowRef.t}\n`);
+        },
+      });
+      const outcome = await c.awaitResult(id, 20_000, undefined, capMs);
+      return { kind: outcome.kind, at: nowRef.t };
+    };
+
+    it("gives up at the plain timeout when the stream is not followed", async () => {
+      expect(await run(600_000, undefined)).toEqual({ kind: "timeout", at: 20_000 });
+    });
+
+    it("does not count the line every request starts with as a sign of life", async () => {
+      expect(await run(0, 3_600_000)).toEqual({ kind: "timeout", at: 20_000 });
+    });
+
+    it("waits on while the stream changes and gives up one timeout after it stops", async () => {
+      const r = await run(100_000, 3_600_000);
+      expect(r.kind).toBe("timeout");
+      // The last change is noticed within one look of 100 s, then 20 s of silence.
+      expect(r.at).toBeGreaterThanOrEqual(120_000);
+      expect(r.at).toBeLessThanOrEqual(126_000);
+    });
+
+    it("stops at the cap however lively the stream is", async () => {
+      expect(await run(10_000_000, 90_000)).toEqual({ kind: "timeout", at: 90_000 });
+    });
+
+    it("follows a stream that appears only after the wait began", async () => {
+      const r = await run(60_000, 3_600_000, false);
+      expect(r.at).toBeGreaterThanOrEqual(80_000);
+    });
+  });
+
   it("honors cancellation", async () => {
     const fs = memFS();
     const c = client(fs, { t: 0 });
@@ -135,7 +180,7 @@ describe("BridgeClient recovery paths", () => {
     expect(polls).toBe(3);
   });
 
-  it("sweeps queued requests, results, cancel flags and done archives — but never files with unparsable ids", async () => {
+  it("sweeps queued requests, results, cancel flags and done archives, but never files with unparsable ids", async () => {
     const fs = memFS();
     const nowRef = { t: Date.parse("2026-08-05T00:00:00Z") };
     const c = client(fs, nowRef);
@@ -185,7 +230,7 @@ describe("BridgeClient recovery paths", () => {
 
   it("readProgress swallows a torn read rather than failing the operation", async () => {
     // The runner appends while this reads. A half-read is worth nothing and
-    // worth no complaint either — the next poll is 400 ms away.
+    // worth no complaint either: the next poll is 400 ms away.
     const fs = memFS();
     const failing: RuntimeFS = { ...fs, read: async () => Promise.reject(new Error("EIO")) };
     fs.files.set(paths.progressFile("r-20260805T100000Z-torn"), "x");
@@ -270,7 +315,7 @@ describe("idTimestampMs", () => {
   it("pads a short (minutes-only) time field", () => {
     expect(idTimestampMs("r-20260803T1015Z-x")).toBe(Date.parse("2026-08-03T10:15:00Z"));
   });
-  it("returns null for anything unparsable — retention must skip those files", () => {
+  it("returns null for anything unparsable: retention must skip those files", () => {
     expect(idTimestampMs("not-a-request-id.json")).toBeNull();
     expect(idTimestampMs("invalid-1754300000.json")).toBeNull();
     expect(idTimestampMs("r-notadateTnotZ-x")).toBeNull();

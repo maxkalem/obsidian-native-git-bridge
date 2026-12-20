@@ -19,6 +19,7 @@
 import { hunkLineRange, parseUnifiedDiff, type DiffHunk, type DiffLine } from "../git/unifiedDiff";
 import type { InlineDiffUnit, InlineRun } from "../git/inlineDiff";
 import { selectableLines } from "../git/hunkPatch";
+import { pairHunkRows } from "../git/sideBySide";
 
 /** Non-breaking space: the prefix cell of a context line, as diff2html had it. */
 const NBSP = " ";
@@ -43,6 +44,11 @@ export interface DiffRenderOptions {
   lineCheckbox?: (box: HTMLInputElement, hunkIndex: number, lineIndex: number) => void;
   /** Intra-line comparison unit; see `inlineDiff`. Words when omitted. */
   unit?: InlineDiffUnit;
+  /**
+   * Two columns, the old side left and the new side right, read from the same
+   * parsed hunks. The caller decides whether the pane is wide enough for it.
+   */
+  sideBySide?: boolean;
 }
 
 export function renderUnifiedDiff(
@@ -61,19 +67,31 @@ export function renderUnifiedDiff(
       .createDiv({ cls: "d2h-file-diff" })
       .createDiv({ cls: "d2h-code-wrapper" })
       .createEl("table", { cls: "d2h-diff-table" });
-    // Explicit columns, because the wrapped layout is `table-layout: fixed`
-    // and fixed reads widths from <col> or the FIRST ROW ONLY — and the first
-    // row here is always the `@@` header, one colspan=2 cell that names no
-    // widths. With nothing to read, the browser split the two columns 50/50
-    // and the gutter swallowed half the pane;
-    // the width the stylesheet put on the td of LATER rows never counted.
+    // Fixed table layout reads column widths before later cells exist. Set them
+    // on the colgroup.
     const colgroup = table.createEl("colgroup");
     colgroup.createEl("col", { cls: "ngb-col-gutter" });
     colgroup.createEl("col");
+    if (opts.sideBySide === true) {
+      table.addClass("ngb-sbs");
+      colgroup.createEl("col", { cls: "ngb-col-gutter" });
+      colgroup.createEl("col");
+    }
     const tbody = table.createEl("tbody", { cls: "d2h-diff-tbody" });
     for (const hunk of file.hunks) {
       renderHunkHeader(tbody, hunk.header, hunk, hunkIndex, opts);
       const pickable = new Set(selectableLines(hunk));
+      if (opts.sideBySide === true) {
+        const rows = pairHunkRows(hunk.lines);
+        rows.forEach((row, r) => {
+          const tr = tbody.createEl("tr");
+          renderHalf(tr, hunk.lines, row.left, "old", hunkIndex, pickable, opts);
+          renderHalf(tr, hunk.lines, row.right, "new", hunkIndex, pickable, opts);
+          if (r === rows.length - 1) tr.addClass("ngb-hunk-end");
+        });
+        hunkIndex++;
+        continue;
+      }
       const last = hunk.lines.length - 1;
       hunk.lines.forEach((line, i) => {
         const tr = renderLine(tbody, line, hunkIndex, i, pickable.has(i) ? opts : {});
@@ -109,14 +127,9 @@ function renderHunkHeader(
   opts: DiffRenderOptions
 ): void {
   const tr = tbody.createEl("tr", { cls: "ngb-hunk-start" });
-  // ONE cell spanning both columns, not an empty gutter cell followed by the
-  // content. The gutter cell was always empty on a `@@` row, and its only
-  // effect was to start this row's content at the gutter's width — so the
-  // sticky bar below began that far to the right and only reached the pane's
-  // left edge after the reader had scrolled that far. Sticking at zero from the
-  // start is what makes the controls not move at all.
+  // Span both columns to keep hunk controls fixed during horizontal scrolling.
   const cell = tr.createEl("td", { cls: "d2h-info" });
-  cell.setAttribute("colspan", "2");
+  cell.setAttribute("colspan", opts.sideBySide === true ? "4" : "2");
   cell.createDiv({ cls: "d2h-code-line", text: header });
   // The bar exists even with no controls: it carries the line range, which is
   // information about the hunk rather than something only an actionable pane
@@ -163,14 +176,8 @@ function renderLine(
     cls: "line-num2",
     text: line.newNumber === null ? "" : String(line.newNumber),
   });
-  // The checkbox goes INTO the number column that has no number: an added line
-  // has no old number, a deleted line has no new one, and exactly the lines
-  // that can be picked are the lines with a gap.
-  //
-  // It used to sit before both numbers, which widened the gutter by its own
-  // width — so turning line-picking on shifted every number and every +/- to
-  // the right, and the diff appeared to move under the reader. Placed in the
-  // gap, it costs nothing and the columns do not move at all.
+  // Reuse the missing old or new line number's slot for the checkbox so the
+  // gutter stays the same width.
   if (opts.lineCheckbox) {
     const slot = line.oldNumber === null ? num1 : line.newNumber === null ? num2 : null;
     if (slot !== null) {
@@ -191,6 +198,46 @@ function renderLine(
   if (line.runs === undefined) ctn.setText(line.text);
   else renderInlineRuns(ctn, line.runs, line.kind === "insert" ? "after" : "before");
   return tr;
+}
+
+/**
+ * Use the same code markup on both sides so invisible characters and highlights
+ * render consistently.
+ */
+function renderHalf(
+  tr: HTMLElement,
+  lines: readonly DiffLine[],
+  index: number | null,
+  side: "old" | "new",
+  hunkIndex: number,
+  pickable: ReadonlySet<number>,
+  opts: DiffRenderOptions
+): void {
+  if (index === null) {
+    tr.createEl("td", { cls: "d2h-code-linenumber d2h-emptyplaceholder" });
+    tr.createEl("td", { cls: "d2h-emptyplaceholder" });
+    return;
+  }
+  const line = lines[index]!;
+  const kindCls = line.kind === "insert" ? "d2h-ins" : line.kind === "delete" ? "d2h-del" : "d2h-cntx";
+  const cls = line.paired === true ? `${kindCls} d2h-change` : kindCls;
+  const gutter = tr.createEl("td", { cls: `d2h-code-linenumber ${cls}` });
+  const number = side === "old" ? line.oldNumber : line.newNumber;
+  // The picking checkbox goes before the number here: each half has one
+  // number column and no empty one to borrow.
+  if (opts.lineCheckbox && line.kind !== "context" && pickable.has(index)) {
+    const box = gutter.createEl("input", { cls: "ngb-line-pick" });
+    box.type = "checkbox";
+    opts.lineCheckbox(box, hunkIndex, index);
+  }
+  gutter.createDiv({ cls: side === "old" ? "line-num1" : "line-num2", text: number === null ? "" : String(number) });
+  gutter.createSpan({
+    cls: "d2h-code-line-prefix",
+    text: line.kind === "insert" ? "+" : line.kind === "delete" ? "-" : NBSP,
+  });
+  const ctn = tr.createEl("td", { cls }).createDiv({ cls: "d2h-code-line" }).createSpan({ cls: "d2h-code-line-ctn" });
+  if (line.runs === undefined) ctn.setText(line.text);
+  else renderInlineRuns(ctn, line.runs, line.kind === "insert" ? "after" : "before");
 }
 
 /**

@@ -83,13 +83,10 @@ export class RunnerOutputView extends ItemView {
   private cancelBtn: HTMLElement | null = null;
   private refreshBtn: HTMLElement | null = null;
   private wrapBtn: HTMLElement | null = null;
-  // Named to collide with NOTHING on the base classes: a field here was once
-  // called `open`, it shadowed an untyped runtime member of Obsidian's view
-  // chain, and the panel rendered black — constructor run, `onOpen` never
-  // called. tsc cannot see that class of fault; prefix everything.
+  // Prefix fields to avoid shadowing inherited Obsidian methods.
   private outTab: RunnerOutputTab = "current";
   private tabBtns = new Map<RunnerOutputTab, HTMLElement>();
-  /** The panel body — the ONE scroller; the console field has none of its own. */
+  /** The panel body: the ONE scroller; the console field has none of its own. */
   private panelBodyEl: HTMLElement | null = null;
   private last: RunnerOutputSnapshot | null = null;
   /** True while a snapshot is being gathered, so ticks cannot overlap. */
@@ -140,10 +137,8 @@ export class RunnerOutputView extends ItemView {
       this.last = snap;
       this.apply(snap);
     } catch (e) {
-      // Say so instead of staying blank. Torn reads are already absorbed inside
-      // the snapshot, so whatever reaches here is real — and a panel that
-      // swallows it renders as an empty pane with no way to learn why. The next
-      // tick overwrites this the moment a snapshot succeeds again.
+      // Show a failed snapshot explicitly and clear the message on the next
+      // successful read.
       if (this.streamEl) {
         this.streamEl.setText(
           `Could not read the plugin's state: ${e instanceof Error ? e.message : String(e)}\n\nRetrying every second.`
@@ -167,11 +162,8 @@ export class RunnerOutputView extends ItemView {
     const mobile = Platform.isPhone;
 
     const bar = (mobile ? footBar : headEl).createDiv({ cls: "ngb-sv-toolbar" });
-    // The tabs, left of refresh. Each shows ONE log in the panel's single
-    // console field. The live view has a button of its OWN: it used to be
-    // reachable only by tapping the active tab a second time, and a user who
-    // switched tabs while reading the idle view's newest stream had no visible
-    // way back to it — an affordance nobody can discover is not one.
+    // Each tab selects a log for the same console. Keep the live view reachable
+    // from the other tabs.
     this.tabBtns.clear();
     const tabBtn = (tab: RunnerOutputTab, icon: string, label: string) => {
       const b = bar.createEl("button", { cls: "clickable-icon ngb-sv-icon ngb-out-tab" });
@@ -211,7 +203,7 @@ export class RunnerOutputView extends ItemView {
     const strip = headEl.createDiv({ cls: "ngb-sv-strip" });
     const stripLeft = strip.createDiv({ cls: "ngb-sv-strip-left" });
     // Always created, never conditionally, so the row cannot reflow when only
-    // the text is refreshed — the same rule the status panel's strip follows.
+    // the text is refreshed: the same rule the status panel's strip follows.
     const cancel = stripLeft.createEl("button", {
       cls: "clickable-icon ngb-sv-icon ngb-sv-icon-warn ngb-sv-cancel-slot",
     });
@@ -340,7 +332,7 @@ export class RunnerOutputView extends ItemView {
         if (warn) v.addClass("ngb-out-fact-warn");
       };
       if (running) {
-        row("Request", s.requestId ?? "—");
+        row("Request", s.requestId ?? "-");
         row("Budget", `${s.timeoutSeconds}s`);
         // The one fact that separates "Termux is working" from "nothing ever
         // started it", and the reason a wait used to be unreadable.
@@ -353,7 +345,7 @@ export class RunnerOutputView extends ItemView {
         if (s.stream === "" && s.elapsedSeconds > 20) {
           row(
             "Nothing yet",
-            "the runner may be waiting for its lock — see the runner log below",
+            "the runner may be waiting for its lock: see the runner log below",
             true
           );
         }
@@ -378,7 +370,7 @@ export class RunnerOutputView extends ItemView {
     return s.stream !== ""
       ? s.stream
       : running
-        ? "Waiting for the runner to say something.\n\nA request that has only just been written shows nothing for a second or two. If this stays empty, the runner has not picked the request up — the facts below say whether it was even asked to."
+        ? "Waiting for the runner to say something.\n\nA request that has only just been written shows nothing for a second or two. If this stays empty, the runner has not picked the request up: the facts below say whether it was even asked to."
         : "Nothing is running.\n\nThe last operation's output stays here until the next one starts.";
   }
 }

@@ -43,10 +43,8 @@ echo "archive spec" > Projects/Archive/spec.md
 git add -A && git commit -qm "initial" && git push -q origin HEAD
 
 echo "# setup: non-cone sparse checkout excluding protected dirs"
-# git >= 2.36 defaults `sparse-checkout set` to cone mode, which rejects
-# exclusion patterns ("specify directories rather than patterns") and would
-# silently leave the cone default `/* !/*/` in place. Request pattern mode
-# explicitly — this test uses non-cone rules.
+# Git 2.36+ defaults to cone mode. Select non-cone mode explicitly for exclusion
+# patterns.
 git sparse-checkout set --no-cone '/*' '!Private/Hidden/' '!Projects/Archive/' 2>/dev/null
 check '[ "$(git config core.sparseCheckout)" = "true" ]' "core.sparseCheckout enabled"
 check '[ "$(git config core.sparseCheckoutCone 2>/dev/null || echo false)" != "true" ]' "non-cone (pattern) mode active"
@@ -105,12 +103,8 @@ check 'jq -er ".data.sparseList" "$RES" | grep -q "Hidden"' "status lists sparse
 check '[ "$(jq -r ".data.skipWorktreeCount" "$RES")" -ge 1 ]' "status reports skip-worktree count"
 
 echo "# test: a status run starts a bounded number of git processes"
-# On the phone a status round trip spent its seconds in process spawns, not
-# in git: 23 git processes per run before v18's collapse, 14 after (plus a
-# hundred non-git ones, cut to about fifty). This counts the git processes
-# of one whole run — activation, the action, cleanup — through a PATH shim,
-# so a `git config --get` added per key, or a `rev-parse` per path, shows up
-# here as a number rather than as ten seconds on a device months later.
+# Count processes per status request. A spawn regression is easier to detect
+# here than in a device timing test.
 SHIM="$ROOT/git-shim"; mkdir -p "$SHIM"
 REAL_GIT="$(command -v git)"
 printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$*" >> "%s/git-calls.log"\nexec "%s" "$@"\n' "$ROOT" "$REAL_GIT" > "$SHIM/git"
@@ -513,8 +507,137 @@ check 'git diff --quiet' "worktree matches HEAD"
 check '! grep -q "staged edit" "Notes/hist renamed.md"' "the staged edit is gone too"
 check '[ -e Notes/untracked-keep.md ]' "untracked files survive a reset"
 check '[ -e Private/Hidden/leak.md ]' "protected paths survive a reset"
+
+echo "# phase 4: stage-all gets past a protected path that an ignore rule also covers"
+# git stops an add whose exclude pathspec names an ignored path. The runner
+# has to stage the rest anyway and still leave the protected path alone.
+printf 'Private/Hidden/\n' >> .git/info/exclude
+echo "next to an ignored protected path" > Notes/ign-stage.md
+check '! git add -A -- . ":(exclude)Private/Hidden" 2>/dev/null' "git itself refuses this add"
+git reset -q
+req "r-20260804T100003Z-ignp01" stage-all "$TOKEN" '{"protectedPaths":["Private/Hidden","Projects/Archive"]}'
+bash "$RUNNER"
+RES="$RUNTIME/results/r-20260804T100003Z-ignp01.json"
+check 'jq -e ".ok == true" "$RES" >/dev/null' "stage-all ok with an ignored protected path"
+check 'git diff --cached --name-only | grep -q "Notes/ign-stage.md"' "the new file is staged"
+check '! git diff --cached --name-only | grep -q "Private/Hidden"' "the protected path is NOT staged"
+git reset -q
+rm -f Notes/ign-stage.md
+grep -vxF 'Private/Hidden/' .git/info/exclude > .git/info/exclude.e2e || true
+mv .git/info/exclude.e2e .git/info/exclude
 rm -f Notes/untracked-keep.md Private/Hidden/leak.md
 git sparse-checkout reapply 2>/dev/null || true
+
+echo "# phase 4: a commit over the size limit of the request is held back until the request agrees"
+head -c 3000 /dev/zero > Notes/bulk.bin
+BULK_HEAD="$(git rev-parse HEAD)"
+req "r-20260804T100003Z-large1" commit "$TOKEN" '{"protectedPaths":["Private/Hidden","Projects/Archive"],"message":"bulk","largeFileBytes":2999}'
+bash "$RUNNER"
+RES="$RUNTIME/results/r-20260804T100003Z-large1.json"
+check 'jq -e ".ok == false and .error.code == \"LARGE_COMMIT\"" "$RES" >/dev/null' "a file one byte over the limit stops the commit"
+check 'jq -e ".data.largestPath == \"Notes/bulk.bin\" and .data.largestBytes == \"3000\"" "$RES" >/dev/null' "the answer names the largest file and its size"
+check 'jq -er ".data.branchInfo" "$RES" | grep -q "branch.head"' "the answer carries fresh status"
+check '[ "$(git rev-parse HEAD)" = "$BULK_HEAD" ]' "nothing was committed"
+check 'git diff --cached --name-only | grep -q "Notes/bulk.bin"' "the file stays staged"
+req "r-20260804T100003Z-large2" commit "$TOKEN" '{"protectedPaths":["Private/Hidden","Projects/Archive"],"message":"bulk","largeFileBytes":3000}'
+bash "$RUNNER"
+RES="$RUNTIME/results/r-20260804T100003Z-large2.json"
+check 'jq -e ".ok == true and .data.committed == \"true\"" "$RES" >/dev/null' "a file exactly at the limit is committed"
+head -c 5000 /dev/zero > Notes/bulk.bin
+req "r-20260804T100003Z-large3" commit "$TOKEN" '{"protectedPaths":["Private/Hidden","Projects/Archive"],"message":"bulk again","largeFileBytes":10,"allowLarge":true}'
+bash "$RUNNER"
+RES="$RUNTIME/results/r-20260804T100003Z-large3.json"
+check 'jq -e ".ok == true and .data.committed == \"true\"" "$RES" >/dev/null' "a larger one is committed once the request agrees"
+git rm -q -f Notes/bulk.bin
+git commit -q -m "bulk gone"
+
+echo "# phase 4: branches (list, create, switch, delete)"
+E2E_START_BRANCH=$(git symbolic-ref -q --short HEAD)
+req "r-20260804T100003Z-brnch1" branch-create "$TOKEN" '{"name":"e2e/side","switch":true}'
+bash "$RUNNER"
+RES="$RUNTIME/results/r-20260804T100003Z-brnch1.json"
+check 'jq -e ".ok == true and .data.currentBranch == \"e2e/side\"" "$RES" >/dev/null' "branch-create with switch lands on the new branch"
+check 'jq -e ".data.branchInfo | contains(\"e2e/side\")" "$RES" >/dev/null' "the answer carries a fresh status"
+req "r-20260804T100003Z-brnch2" branch-delete "$TOKEN" '{"name":"e2e/side"}'
+bash "$RUNNER"
+RES="$RUNTIME/results/r-20260804T100003Z-brnch2.json"
+check 'jq -e ".ok == false and .error.code == \"BAD_REQUEST\"" "$RES" >/dev/null' "the checked-out branch is not deleted"
+req "r-20260804T100003Z-brnch3" branch-switch "$TOKEN" "{\"name\":\"$E2E_START_BRANCH\"}"
+bash "$RUNNER"
+RES="$RUNTIME/results/r-20260804T100003Z-brnch3.json"
+check 'jq -e ".ok == true" "$RES" >/dev/null' "branch-switch goes back"
+check '[ "$(git symbolic-ref -q --short HEAD)" = "$E2E_START_BRANCH" ]' "the starting branch is checked out again"
+req "r-20260804T100003Z-brnch4" branch-list "$TOKEN" '{}'
+bash "$RUNNER"
+RES="$RUNTIME/results/r-20260804T100003Z-brnch4.json"
+check 'jq -r ".data.branchList" "$RES" | grep -q "^refs/heads/e2e/side"' "branch-list names the new branch"
+req "r-20260804T100003Z-brnchm" branch-merge "$TOKEN" '{"name":"e2e/side"}'
+bash "$RUNNER"
+RES="$RUNTIME/results/r-20260804T100003Z-brnchm.json"
+check 'jq -e ".ok == true and (.data.branchList | contains(\"e2e/side\"))" "$RES" >/dev/null' "branch-merge of a branch with nothing new succeeds and lists the branches"
+req "r-20260804T100003Z-brnchn" branch-merge "$TOKEN" "{\"name\":\"$E2E_START_BRANCH\"}"
+bash "$RUNNER"
+RES="$RUNTIME/results/r-20260804T100003Z-brnchn.json"
+check 'jq -e ".ok == false and .error.code == \"BAD_REQUEST\"" "$RES" >/dev/null' "the checked-out branch is not merged into itself"
+req "r-20260804T100003Z-brnch5" branch-delete "$TOKEN" '{"name":"e2e/side"}'
+bash "$RUNNER"
+RES="$RUNTIME/results/r-20260804T100003Z-brnch5.json"
+check 'jq -e ".ok == true" "$RES" >/dev/null' "a merged branch is deleted"
+check '! git show-ref --verify -q refs/heads/e2e/side' "the branch is gone"
+req "r-20260804T100003Z-brnch6" branch-create "$TOKEN" '{"name":"--force"}'
+bash "$RUNNER"
+RES="$RUNTIME/results/r-20260804T100003Z-brnch6.json"
+check 'jq -e ".ok == false and .error.code == \"BAD_REQUEST\"" "$RES" >/dev/null' "a name that is an option is refused"
+
+echo "# phase 4: pull and sync on a branch that follows nothing yet"
+git checkout -q -b e2e/unpublished
+req "r-20260804T100003Z-unpub1" pull "$TOKEN" '{}'
+bash "$RUNNER"
+RES="$RUNTIME/results/r-20260804T100003Z-unpub1.json"
+check 'jq -e ".ok == true and .data.unpublished == \"true\"" "$RES" >/dev/null' "a pull on an unpublished branch succeeds and says so"
+check '! git rev-parse -q --verify "@{upstream}" >/dev/null 2>&1' "…and gives it no upstream"
+req "r-20260804T100003Z-unpub3" sync "$TOKEN" '{"message":"e2e auto","keepUnpublished":true}'
+bash "$RUNNER"
+RES="$RUNTIME/results/r-20260804T100003Z-unpub3.json"
+check 'jq -e ".ok == true and .data.pushed == \"false\" and .data.unpublished == \"true\"" "$RES" >/dev/null' "an automatic sync leaves the new branch on the device"
+check '! git ls-remote --exit-code --heads origin e2e/unpublished >/dev/null 2>&1' "…and the remote has no such branch"
+req "r-20260804T100003Z-unpub2" sync "$TOKEN" '{"message":"e2e unpublished"}'
+bash "$RUNNER"
+RES="$RUNTIME/results/r-20260804T100003Z-unpub2.json"
+check 'jq -e ".ok == true and .data.pushed == \"true\"" "$RES" >/dev/null' "a sync publishes the branch with nothing new to commit"
+check '[ "$(git rev-parse --abbrev-ref "@{upstream}")" = "origin/e2e/unpublished" ]' "the branch follows the remote's now"
+git checkout -q "$E2E_START_BRANCH"
+git push -q origin --delete e2e/unpublished
+git branch -q -D e2e/unpublished
+
+echo "# phase 4: the extended repo-log behind the branch graph"
+req "r-20260804T100003Z-rlogx1" repo-log "$TOKEN" '{"limit":5,"skip":0,"extended":true}'
+bash "$RUNNER"
+RES="$RUNTIME/results/r-20260804T100003Z-rlogx1.json"
+check 'jq -e ".ok == true and .data.extended == \"1\" and .data.scope == \"current\" and .data.remotes == \"false\"" "$RES" >/dev/null' "extended repo-log says what it answered"
+check '[ "$(jq -r ".data.log" "$RES" | tr "\036" "\n" | grep -c "$(printf "\037")HEAD -> ")" = "1" ]' "one record carries the checked-out branch"
+check '[ "$(jq -r ".data.log" "$RES" | tr "\036" "\n" | awk -F "$(printf "\037")" "NF >= 6" | wc -l | tr -d " ")" -ge 1 ]' "records carry the parents and refs fields"
+req "r-20260804T100003Z-rlogx2" repo-log "$TOKEN" '{"limit":5,"extended":true,"scope":"--all","remotes":"yes"}'
+bash "$RUNNER"
+RES="$RUNTIME/results/r-20260804T100003Z-rlogx2.json"
+check 'jq -e ".ok == true and .data.scope == \"current\" and .data.remotes == \"false\"" "$RES" >/dev/null' "a switch that is not one of the fixed words is the default"
+req "r-20260804T100003Z-rlogx3" repo-log "$TOKEN" '{"limit":5,"extended":true,"scope":"all","remotes":true}'
+bash "$RUNNER"
+RES="$RUNTIME/results/r-20260804T100003Z-rlogx3.json"
+check 'jq -e ".ok == true and .data.scope == \"all\" and .data.remotes == \"true\"" "$RES" >/dev/null' "all branches with the remote's is answered"
+
+echo "# phase 4: check-ignore names what an ignore rule keeps out of a commit"
+printf 'IgnoredLong/\n' >> .git/info/exclude
+req "r-20260804T100003Z-chkign" check-ignore "$TOKEN" '{"paths":["IgnoredLong/a very long name.webp","Notes/plain.md","../outside.md","/abs.md"]}'
+bash "$RUNNER"
+RES="$RUNTIME/results/r-20260804T100003Z-chkign.json"
+check 'jq -e ".ok == true and .data.ignoredPaths == \"IgnoredLong/a very long name.webp\"" "$RES" >/dev/null' "only the ignored path is named"
+req "r-20260804T100003Z-chkig2" check-ignore "$TOKEN" '{"paths":["Notes/plain.md"]}'
+bash "$RUNNER"
+RES="$RUNTIME/results/r-20260804T100003Z-chkig2.json"
+check 'jq -e ".ok == true and .data.ignoredPaths == \"\"" "$RES" >/dev/null' "no ignored path gives an empty answer, not a failure"
+grep -vxF 'IgnoredLong/' .git/info/exclude > .git/info/exclude.e2e || true
+mv .git/info/exclude.e2e .git/info/exclude
 
 echo "# phase 4: FAILED mutating actions still carry fresh status fields"
 req "r-20260804T100003Z-err001" restore-file "$TOKEN" "{\"path\":\"Notes/never-existed.md\",\"commit\":\"$OLD_HASH\",\"protectedPaths\":[]}"
@@ -619,6 +742,10 @@ check '[ -f "$RES" ]' "result file written despite huge payload"
 check 'jq -e ".ok == true" "$RES" >/dev/null' "status ok on a large sparse repo"
 check '[ "$(jq -r ".data.skipWorktreeCount" "$RES")" -ge 3000 ]' "skip-worktree count reported (not the full list)"
 check '! grep -q "ERROR building" "$RUNTIME/runner.log"' "no serialization errors in runner.log"
+# Where a status spends its time, one line per status (bash 5 and later).
+if [ -n "${EPOCHREALTIME:-}" ]; then
+  check 'grep -Eq "TIMING status=[0-9]+ms paths-config-sparse=[0-9]+ms ls-files-v=[0-9]+ms log-remote-scopes=[0-9]+ms untracked=[0-9]+ms total=[0-9]+ms" "$RUNTIME/runner.log"' "status timing line in runner.log"
+fi
 # clean up the fixture so later assertions are unaffected: restore the original
 # sparse rules (Bulk reappears in the worktree), then remove it for real
 git sparse-checkout set --no-cone '/*' '!Private/Hidden/' '!Projects/Archive/' 2>/dev/null
@@ -840,11 +967,8 @@ git sparse-checkout set --no-cone '/*' '!Private/Hidden/' '!Projects/Archive/' 2
 check '[ ! -e Private/Hidden/mem.md ]' "fixture exclusions restored after the foreign-shape probes"
 
 echo "# config: cone mode is refused before anything is written (v16)"
-# The flag goes where git itself puts it. On git >= 2.36 sparse-checkout has
-# already enabled extensions.worktreeConfig and written the cone flag FALSE
-# into worktree scope, which overrides local — a plain `git config` here made
-# this fixture invisible on 2.55 (the 0.6.6 tag's first CI run) while 2.34,
-# with no worktree config, stayed green. The fallback keeps 2.34 working.
+# Git 2.36+ can put the cone flag in worktree config, overriding local config.
+# Fall back to local scope on 2.34.
 git config --worktree core.sparseCheckoutCone true 2>/dev/null || git config core.sparseCheckoutCone true
 req "r-20260825T100003Z-spg004" sparse-exclude-add "$TOKEN" '{"path":"ConeProbe"}'
 bash "$RUNNER"
@@ -859,7 +983,7 @@ check '! git sparse-checkout list | grep -q "ConeProbe"' "nothing was written fo
 
 echo "# config: status reports identity and helper SCOPES, never values (v16)"
 # The fixture has a local identity (test@example.com) and a global one
-# (e2e@example.com), so both scopes must appear — and neither value may.
+# (e2e@example.com), so both scopes must appear, and neither value may.
 req "r-20260825T100100Z-idn001" status "$TOKEN"
 bash "$RUNNER"
 RES="$RUNTIME/results/r-20260825T100100Z-idn001.json"
@@ -1382,7 +1506,7 @@ check '[ ! -e "$CA_RT/clone-tmp" ]' "no temporary clone directory is left behind
 check '[ "$(git -C "$BOOT/CloneA" rev-parse --abbrev-ref "@{upstream}" 2>/dev/null)" = "origin/$MAIN_BRANCH" ]' "the branch tracks the remote, so pull and push work"
 check 'grep -q "native-git-bridge/runtime/" "$BOOT/CloneA/.git/info/exclude"' "the clone writes the runtime exclude"
 # Taking the repository's version afterwards is the per-file discard the panel
-# already has — with the diff visible first, instead of a blind choice.
+# already has, with the diff visible first, instead of a blind choice.
 breq "$CA_RT" "r-20260806T104002Z-cln02" "$CA_TOKEN" discard-file "$CA_PID" '{"path":"Notes/note.md","protectedPaths":[]}'
 brun >/dev/null
 check '[ "$(cat "$BOOT/CloneA/Notes/note.md")" != "local version" ]' "discarding one file takes the repository's version for it"
@@ -1408,11 +1532,8 @@ brun >/dev/null
 check 'jq -e ".error.code == \"REPO_EXISTS\"" "$CC_RT/results/r-20260806T106002Z-cln06.json" >/dev/null' "…before the URL is even used"
 
 echo "# phase 7: an interactive run (v15) is the same run, and says so"
-# `runner.sh interactive` is what the plugin copies to the clipboard when a
-# clone needs credentials git can only ask for at a terminal. The queue, the
-# results and the lock are all the same; only prompting is allowed. No prompt
-# happens here (file:// remotes never ask), so this proves the argument does
-# not change what a run does — the prompting itself needs a tty and a device.
+# Interactive mode must drain the same queue. Testing an actual credential
+# prompt requires a terminal.
 breq "$CC_RT" "r-20260806T106500Z-int01" "$CC_TOKEN" status "$CC_PID"
 INT_OUT="$(brun interactive)"
 check 'jq -e ".ok == true" "$CC_RT/results/r-20260806T106500Z-int01.json" >/dev/null' "a queued request is served by an interactive run"
@@ -1455,10 +1576,8 @@ check '[ -f "$BOOT/CloneP/Notes/note.md" ]' "…with the working tree materialis
 check '[ -f "$BOOT/CloneP/pre-existing.md" ]' "…and the vault's own file untouched"
 check '[ ! -e "$CP_RT/clone-tmp" ]' "…and the scratch directory gone"
 
-# An UNFINISHED download (origin matches, HEAD does not resolve — exactly what
-# a transfer still running or killed looks like) is refused with instructions,
-# and deliberately NOT wiped: wiping it mid-transfer would fail the command
-# the user is watching in Termux.
+# A matching origin with no HEAD can be an interrupted clone. Exercise recovery
+# in interactive mode.
 newvault "$BOOT/CloneQ"
 CQ_RT="$BOOT/CloneQ/.obsidian/plugins/native-git-bridge/runtime"
 brun >/dev/null
@@ -1517,11 +1636,8 @@ check 'jq -e ".ok == true" "$CQ_RT/results/r-20260806T106702Z-pre03.json" >/dev/
 check '[ -f "$BOOT/CloneQ/Notes/note.md" ]' "…which lands normally"
 
 echo "# phase 7: the first sparse exclusion ENABLES non-cone sparse on a fresh clone (v15)"
-# A re-clone brings a fresh .git, and the sparse configuration dies with the
-# old one; sparse-exclude-add used to refuse then, telling the user to run a
-# git command in Termux by hand. Now it seeds git's include-everything base
-# and enables sparse itself — and the first exclusion must never read as
-# "hide everything".
+# A fresh clone loses sparse configuration. The first exclusion must keep
+# unrelated paths visible.
 check '[ "$(git -C "$BOOT/CloneQ" config --get core.sparseCheckout 2>/dev/null || echo false)" != "true" ]' "the freshly cloned repository has sparse DISABLED"
 breq "$CQ_RT" "r-20260806T106703Z-spe01" "$CQ_TOKEN" sparse-exclude-add "$CQ_PID" '{"path":"Projects/Archive"}'
 brun >/dev/null
@@ -1535,11 +1651,7 @@ check '[ ! -e "$BOOT/CloneQ/Projects/Archive/spec.md" ]' "…and the excluded pa
 check '[ -f "$BOOT/CloneQ/Notes/note.md" ]' "…while everything else stayed (the base did its job)"
 
 echo "# phase 7: repair-stale-lock removes a leftover index.lock (v15)"
-# A process the system kills mid-write leaves .git/index.lock behind and every
-# later operation fails on it. On Termux the action first kills every other
-# process of its uid (nothing can then hold the lock); off Termux there is no
-# other Termux process to kill and the kill would take the test run down, so
-# only the removal runs — which is the half provable here.
+# Test stale lock removal without stopping processes in the test environment.
 touch "$BOOT/CloneQ/.git/index.lock"
 breq "$CQ_RT" "r-20260806T106704Z-lck01" "$CQ_TOKEN" repair-stale-lock "$CQ_PID"
 brun >/dev/null
@@ -1555,10 +1667,8 @@ check 'jq -e ".ok == true" "$RES" >/dev/null' "with no lock present it still ans
 check '[ "$(jq -r .data.lockRemoved "$RES")" = "false" ]' "…and says honestly that nothing was removed"
 
 echo "# phase 7: repair-triage reads the lock facts without touching anything (v16)"
-# The v16 split: the triage READS (lock, age, live processes), the kill stays
-# in repair-stale-lock behind the plugin's confirmation. Off Termux the
-# process listing shows this sandbox's own processes, which is fine — the
-# assertion is that the fields exist and the lock is untouched.
+# Triage reports lock age and live processes without removing the lock or
+# stopping anything.
 touch "$BOOT/CloneQ/.git/index.lock"
 breq "$CQ_RT" "r-20260825T106706Z-trg01" "$CQ_TOKEN" repair-triage "$CQ_PID"
 brun >/dev/null
@@ -1608,10 +1718,8 @@ check '[ -z "$(git -C "$BOOT/CloneC" config --local --get credential.helper 2>/d
 check '[ ! -d "$BCONF/creds" ]' "…and creates no credential file"
 
 echo "# phase 7: persist_clone_credentials (the real function, lifted) for https"
-# The https path cannot be exercised end to end here (no https remote can be
-# served locally, and http:// is refused by URL validation), so the function
-# the clone calls after landing is lifted verbatim — same pattern as the
-# installer's list_profiles probe.
+# Exercise the installer's HTTPS helper separately because this fixture has no
+# local HTTPS remote.
 PL="$ROOT/persist-lab"
 mkdir -p "$PL/one" "$PL/two"
 git init -q "$PL/one"; git init -q "$PL/two"
@@ -1641,10 +1749,8 @@ check '[ "$(git -C "$PL/two" config --local --get-all credential.helper)" = "cac
 check '[ ! -f "$PL/conf/creds/p-fedcba9876543210" ]' "…and no second credential file appears"
 
 echo "# phase 7: init + set-remote ends up exactly where a clone would"
-# The question a user actually asks: if I create a repository here and then
-# point it at my existing remote, do I get the same thing as cloning? Only if
-# the local side has no history of its own — and the two paths must then be
-# indistinguishable.
+# Creating locally and then adding a remote should yield the same checkout as
+# cloning directly.
 newvault "$BOOT/PathClone"
 newvault "$BOOT/PathInit"
 for V in PathClone PathInit; do
@@ -1766,7 +1872,7 @@ check '[ "$(git -C "$BOOT/ShapeClone" rev-parse HEAD)" = "$(git -C "$BOOT/ShapeI
 
 echo "# phase 7: re-cloning a vault that already has a repository"
 # The old repository may hold commits that exist nowhere else, so it is set
-# aside, never deleted — and only after the new clone has actually succeeded.
+# aside, never deleted, and only after the new clone has actually succeeded.
 newvault "$BOOT/ReClone"
 mkdir -p "$BOOT/ReClone/Notes"
 echo "local version" > "$BOOT/ReClone/Notes/note.md"
@@ -1843,23 +1949,17 @@ check 'jq -e ".ok == true" "$IN_RT/results/r-20260806T107000Z-nst01.json" >/dev/
 check 'grep -qxF "/Inner/" "$MULTI/VaultA/.git/info/exclude"' "the new repository is excluded from the outer one immediately"
 check '! git -C "$MULTI/VaultA" status --porcelain | grep -q "Inner"' "…so the outer repository never offers its files"
 
-# =============================================================================
-# phase 8: installing with no network at all
-# =============================================================================
-# Every build copies the Termux scripts into the plugin folder, so the vault on
-# the device already carries them. bootstrap.sh must then work from that copy
-# without a URL, without NGB_VERSION, and without touching the network — which
-# is also the only way to install while GitHub is unreachable.
+# Exercise offline installation from the scripts included with the plugin.
 
 echo "# phase 8: bootstrap.sh takes the installer from the folder it lives in"
 PLUGDIR="$ROOT/vault/.obsidian/plugins/native-git-bridge/termux"
 mkdir -p "$PLUGDIR"
 cp "$SCRIPT_DIR/native-git-bridge/termux/bootstrap.sh" "$PLUGDIR/"
 check '[ -f "$SCRIPT_DIR/native-git-bridge/termux/install.sh" ] && [ -f "$SCRIPT_DIR/native-git-bridge/termux/native-git-bridge-runner.sh" ]' "install.sh and the runner ship inside the plugin folder"
-check '[ ! -d "$SCRIPT_DIR/termux" ]' "the scripts live in the plugin folder only — no second copy to drift"
+check '[ ! -d "$SCRIPT_DIR/termux" ]' "the scripts live in the plugin folder only: no second copy to drift"
 # Stand-ins for the two scripts: the real installer refuses to run outside
 # Termux, and what is under test here is which files bootstrap picks and with
-# which arguments — not the install itself.
+# which arguments, not the install itself.
 printf '#!/usr/bin/env bash\necho "INSTALLER ARGS: $*"\n' > "$PLUGDIR/install.sh"
 printf '#!/usr/bin/env bash\necho runner\n' > "$PLUGDIR/native-git-bridge-runner.sh"
 OUT="$(bash "$PLUGDIR/bootstrap.sh" "$ROOT/vault" 2>&1)"
@@ -1879,17 +1979,8 @@ printf '#!/usr/bin/env bash\n' > "$ROOT/half/native-git-bridge-runner.sh"
 OUT="$(NGB_BASE_URL="$ROOT/half" bash "$ROOT/half/bootstrap.sh" "$ROOT/vault" 2>&1 || true)"
 check 'printf %s "$OUT" | grep -q "does not look like a script"' "a truncated or wrong file is refused, not executed"
 
-# ---------------------------------------------------------------------------
-# phase 8b: what the installer says about the profiles already on the device.
-#
-# Profiles accumulate silently. A vault that was moved or deleted leaves its
-# profile behind, and the only symptom is that there are more profiles than
-# repositories — which nothing ever said out loud. The listing is the answer,
-# so it has to keep working.
-#
-# `list_profiles` is lifted out of the real installer rather than copied here:
-# the installer itself refuses to run outside Termux, and a second copy of the
-# code would be free to drift from the one that ships.
+# Extract list_profiles from the installer because the full script requires
+# Termux. Include profiles left behind by moved vaults.
 
 echo "# phase 8a: nullglob traps, lifted from the runner"
 # With nullglob, an unmatched pattern disappears. Guard against listing the current
@@ -1970,7 +2061,7 @@ check 'grep -qx "https://ghp_sometoken123:@github.com" "$CREDLAB/creds"' "a colo
 check 'grep -qx "https://user:pass@example.com" "$CREDLAB/creds"' "a user:password line is left exactly alone"
 check 'grep -qx "https://git:tok@host.tld" "$CREDLAB/creds"' "…and so is every other well-formed line"
 
-echo "# installer: two roots — argument parsing, nesting, exclude lines (lifted; ADR-003 stage C)"
+echo "# installer: two roots, argument parsing, nesting, exclude lines (lifted; ADR-003 stage C)"
 # The installer is the ONLY route to a repository ABOVE its vault (the claim
 # route is downward-only by design), so its two inputs and the derivations
 # from them are what this block proves. Functions lifted from the real file
@@ -2187,11 +2278,8 @@ ST2_OUT="$ST2/out.txt"
 check 'grep -q "FAILED Self-test failed" "$ST2_OUT"' "a runner that never answers still fails the self-test after the retries"
 
 echo "# runner: a request queued while draining is served by the same run (rescan)"
-# The queue used to be a snapshot taken once at start, so a request queued
-# while the runner worked waited for the NEXT trigger — its own trigger had
-# bounced off the single-instance lock. On a phone the next trigger may be
-# hours away; a device day produced three hangs of exactly this shape. The
-# drain loop now re-scans until the queue is empty (bounded).
+# A request arriving during a run should be picked up by the next bounded queue
+# scan.
 RSC="$ROOT/rescan"
 RSCCONF="$ROOT/conf-rescan"
 mkdir -p "$RSC" "$RSCCONF"
@@ -2219,8 +2307,8 @@ REQ
 }
 rscreq r-20260101T000000Z-rescanA repair-scan
 # The watcher queues B the moment A visibly STARTS (its progress file appears).
-# That is strictly after the first snapshot was taken — A was claimed from
-# it — so a served B can only mean the drain loop re-scanned the queue.
+# That is strictly after the first snapshot was taken: A was claimed from
+# it, so a served B can only mean the drain loop re-scanned the queue.
 (
   while [ ! -e "$RSC_RT/progress/r-20260101T000000Z-rescanA.txt" ]; do sleep 0.01; done
   rscreq r-20260101T000001Z-rescanB status
@@ -2358,8 +2446,9 @@ check '[ "$(jq -r .data.unstagedProtectedCount "$P9_RT/results/r-20260807T090009
 check '! git ls-files --cached -- "Private/Mem/Deep/inner.md" | grep -q .' "…and it is gone from the index"
 rm -rf "Private/Mem/Deep"
 
-# The constraint that makes the action safe: a protected path that IS in HEAD
-# would become a staged DELETION, which is the accident this plugin exists for.
+# A protected path that IS in HEAD is never dropped from the index (that would
+# stage a DELETION, the accident this plugin exists for): since v18 its staged
+# change is undone instead, HEAD's entry put back, the file on disk untouched.
 git sparse-checkout disable 2>/dev/null
 mkdir -p "Private/Mem"
 echo "committed" > "Private/Mem/tracked.md"
@@ -2368,9 +2457,43 @@ echo "edited" >> "Private/Mem/tracked.md"
 git add "Private/Mem/tracked.md"
 p9req "r-20260807T090006Z-p9uns4" unstage-protected "{\"paths\":[\"Private/Mem/tracked.md\"],\"protectedPaths\":$P9PROT}"
 p9run >/dev/null
-check 'jq -e ".error.code == \"SAFETY_BLOCKED\"" "$P9_RT/results/r-20260807T090006Z-p9uns4.json" >/dev/null' "a protected path that is tracked in HEAD is refused"
+RES="$P9_RT/results/r-20260807T090006Z-p9uns4.json"
+check 'jq -e ".ok == true" "$RES" >/dev/null' "a protected path tracked in HEAD: its staged change is undone"
+check '[ "$(jq -r .data.restoredProtectedCount "$RES")" = "1" ]' "…counted as restored"
+check 'git diff --cached --quiet -- "Private/Mem/tracked.md"' "…the index holds HEAD's version again"
 check 'git ls-files --cached -- "Private/Mem/tracked.md" | grep -q .' "…and nothing was removed from the index"
-check '[ -e "Private/Mem/tracked.md" ]' "…and the file is still on disk"
+check 'grep -q edited "Private/Mem/tracked.md"' "…and the file on disk keeps its edit"
+git checkout -q -- "Private/Mem/tracked.md"
+
+echo "# phase 9: hidden files staged as deleted by another git come back (v18)"
+# obsidian-git's isomorphic-git ignores skip-worktree and stages every hidden
+# file as a deletion. unstage-file on the protected folder and unstage-all both
+# put HEAD's entries back, by object id, and hide them again.
+mkdir -p "Private/Mem/Many"
+for i in 1 2 3; do echo "n$i" > "Private/Mem/Many/n$i.md"; done
+git add "Private/Mem/Many" && git commit -qm "e2e: three protected notes"
+git sparse-checkout set --no-cone '/*' '!Private/Mem/' 2>/dev/null; git sparse-checkout reapply 2>/dev/null
+check '[ ! -e "Private/Mem/Many/n1.md" ]' "the protected notes are hidden"
+git update-index --no-skip-worktree -- Private/Mem/Many/n1.md Private/Mem/Many/n2.md Private/Mem/Many/n3.md
+git update-index --force-remove -- Private/Mem/Many/n1.md Private/Mem/Many/n2.md Private/Mem/Many/n3.md
+check '[ "$(git diff --cached --name-only --diff-filter=D -- Private/Mem/Many | wc -l)" = "3" ]' "three staged deletions, as another git leaves them"
+p9req "r-20260807T090010Z-p9unsf" unstage-file "{\"path\":\"Private/Mem/Many/n1.md\",\"protectedPaths\":$P9PROT}"
+p9run >/dev/null
+RES="$P9_RT/results/r-20260807T090010Z-p9unsf.json"
+check 'jq -e ".ok == true" "$RES" >/dev/null' "unstage-file on a protected path is allowed now"
+check '[ "$(jq -r .data.restoredProtectedCount "$RES")" = "1" ]' "…and restores that one entry"
+check '[ "$(git diff --cached --name-only -- Private/Mem/Many | wc -l)" = "2" ]' "…two deletions still staged"
+p9req "r-20260807T090011Z-p9unsa" unstage-all "{\"protectedPaths\":$P9PROT}"
+p9run >/dev/null
+RES="$P9_RT/results/r-20260807T090011Z-p9unsa.json"
+check 'jq -e ".ok == true" "$RES" >/dev/null' "unstage-all ok"
+check '[ "$(jq -r .data.restoredProtectedCount "$RES")" = "2" ]' "…restores the other two"
+check 'git diff --cached --quiet -- Private/Mem/Many' "…nothing staged under the protected folder"
+check '[ -z "$(git status --porcelain -- Private/Mem/Many)" ]' "…and status is clean there (skip-worktree back)"
+check '[ "$(git ls-files -t -- Private/Mem/Many | grep -c "^S ")" = "3" ]' "…all three hidden again"
+check '[ ! -e "Private/Mem/Many/n1.md" ]' "…and nothing was written to disk"
+git sparse-checkout disable 2>/dev/null
+git rm -rq --cached Private/Mem/Many && rm -rf Private/Mem/Many && git commit -qm "e2e: drop the three notes"
 
 echo "# phase 9: unstage-protected is idempotent"
 p9req "r-20260807T090007Z-p9uns5" unstage-protected "{\"paths\":[\"Private/Mem/handoff.md\"],\"protectedPaths\":$P9PROT}"
@@ -2576,20 +2699,8 @@ check 'jq -er ".data.branchInfo" "$RES" | grep -q "branch.head"' "…and fresh s
 git checkout -- . 2>/dev/null || true
 git reset -q 2>/dev/null || true
 
-# ---------------------------------------------------------------------------
-# phase 12: sync commits BEFORE the merge, but only when the merge needs it.
-#
-# git will not merge over a dirty path it has to change, and will not create a
-# file that already exists untracked. It refuses whether or not the merge would
-# actually conflict — the refusal is about the working tree, not the content.
-# Pulling before committing therefore had a state with no exit: sync stopped
-# before it ever reached its own commit step, and pressing sync again repeated
-# it forever.
-#
-# Committing unconditionally would cost a merge commit on every sync. So the
-# runner asks git which paths the merge brings in, intersects them with what is
-# dirty here, and commits first only when they overlap.
-# ---------------------------------------------------------------------------
+# Commit before the merge only when incoming paths overlap local changes,
+# including untracked files.
 echo "# phase 12: sync commits before the merge only when it has to"
 cd "$ROOT/vault"
 git checkout -- . 2>/dev/null || true
@@ -2616,10 +2727,10 @@ git add Notes/shared.md >/dev/null 2>&1
 git commit -qm "e2e: shared base" >/dev/null 2>&1
 git push -q origin "$MAIN_BRANCH"
 git -C "$ROOT/other" pull -q --no-rebase
-sed -i '1s/.*/рядок 1 — the other device/' "$ROOT/other/Notes/shared.md"
+sed -i '1s/.*/рядок 1: the other device/' "$ROOT/other/Notes/shared.md"
 git -C "$ROOT/other" commit -qam "other device: top of shared.md" >/dev/null 2>&1
 git -C "$ROOT/other" push -q origin HEAD
-sed -i '40s/.*/рядок 40 — typed here, never committed/' "$ROOT/vault/Notes/shared.md"
+sed -i '40s/.*/рядок 40: typed here, never committed/' "$ROOT/vault/Notes/shared.md"
 check '[ -n "$(git status --porcelain -- Notes/shared.md)" ]' "the colliding file is dirty here"
 
 sync_req "r-20260810T090000Z-sync01" "e2e: sync over a collision"
@@ -2653,10 +2764,10 @@ check '[ -f Notes/theirs.md ]' "their file arrived"
 # an inescapable refusal into an ordinary conflict, which this plugin has a
 # pane for.
 git -C "$ROOT/other" pull -q --no-rebase >/dev/null 2>&1
-sed -i '20s/.*/рядок 20 — theirs/' "$ROOT/other/Notes/shared.md"
+sed -i '20s/.*/рядок 20: theirs/' "$ROOT/other/Notes/shared.md"
 git -C "$ROOT/other" commit -qam "other device: line 20" >/dev/null 2>&1
 git -C "$ROOT/other" push -q origin HEAD
-sed -i '20s/.*/рядок 20 — ours/' "$ROOT/vault/Notes/shared.md"
+sed -i '20s/.*/рядок 20: ours/' "$ROOT/vault/Notes/shared.md"
 
 sync_req "r-20260810T090020Z-sync03" "e2e: sync into a real conflict"
 RES="$RUNTIME/results/r-20260810T090020Z-sync03.json"
@@ -2683,11 +2794,11 @@ git -C "$ROOT/other" pull -q --no-rebase >/dev/null 2>&1
 mkdir -p "$ROOT/other/Private/Hidden/from-pc" "$ROOT/other/Projects/Archive"
 printf 'written on the PC\n' > "$ROOT/other/Private/Hidden/from-pc/note.md"
 printf 'archived on the PC\n' > "$ROOT/other/Projects/Archive/pc-archive.md"
-sed -i '20s/.*/рядок 20 — PC/' "$ROOT/other/Notes/shared.md"
+sed -i '20s/.*/рядок 20: PC/' "$ROOT/other/Notes/shared.md"
 git -C "$ROOT/other" add -A >/dev/null 2>&1
 git -C "$ROOT/other" commit -qm "other device: files under protected paths" >/dev/null 2>&1
 git -C "$ROOT/other" push -q origin HEAD
-sed -i '20s/.*/рядок 20 — phone/' Notes/shared.md
+sed -i '20s/.*/рядок 20: phone/' Notes/shared.md
 sync_req "r-20260810T090030Z-prot01" "e2e: sync that stops on the shared line"
 RES="$RUNTIME/results/r-20260810T090030Z-prot01.json"
 check 'jq -e ".error.code == \"CONFLICT\"" "$RES" >/dev/null' "the merge stops on the shared line"
@@ -2712,15 +2823,15 @@ echo "# phase 12b: what differs from BOTH sides under a protected path still blo
 git push -q origin HEAD 2>/dev/null || true
 git -C "$ROOT/other" pull -q --no-rebase >/dev/null 2>&1
 printf 'second PC note\n' > "$ROOT/other/Private/Hidden/from-pc/second.md"
-sed -i '21s/.*/рядок 21 — PC/' "$ROOT/other/Notes/shared.md"
+sed -i '21s/.*/рядок 21: PC/' "$ROOT/other/Notes/shared.md"
 git -C "$ROOT/other" add -A >/dev/null 2>&1
 git -C "$ROOT/other" commit -qm "other device: a second protected file" >/dev/null 2>&1
 git -C "$ROOT/other" push -q origin HEAD
-sed -i '21s/.*/рядок 21 — phone/' Notes/shared.md
+sed -i '21s/.*/рядок 21: phone/' Notes/shared.md
 sync_req "r-20260810T090033Z-prot04" "e2e: sync that stops again"
 check 'jq -e ".error.code == \"CONFLICT\"" "$RUNTIME/results/r-20260810T090033Z-prot04.json" >/dev/null' "the second merge stops too"
 # Plant an index entry under a protected path that neither side has: plumbing,
-# because porcelain git refuses to stage outside the sparse definition — a buggy
+# because porcelain git refuses to stage outside the sparse definition: a buggy
 # tool or a JS git would not.
 TAMPER_BLOB="$(printf 'tampered on the phone\n' | git hash-object -w --stdin)"
 git update-index --add --cacheinfo "100644,$TAMPER_BLOB,Private/Hidden/from-pc/tampered.md"
@@ -2754,11 +2865,8 @@ cd "$ROOT/vault"
 git checkout -- . 2>/dev/null || true
 git reset -q 2>/dev/null || true
 
-# Break it the way the device broke it: truncate a real object to zero bytes.
-# The victim is MADE, not found: a fresh commit's tree is reachable, loose, in
-# no local pack, and pushed so the remote can give it back — `find | head -1`
-# used to pick whatever the filesystem listed first, sometimes an unreachable
-# leftover, and the number of checks in this phase moved from run to run.
+# Truncate a known loose object so the test cannot accidentally pick an
+# unrelated file.
 git merge --abort >/dev/null 2>&1 || true
 git fetch -q origin && git reset -q --hard "origin/$MAIN_BRANCH"
 printf 'a note whose tree gets truncated\n' > Notes/truncated.md
@@ -2786,7 +2894,7 @@ check '[ "$(jq -r .data.removedCount "$RES")" -ge 1 ]' "…and removes the empty
 check '[ ! -e "$VICTIM" ]' "…no empty object file is left behind"
 check 'jq -er ".data.removedObjects" "$RES" | grep -q "/"' "…and the result names what it removed"
 # No branchInfo assertion HERE, deliberately: the truncated object is HEAD's
-# own tree, so until it is recovered even `git status` cannot read the branch —
+# own tree, so until it is recovered even `git status` cannot read the branch:
 # the scan reports what it can and the fields are legitimately thin.
 check 'jq -e ".data | has(\"aheadCount\") and has(\"hasUpstream\") and has(\"cacheTreeBroken\")" "$RES" >/dev/null' "…and it reports whose the damage might be"
 # Include object counts in the repair result even when the repository has no
@@ -2819,26 +2927,8 @@ bash "$RUNNER"
 RES="$RUNTIME/results/r-20260810T100003Z-repempty.json"
 check 'jq -e ".ok == false" "$RES" >/dev/null' "…and an empty list is refused too"
 
-# Objects that are damaged but NOT empty must survive: they may be recoverable,
-# and that is a decision for a person, not for a script.
-#
-# The victim is made for the job, and both properties matter.
-#
-# It must be REACHABLE: `find … | head -1` returned whatever the filesystem
-# listed first, sometimes an unreachable leftover from an earlier phase, and a
-# corrupt object nothing points at is genuinely harmless — the repair rightly
-# said nothing was wrong, so these checks failed on about half the runs.
-#
-# It must exist ONLY as a loose file: an object that is also inside a pack is
-# read from the pack, so corrupting the loose copy changes nothing.
-#
-# And it is a TREE, not a blob, which is a real limit of this action rather than
-# a convenience. The verification is `git fsck --connectivity-only`, chosen
-# because `--full` took between four and thirty-nine minutes on a large vault
-# — longer than the action's own budget. Connectivity walks the graph, so it
-# parses commits and trees and notices when one cannot be inflated; it never
-# reads blob CONTENT, so a corrupt blob is invisible to it. That is documented as
-# a limitation, and `git fsck --full` in Termux is the tool for it.
+# Preserve nonempty corrupt objects for manual recovery. Only an empty object is
+# safe to remove here.
 printf 'a note whose tree will be damaged\n' > Notes/fragile.md
 git add Notes/fragile.md >/dev/null 2>&1
 git commit -qm "e2e: an object to damage" >/dev/null 2>&1
@@ -2853,8 +2943,8 @@ if [ -n "$OTHER_SHA" ] && [ -f "$OTHER" ]; then
   req "r-20260810T100010Z-rep02" repair-scan "$TOKEN" '{}'
   bash "$RUNNER"
   RES="$RUNTIME/results/r-20260810T100010Z-rep02.json"
-  # Damaged content, nothing missing. The scan answers ok — it is a question,
-  # not a verdict — and what it reports is what lets the plugin's decision core
+  # Damaged content, nothing missing. The scan answers ok: it is a question,
+  # not a verdict, and what it reports is what lets the plugin's decision core
   # (unit-tested against exactly this shape) name damage rather than absence.
   check 'jq -e ".ok == true" "$RES" >/dev/null' "the scan itself succeeds on a damaged store"
   check '[ -n "$(jq -r ".data.fsckRemaining" "$RES")" ]' "…and reports what fsck still sees"
@@ -2867,36 +2957,17 @@ if [ -n "$OTHER_SHA" ] && [ -f "$OTHER" ]; then
   rm -f "$OTHER"
   git reset -q --hard HEAD~1 2>/dev/null || true
   rm -f Notes/fragile.md
-  # The discarded commit lives on in the reflog, and fsck's default is to treat
-  # every reflog entry as a root — which kept the NEXT sub-phase red about an
-  # object nothing in the repository needs. The runner passes `--no-reflogs` for
-  # exactly that reason; this keeps the fixture tidy regardless.
+  # Drop the fixture's discarded commit from the reflog before checking
+  # reachability.
   git reflog expire --expire=now --all >/dev/null 2>&1 || true
 fi
 
-# The state the device was actually left in, which the first version of this
-# action could not get out of: the empty file has ALREADY been removed by an
-# earlier repair, so there is nothing to remove — and the object is still gone,
-# because deleting a file downloads nothing. The fetch used to be gated on
-# `removed > 0`, so from here every repair did nothing and answered ok=true.
-# Four rounds of that were logged on the device, with `unable to read tree`
-# between each pair.
+# A previous repair already removed the empty file. The next repair must still
+# fetch the missing object.
 cd "$ROOT/vault"
 git merge --abort >/dev/null 2>&1 || true
 git fetch -q origin && git reset -q --hard "origin/$MAIN_BRANCH"
-# The victim needs two properties at once, and getting either wrong makes this
-# phase pass for the wrong reason:
-#
-#   * present on the REMOTE, or the repair cannot recover it and this becomes the
-#     other test — the one about giving up honestly;
-#   * absent from every local PACK, or deleting the loose copy breaks nothing at
-#     all. That bit is easy to get wrong here, because the repair in the first
-#     sub-phase copies a whole pack in, so from that point on almost everything
-#     exists twice and a deleted loose object is simply read from the pack.
-#
-# A commit made and pushed right here has both: its objects are loose (a commit
-# writes loose objects), the remote has them (it was pushed), and no local pack
-# can contain them (every pack here predates them).
+# Use fresh objects so an older pack cannot supply a second copy.
 printf 'a note whose tree the remote also has\n' > Notes/recoverable.md
 git add Notes/recoverable.md >/dev/null 2>&1
 git commit -qm "e2e: an object the remote can give back" >/dev/null 2>&1
@@ -2909,10 +2980,8 @@ check '[ ! -e "$GONE" ]' "an object is absent with no empty file left behind"
 # `-p`, not `-e`: readability is the question, and `-e` answers from presence.
 check '! git cat-file -p "$GONE_SHA" >/dev/null 2>&1' "…and git really cannot read it"
 check 'git -C "$ROOT/remote.git" cat-file -e "$GONE_SHA"' "…while the remote still has it"
-# Three probes with no runner code in them, because a CI run on a newer git
-# failed the scan check below while the object turned out READABLE again by
-# the end of the sub-phase, with no fetch in between — something heals it or
-# hides it, and these say WHICH premise broke on that git, not just that one did.
+# Probe Git independently to distinguish a fixture failure from a runner
+# failure.
 check '! git cat-file -e "$GONE_SHA" 2>/dev/null' "PROBE: -e agrees it is absent (no local pack holds it)"
 check '[ -z "$(git config --get-regexp "promisor|partialclone" 2>/dev/null || true)" ]' "PROBE: no promisor config that could lazily heal it"
 check 'git fsck --connectivity-only --no-reflogs --no-progress 2>&1 | grep -q "$GONE_SHA"' "PROBE: plain fsck itself names it, before any runner code"
@@ -2933,10 +3002,8 @@ check '[ -z "$(jq -r ".data.fsckRemaining" "$RES")" ]' "…with nothing left mis
 check 'git cat-file -p "$GONE_SHA" >/dev/null 2>&1' "…the object is back and readable"
 check '[ "$(git config --get extensions.partialclone || true)" = "" ]' "…and the promisor marking is undone, always"
 
-# The bundle's own case: an object the remote never had, because it belongs to a
-# LOCAL, unpushed commit. No fetch can help; the scan must say whose the damage
-# is (aheadCount), the refetch must report honestly, and the exit is
-# repair-reset-upstream — never a re-clone that would discard the local commit.
+# An unpushed commit may be the only reference to a missing object. A fresh
+# clone cannot recover local-only history.
 printf 'local only\n' > Notes/local-only.md
 git add Notes/local-only.md >/dev/null 2>&1
 git commit -qm "e2e: never pushed" >/dev/null 2>&1
@@ -2982,10 +3049,7 @@ check 'jq -er ".data.branchInfo" "$RES" | grep -q "branch.head"' "…fresh statu
 # The index was rebuilt from a readable tree, so git can walk everything again.
 check 'git ls-tree -r HEAD >/dev/null 2>&1' "…and HEAD's tree is readable again"
 
-# A branch with no upstream has nothing to rebuild on, and the action says so
-# instead of guessing. NOT named e2e-no-upstream: phase 5 already owns that
-# name and bound it to an upstream by push -u, so reusing it made the checkout
-# fail silently and the action ran — correctly — on the branch it was left on.
+# Return to the intended branch before testing the missing-upstream case.
 git checkout -qb e2e-rescue-no-up
 check '[ "$(git branch --show-current)" = "e2e-rescue-no-up" ]' "the fixture really is on a branch with no upstream"
 req "r-20260810T100033Z-rep04d" repair-reset-upstream "$TOKEN" '{}'
@@ -3026,13 +3090,8 @@ git reset -q --hard "origin/$MAIN_BRANCH"
 git reflog expire --expire=now --all >/dev/null 2>&1 || true
 git gc -q --prune=now >/dev/null 2>&1 || true
 
-# ---------------------------------------------------------------------------
-# phase 14: resolving a conflict where one side DELETED the file.
-#
-# `git checkout --theirs` on such a path fails with "does not have their
-# version" — true, and useless: the user picked a side, and on this kind of
-# conflict picking the side that deleted the file means deleting it.
-# ---------------------------------------------------------------------------
+# In a modify/delete conflict, choosing the deleted side removes the file. There
+# is no blob to check out.
 echo "# phase 14: delete/modify conflicts have both answers"
 cd "$ROOT/vault"
 git checkout -- . 2>/dev/null || true
@@ -3090,24 +3149,17 @@ git merge --abort >/dev/null 2>&1 || true
 git checkout -- . 2>/dev/null || true
 git reset -q 2>/dev/null || true
 
-# ---------------------------------------------------------------------------
-# phase 15: a protected path whose NAME needs quoting.
-#
-# git quotes any path with a space or a byte outside ASCII and escapes it in
-# octal. `unstage-protected` compared `ls-files` output against the real bytes
-# the plugin had already unquoted, never matched, took its "already gone from
-# the index" branch and answered ok=true having removed nothing — which is a
-# loop with no exit for anybody whose notes have an em dash in the title.
-# ---------------------------------------------------------------------------
+# Use a non-ASCII path to catch comparisons between Git's quoted output and the
+# literal index entry.
 echo "# phase 15: protected paths whose names need quoting"
 cd "$ROOT/vault"
 git merge --abort >/dev/null 2>&1 || true
 git checkout -- . 2>/dev/null || true
 git reset -q 2>/dev/null || true
 
-# A space and an em dash, inside a protected
-# directory, staged as an addition with no file on disk afterwards.
-AWKWARD="Private/Hidden/Native Git Bridge — spec.md"
+# Exercise Git path quoting with a space and a multibyte character inside a protected
+# directory.
+AWKWARD="Private/Hidden/Native Git Bridge … spec.md"
 mkdir -p "Private/Hidden"
 printf 'notes\n' > "$AWKWARD"
 # `git add` refuses a path outside the sparse definition on git 2.35+, and
@@ -3138,19 +3190,8 @@ cd "$ROOT/vault"
 git checkout -- . 2>/dev/null || true
 git reset -q 2>/dev/null || true
 
-# ---------------------------------------------------------------------------
-# phase 16: the progress stream.
-#
-# A long operation used to be silent: stderr went to a `mktemp` file whose name
-# only the runner knew, and was read after git exited. For the fifteen minutes
-# an object repair takes, the plugin could show nothing but its own count of
-# elapsed seconds — three percent in and completely wedged looked identical, and
-# when the repair hit its old 90 s budget the report was a bare timeout.
-#
-# What must hold: a file appears under progress/ named for the request, it names
-# the action and the steps in order, git's own stderr lands in it, and the
-# byte-offset trick still hands each command exactly its own output.
-# ---------------------------------------------------------------------------
+# Check that the stream records steps in order and byte offsets isolate each
+# command's stderr.
 echo "# phase 16: the progress stream of a long operation"
 cd "$ROOT/vault"
 # Start from the remote. Phase 14 deliberately leaves a merge half-finished, and
@@ -3189,10 +3230,8 @@ check 'grep -q "sync: staging changes" "$PROG2"' "the staging step is announced"
 check 'grep -q "sync: pushing to origin/" "$PROG2"' "…and so is the push, with the branch it pushes to"
 check 'grep -qE "(Writing objects|Enumerating objects|To )" "$PROG2"' "git's own transfer output reaches the stream"
 
-# Each command still gets exactly its own stderr back, despite them all sharing
-# one append-only file. If the offset arithmetic were wrong, a later error would
-# carry the earlier commands' output — and every error message in the plugin is
-# built from it.
+# Preserve each command's stderr separately even when they share a progress
+# stream.
 req "r-20260810T130020Z-pr03" pull "$TOKEN" '{"protectedPaths":[]}'
 bash "$RUNNER"
 RES="$RUNTIME/results/r-20260810T130020Z-pr03.json"
@@ -3201,7 +3240,7 @@ check '! jq -r ".error.stderr // \"\"" "$RES" | grep -q "Writing objects"' \
   "…and no result carries a previous command's output"
 
 # The whole stream is a narrative, so a person reading a shared bundle can see
-# where the time went — which is what the file is for.
+# where the time went, which is what the file is for.
 check '[ "$(wc -l < "$PROG2")" -ge 4 ]' "the stream reads as a sequence, not a single line"
 
 # A rejected request must leave no stream at all: nothing ran, so there is
@@ -3249,12 +3288,8 @@ check 'jq -e ".ok == false and .error.code == \"SAFETY_BLOCKED\"" "$RUNTIME/resu
 git reset -q -- Notes/e2e-untrack.md   # leave the index clean for the maintenance checks
 
 echo "# phase 17: maintenance-scan reports packs and garbage"
-# Duplicate packs the way real damage makes them: repack everything into one
-# pack, commit something, then repack again WITHOUT -d — the second pack holds
-# every object the first one does, and nothing removes the first, which is the
-# refetch fallback's exact end state. The commit in between is not decoration:
-# pack names are content hashes, so two repacks of IDENTICAL content produce
-# one file, not two (the same lesson the object-recovery fixtures paid for).
+# Create overlapping packs with a new commit between repacks so their contents
+# differ.
 git repack -a -d -q
 echo "second pack filler" > Notes/e2e-pack2.md
 git add Notes/e2e-pack2.md
@@ -3275,8 +3310,8 @@ check 'jq -e ".ok == true" "$RES" >/dev/null' "maintenance-scan ok"
 check 'jq -r ".data.countObjects" "$RES" | grep -q "^packs: 2"' "count-objects sees both packs"
 check 'jq -r ".data.countObjects" "$RES" | grep -q "^garbage: 2"' "…and counts the tmp files as garbage"
 check 'jq -r ".data.packFiles" "$RES" | grep -q "tmp_pack_e2estale"' "the pack listing names the leftover tmp file"
-# The repository holds real file content, so the blob measure — what a
-# blob:none repack could shed, the repair's allowance check — must be a
+# The repository holds real file content, so the blob measure: what a
+# blob:none repack could shed, the repair's allowance check: must be a
 # number above zero, and a number always (a broken measure reads 0, not "").
 check 'jq -r ".data.blobDiskKb" "$RES" | grep -Eq "^[0-9]+$"' "blobDiskKb is a number"
 check '[ "$(jq -r ".data.blobDiskKb" "$RES")" -gt 0 ]' "…and this store holds blob content, so it is above zero"
@@ -3304,13 +3339,8 @@ check 'jq -r ".data.countObjects" "$RES" | grep -q "^packs: 1"' "…and the resu
 check 'git fsck --connectivity-only --no-reflogs 2>/dev/null' "the graph is whole after the cleanup"
 check 'git log --oneline -1 >/dev/null 2>&1' "history still reads"
 
-# ================================================================================
-# phase 18: repository footprint — shallow history and partial clone (runner v14)
-# ================================================================================
-# Device decisions that live inside .git. Status reports both facts so the
-# settings toggles reflect reality. The parts a 2.34 sandbox cannot prove —
-# `repack --filter` (2.42+) and `git backfill` (2.49+) — are skipped by the
-# runner's own capability checks, which is itself asserted here.
+# Git 2.34 lacks filtered repack (2.42+) and backfill (2.49+). Verify the
+# capability checks as well as the reported settings.
 
 cd "$ROOT/vault"
 echo "# phase 18: a healthy commit-graph in a whole history is left alone"
@@ -3376,11 +3406,8 @@ check 'jq -e ".data.partialFilter == \"blob:none\"" "$RES" >/dev/null' "status r
 check 'jq -e ".data.partialShed == \"false\"" "$RES" >/dev/null' "the enable did not shed here, and the result says so"
 
 echo "# phase 18: the shed waits while unpushed commits exist"
-# Phase 17's fixture commits were never pushed, so blobs exist here that the
-# promisor could not give back — the exact state where a filtered repack shed
-# a real rescue branch's content and every later walk spammed "not our ref".
-# The guard is checked BEFORE the version gate, so even this 2.34 sandbox
-# reports the true reason the filter waited.
+# Unpublished fixture commits have blobs the remote cannot supply. Check why
+# filtering was deferred.
 req "r-20260811T150007Z-fp07" maintenance-repack "$TOKEN"
 bash "$RUNNER"
 RES="$RUNTIME/results/r-20260811T150007Z-fp07.json"
@@ -3411,10 +3438,7 @@ echo "# phase 19: the repository root is not the vault root (ADR-003, runner v18
 # operating on the REPOSITORY. The plugin's half of the conversion is pure and
 # unit-tested; the two cannot be proven together anywhere but a device.
 
-# --- arrangement A: the vault sits INSIDE the repository (repo/docs) --------
-# Created through `init-repo` rather than by hand, because the two exclusion
-# writers only run where a repository is created or cloned — and they are half
-# of what this phase exists to check.
+# Keep the vault below the repository root so path translation is exercised.
 SR_REPO="$ROOT/split-a"
 mkdir -p "$SR_REPO/src" "$SR_REPO/docs/Notes"
 echo "code" > "$SR_REPO/src/main.ts"
@@ -3516,7 +3540,7 @@ check 'jq -e ".ok == true" "$RES" >/dev/null' "repository inside the vault: stat
 check '[ "$(jq -r ".data.repoInVault" "$RES")" = "project" ]' "…and reports the repository as project/ inside the vault"
 check '[ "$(jq -r ".data.vaultInRepo" "$RES")" = "" ]' "…with the mirror field empty"
 # The runtime directory is OUTSIDE the repository here, so no exclusion line
-# can name it — the shipped code wrote the hard-coded default anyway, a line
+# can name it: the shipped code wrote the hard-coded default anyway, a line
 # git would never use.
 check '! grep -q "native-git-bridge/runtime" "$SR_VAULT/project/.git/info/exclude" 2>/dev/null' \
   "no runtime exclusion is written when the runtime dir is outside the repository"
@@ -3721,11 +3745,8 @@ check '[ "$(ls "$QRT/requests" | wc -l | tr -d " ")" = "1" ]' "…and no hide re
 
 # ---------------------------------------------------------------------------
 echo "# phase 20: a claim chooses a repository folder inside the vault (ADR-003 stage C)"
-# The route a user actually takes: the plugin writes a claim naming a folder
-# BELOW its vault, the runner pairs the vault to that folder, and the
-# bootstrap actions then create the repository there. Relative and downward
-# only — a claim must never be able to name a directory the user did not open
-# as a vault — which is what the refusals at the end of this phase prove.
+# Exercise the full claim path for a repository below the vault, including
+# rejected offsets.
 CL="$ROOT/claims"
 CLCONF="$ROOT/conf-claims"
 mkdir -p "$CL" "$CLCONF"
@@ -3826,6 +3847,137 @@ check '[ ! -e "$RV/inside/.git" ] && [ ! -e "$RV/.git" ]' "no refusal created a 
 cd "$ROOT/vault"
 git checkout -- . 2>/dev/null || true
 git reset -q 2>/dev/null || true
+
+# ---------------------------------------------------------------------------
+echo "# phase 21: a shortened history that cut the branch off from its upstream (runner v18)"
+# A shallow boundary can hide the common ancestor when the local branch is far behind
+# upstream.
+UP="$(git rev-parse --abbrev-ref '@{upstream}' 2>/dev/null || true)"
+check '[ -n "$UP" ]' "the vault's branch follows the remote"
+UPB="${UP#origin/}"
+git clone -q "$ROOT/remote.git" "$ROOT/cutseed" 2>/dev/null
+git -C "$ROOT/cutseed" checkout -q "$UPB"
+git -C "$ROOT/cutseed" config user.email c@e; git -C "$ROOT/cutseed" config user.name c
+for i in $(seq 1 150); do
+  echo "$i" > "$ROOT/cutseed/cut-$i.md"
+  git -C "$ROOT/cutseed" add -A; git -C "$ROOT/cutseed" commit -qm "cut $i"
+done
+git -C "$ROOT/cutseed" push -q origin "$UPB" 2>/dev/null
+git fetch -q --depth=3 origin 2>/dev/null
+check '! git merge-base HEAD "@{upstream}" >/dev/null 2>&1' "fixture: the cut hides the shared commit"
+CUT_STATUS="$(git status --porcelain)"
+req "r-20261219T120000Z-hc01" repair-triage "$TOKEN"
+bash "$RUNNER"
+RES="$RUNTIME/results/r-20261219T120000Z-hc01.json"
+check 'jq -e ".ok == true and .data.historyCut == \"true\"" "$RES" >/dev/null' "repair-triage reports the cut"
+req "r-20261219T120001Z-hc02" repair-deepen "$TOKEN"
+bash "$RUNNER"
+RES="$RUNTIME/results/r-20261219T120001Z-hc02.json"
+check 'jq -e ".ok == true and .data.historyCut == \"false\"" "$RES" >/dev/null' "repair-deepen joins the two histories"
+check '[ "$(jq -r .data.deepenedBy "$RES")" -gt 0 ]' "…by fetching older commits"
+check 'git merge-base HEAD "@{upstream}" >/dev/null 2>&1' "…so git finds the shared commit again"
+check '[ "$(git status --porcelain)" = "$CUT_STATUS" ]' "…and nothing in the working tree or the index changed"
+req "r-20261219T120002Z-hc03" repair-deepen "$TOKEN"
+bash "$RUNNER"
+RES="$RUNTIME/results/r-20261219T120002Z-hc03.json"
+check 'jq -e ".ok == true and .data.historyCut == \"false\" and .data.deepenedBy == \"0\"" "$RES" >/dev/null' \
+  "a history that is not cut is left alone"
+
+# ---------------------------------------------------------------------------
+echo "# phase 22: a repository inside the vault, and submodules (runner v18)"
+# Ignore accidental nested repositories. Push configured submodules before
+# publishing their gitlinks.
+PP='"protectedPaths":["Private/Hidden","Projects/Archive"]'
+req "r-20261219T130000Z-sm00" pull "$TOKEN" "{$PP}"
+bash "$RUNNER"
+check 'jq -e ".ok == true" "$RUNTIME/results/r-20261219T130000Z-sm00.json" >/dev/null' "fixture: the vault is level with its remote"
+
+mkdir -p NestedTool
+git -C NestedTool init -q -b main
+echo tool > NestedTool/tool.md
+git -C NestedTool add -A; git -C NestedTool commit -qm tool
+req "r-20261219T130001Z-sm01" stage-all "$TOKEN" "{$PP}"
+bash "$RUNNER"
+RES="$RUNTIME/results/r-20261219T130001Z-sm01.json"
+check 'jq -e ".ok == true and .data.nestedExcluded == \"NestedTool\"" "$RES" >/dev/null' "stage-all leaves a nested repository out and says so"
+check '[ -z "$(git ls-files -s -- NestedTool)" ]' "…nothing of it is in the index"
+check 'grep -qxF "/NestedTool/" "$(git rev-parse --git-path info/exclude)"' "…and the exclude file keeps it out from now on"
+check '[ "$(git -C NestedTool log -1 --format=%s)" = "tool" ]' "…and its own repository is untouched"
+git reset -q
+
+git init -q --bare -b main "$ROOT/sub.git"
+git clone -q "$ROOT/sub.git" "$ROOT/subseed" 2>/dev/null
+echo "inside" > "$ROOT/subseed/Sub note.md"
+git -C "$ROOT/subseed" add -A; git -C "$ROOT/subseed" commit -qm "sub 1"; git -C "$ROOT/subseed" push -q origin main 2>/dev/null
+# The update of an existing submodule reads file:// only where the user's
+# configuration allows it; this suite's HOME is its own.
+git config --global protocol.file.allow always
+req "r-20261219T130002Z-sm02" submodule-add "$TOKEN" "{\"url\":\"file://$ROOT/sub.git\",\"path\":\"Libs/Sub\"}"
+bash "$RUNNER"
+RES="$RUNTIME/results/r-20261219T130002Z-sm02.json"
+check 'jq -e ".ok == true and .data.submoduleAdded == \"Libs/Sub\"" "$RES" >/dev/null' "submodule-add adds the submodule"
+check 'jq -r ".data.submoduleStatus" "$RES" | grep -q "^ [0-9a-f]* Libs/Sub"' "…and status reports it at the recorded commit"
+check 'git ls-files -s -- Libs/Sub | grep -q "^160000 "' "…recorded as a link"
+check '[ "$(git -C Libs/Sub symbolic-ref --short HEAD)" = "main" ]' "…on its branch"
+req "r-20261219T130003Z-sm03" stage-all "$TOKEN" "{$PP}"
+bash "$RUNNER"
+check 'jq -e ".ok == true and (.data.nestedExcluded // \"\") == \"\"" "$RUNTIME/results/r-20261219T130003Z-sm03.json" >/dev/null' "a declared submodule is not taken for a nested repository"
+req "r-20261219T130004Z-sm04" commit "$TOKEN" "{$PP,\"message\":\"e2e: add submodule\"}"
+bash "$RUNNER"
+check 'git ls-tree HEAD Libs/Sub | grep -q "^160000 commit "' "the commit records the submodule"
+
+echo "two" > "Libs/Sub/Sub two.md"
+req "r-20261219T130005Z-sm05" submodule-commit "$TOKEN" '{"path":"Libs/Sub","message":"e2e: inside the submodule"}'
+bash "$RUNNER"
+RES="$RUNTIME/results/r-20261219T130005Z-sm05.json"
+check 'jq -e ".ok == true and .data.submoduleCommitted == \"true\"" "$RES" >/dev/null' "submodule-commit commits inside the submodule"
+check '[ "$(git -C Libs/Sub log -1 --format=%s)" = "e2e: inside the submodule" ]' "…with the message given"
+check '[ "$(git ls-files -s -- Libs/Sub | cut -d" " -f2)" = "$(git -C Libs/Sub rev-parse HEAD)" ]' "…and stages the new link here"
+req "r-20261219T130006Z-sm06" commit "$TOKEN" "{$PP,\"message\":\"e2e: move the submodule\"}"
+bash "$RUNNER"
+req "r-20261219T130007Z-sm07" push "$TOKEN" "{$PP}"
+bash "$RUNNER"
+RES="$RUNTIME/results/r-20261219T130007Z-sm07.json"
+check 'jq -e ".ok == true and .data.submodulesPushed == \"Libs/Sub\"" "$RES" >/dev/null' "push sends the submodule's commit first"
+check '[ "$(git --git-dir="$ROOT/sub.git" rev-parse main)" = "$(git -C Libs/Sub rev-parse HEAD)" ]' "…so its remote has the commit the link names"
+check '[ "$(git --git-dir="$ROOT/remote.git" ls-tree "$(git rev-parse --abbrev-ref HEAD)" Libs/Sub | cut -d" " -f3 | cut -f1)" = "$(git -C Libs/Sub rev-parse HEAD)" ]' "…and the vault's remote has the link"
+
+git -C Libs/Sub checkout -q --detach HEAD~1
+req "r-20261219T130008Z-sm08" status "$TOKEN"
+bash "$RUNNER"
+check 'jq -r ".data.submoduleStatus" "$RUNTIME/results/r-20261219T130008Z-sm08.json" | grep -q "^+[0-9a-f]* Libs/Sub"' "a submodule at another commit is reported as such"
+req "r-20261219T130009Z-sm09" submodule-update "$TOKEN" '{"path":"Libs/Sub"}'
+bash "$RUNNER"
+RES="$RUNTIME/results/r-20261219T130009Z-sm09.json"
+check 'jq -r ".data.submoduleStatus" "$RES" | grep -q "^ [0-9a-f]* Libs/Sub"' "submodule-update brings it to the recorded commit"
+check '[ "$(git -C Libs/Sub symbolic-ref --short HEAD 2>/dev/null)" = "main" ]' "…and back on its branch, the remote's tip"
+req "r-20261219T130010Z-sm10" submodule-update "$TOKEN" '{"path":"Notes"}'
+bash "$RUNNER"
+check 'jq -e ".ok == false and .error.code == \"BAD_REQUEST\"" "$RUNTIME/results/r-20261219T130010Z-sm10.json" >/dev/null' "a folder that is no submodule is refused"
+req "r-20261219T130011Z-sm11" submodule-add "$TOKEN" '{"url":"ext::sh -c id","path":"Libs/Bad"}'
+bash "$RUNNER"
+check 'jq -e ".ok == false and .error.code == \"BAD_REQUEST\"" "$RUNTIME/results/r-20261219T130011Z-sm11.json" >/dev/null' "submodule-add takes https, ssh and file addresses only"
+req "r-20261219T130012Z-sm12" submodule-add "$TOKEN" "{\"url\":\"file://$ROOT/sub.git\",\"path\":\"../outside\"}"
+bash "$RUNNER"
+check 'jq -e ".ok == false and .error.code == \"BAD_REQUEST\"" "$RUNTIME/results/r-20261219T130012Z-sm12.json" >/dev/null' "…and a folder inside the repository only"
+echo "three" > "Libs/Sub/Sub three.md"
+req "r-20261219T130013Z-sm13" sync "$TOKEN" "{$PP,\"message\":\"e2e: sync with a submodule\"}"
+bash "$RUNNER"
+RES="$RUNTIME/results/r-20261219T130013Z-sm13.json"
+check 'jq -e ".ok == true and (.data.steps | contains(\"submodules-committed\")) and .data.pushed == \"true\"" "$RES" >/dev/null' "sync commits a note edited inside a submodule"
+check '[ "$(git -C Libs/Sub log -1 --format=%s)" = "e2e: sync with a submodule" ]' "…into the submodule, with the sync's message"
+check '[ "$(git --git-dir="$ROOT/sub.git" rev-parse main)" = "$(git -C Libs/Sub rev-parse HEAD)" ]' "…pushes the submodule"
+check '[ "$(git ls-tree HEAD Libs/Sub | cut -d" " -f3 | cut -f1)" = "$(git -C Libs/Sub rev-parse HEAD)" ] && [ -z "$(git status --porcelain -- Libs)" ]' "…and commits its new link in the vault, leaving nothing behind"
+git config --global --unset protocol.file.allow
+
+# An outer repository nobody paired (the test's own temp root): the vault is
+# kept out of it on the next run, as a desktop does.
+git init -q -b main "$ROOT"
+req "r-20261219T130014Z-sm14" status "$TOKEN"
+bash "$RUNNER"
+check 'grep -qxF "/vault/" "$ROOT/.git/info/exclude"' "a vault inside an outer repository nobody paired is excluded from it"
+check '[ -z "$(git -C "$ROOT" status --porcelain -- vault)" ]' "…so the outer does not offer it"
+rm -rf "$ROOT/.git"
 
 echo
 echo "RESULT: $PASS passed, $FAIL failed"

@@ -3,19 +3,7 @@ import { __findByClass, __fire, __mockDoc, __resetObsidianMock, __textOf } from 
 import { HistoryView, type HistoryViewActions } from "../src/ui/HistoryView";
 import type { RepoLogEntry, RepoLogFile } from "../src/git/historyParsers";
 
-/**
- * The "moved from" hint on a rename row in the repository history.
- *
- * It printed `origPath` in full. In a vault whose renames move files between
- * deep directories that is a hundred characters in a row that has to stay one
- * line tall, and the CSS could not save it: `text-overflow: ellipsis` does
- * nothing on a box that is allowed to wrap, so the path wrapped over six lines
- * and pushed everything below it down the panel.
- *
- * The status panel already had the answer — `displayName`, one line, ellipsis —
- * and the two panels had simply drifted. This asserts they agree, and that the
- * full path is still reachable rather than thrown away.
- */
+/** Keep the original path accessible when a rename hint is shortened. */
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 type Any = any;
@@ -52,6 +40,16 @@ function actions(over: Partial<HistoryViewActions> = {}): HistoryViewActions {
     progressDetail: () => "",
     treeView: () => false,
     toggleTree: () => undefined,
+    graph: {
+      on: () => false,
+      allBranches: () => false,
+      remotes: () => false,
+      toggle: () => undefined,
+      toggleAllBranches: () => undefined,
+      toggleRemotes: () => undefined,
+      merge: () => null,
+      openBranches: () => undefined,
+    },
     openStatusPanel: () => undefined,
     openOutput: () => undefined,
     rowsPerGroup: () => 30,
@@ -84,7 +82,7 @@ describe("history panel, the rename hint", () => {
     expect(hint.hasClass("ngb-reveal-target")).toBe(true);
 
     __fire(hint, "click");
-    // Three lines now — where it was, an arrow, where it is now — so the
+    // Three lines now, where it was, an arrow, where it is now, so the
     // whole path is in the subtree rather than in one text node.
     expect(__textOf(__findByClass(__mockDoc.body, "ngb-reveal-pop"))).toContain(OLD_PATH);
   });

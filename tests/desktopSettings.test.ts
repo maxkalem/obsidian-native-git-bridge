@@ -42,7 +42,7 @@ describe("the settings tab on a desktop", () => {
   const pageOf = (name: string): Item => pages.find((p) => p.name === name)!;
 
   it("opens with what was found and the master switch, then the pages in obsidian-git's order", () => {
-    expect(defs.slice(0, 2).map((d) => d.name)).toEqual(["This computer", "Enable on this computer"]);
+    expect(defs.slice(0, 2).map((d) => d.name)).toEqual(["This computer", "Enable on this device"]);
     expect(pages.map((p) => p.name)).toEqual([
       "Automatic",
       "Commit",
@@ -71,7 +71,13 @@ describe("the settings tab on a desktop", () => {
       "{{date}} format",
       "Recently typed messages to remember",
     ]);
-    expect(rows(pageOf("Sync").items)).toEqual(["Allow pull", "Allow commit", "Allow push"]);
+    expect(rows(pageOf("Sync").items)).toEqual([
+      "Allow pull",
+      "Allow commit",
+      "Allow push",
+      "Ask before committing a file larger than (MB, 0 = never)",
+      "Ask before committing more than (MB in all, 0 = never)",
+    ]);
     expect(rows(pageOf("Repository rules").items)).toEqual([
       "Protected paths",
       "Sparse checkout exclusions",
@@ -85,6 +91,7 @@ describe("the settings tab on a desktop", () => {
       "Git signs in the file explorer",
       "Auto-refresh status (seconds)",
       "Wrap long lines",
+      "Side-by-side diff",
       "Show invisible characters in diffs",
       "Compare changed lines by",
       "Keep line selection when opening another file",

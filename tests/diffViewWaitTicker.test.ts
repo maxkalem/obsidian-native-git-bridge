@@ -60,6 +60,7 @@ function actions(over: Partial<DiffViewActions> = {}): DiffViewActions {
     loadDiff: () => Promise.resolve(result()),
     confirmLargerDiff: () => Promise.resolve(null),
     wrapLines: () => false,
+    sideBySide: () => false,
     showInvisibles: () => false,
     inlineUnit: () => "word",
     keepLineSelection: () => false,

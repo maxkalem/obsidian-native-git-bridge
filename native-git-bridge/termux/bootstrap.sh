@@ -1,40 +1,23 @@
 #!/data/data/com.termux/files/usr/bin/bash
-# Native Git Bridge - one-line Termux bootstrap.
-#
-# Online (the usual way; the plugin and the companion app pin it to their own
-# version so the runner always matches them):
-#   curl -fsSL https://github.com/maxkalem/obsidian-native-git-bridge/releases/download/<version>/bootstrap.sh | bash -s -- "/storage/emulated/0/<YourVault>"
-#
-# Offline, from the copy that ships inside the plugin folder in your vault —
-# no network, no GitHub, nothing to download:
-#   bash "/storage/emulated/0/<YourVault>/.obsidian/plugins/native-git-bridge/termux/bootstrap.sh" "/storage/emulated/0/<YourVault>"
-#
-# Release assets are used on purpose for the online path: the `main` branch is
-# the development state and may be mid-change, while a release is a tested,
-# immutable set.
+# Native Git Bridge Termux bootstrap. Use one release for all three scripts.
+# Online:
+# curl -fsSL https://github.com/maxkalem/obsidian-native-git-bridge/releases/download/<version>/bootstrap.sh | bash -s -- "/storage/emulated/0/<YourVault>"
+# Offline:
+# bash "/storage/emulated/0/<YourVault>/.obsidian/plugins/native-git-bridge/termux/bootstrap.sh" "/storage/emulated/0/<YourVault>"
 set -eu
 
 REPO="https://github.com/maxkalem/obsidian-native-git-bridge"
 
 # The directory this script was started from, when it was started from a FILE.
 # Piped into bash (`curl … | bash`) there is no such directory, and BASH_SOURCE
-# is either unset or "bash" — that is the signal to fall back to the network.
+# is either unset or "bash": that is the signal to fall back to the network.
 SELF_DIR=""
 if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ]; then
   SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 fi
 
-# Where to take install.sh and the runner from. Priority:
-#  1. NGB_BASE_URL   — explicit override. A https:// URL, a file:// URL, or a
-#     plain directory path: on a device the natural value is the plugin's own
-#     termux folder inside the vault,
-#     e.g. /storage/emulated/0/<Vault>/.obsidian/plugins/native-git-bridge/termux
-#  2. the directory this script itself lives in, when it holds the other two
-#     files — running the copy in your vault therefore needs no arguments and
-#     no network at all;
-#  3. the release this script came from (NGB_VERSION, set by the caller or by
-#     the plugin), so all three files come from ONE release;
-#  4. the newest release.
+# Prefer NGB_BASE_URL (HTTPS, file URL or directory), then local siblings, then
+# NGB_VERSION. Use the latest release only as a fallback.
 if [ -n "${NGB_BASE_URL:-}" ]; then
   BASE="$NGB_BASE_URL"
 elif [ -n "$SELF_DIR" ] && [ -f "$SELF_DIR/install.sh" ] && [ -f "$SELF_DIR/native-git-bridge-runner.sh" ]; then
@@ -56,13 +39,8 @@ esac
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
-# Download one file with a SHORT progress bar: 20 cells, prefixed with the
-# file's name and size. curl's own --progress-bar was tried and dropped — it
-# is as wide as the terminal, and the two downloads stacked read as one wall
-# of # with nothing saying what was downloaded or why twice. Progress at all, rather than silence, stays for the original
-# reason: on a slow connection a silent download reads as a hang, and this
-# script is always watched by a person. Without a Content-Length the bar is
-# skipped and the download narrates start and end only.
+# Keep the bar narrow for phone screens. Without Content-Length, report only the
+# start and end of the download.
 fetch_one() { # $1 file name
   if [ -n "$BASE_DIR" ]; then
     cp "$BASE_DIR/$1" "$TMP/$1"
@@ -126,7 +104,7 @@ if ! fetch_one native-git-bridge-runner.sh || ! fetch_one install.sh; then
 fi
 
 # Sanity check: a 404 page, a truncated download or the wrong file must not be
-# executed. Applies to the local path too — a half-copied file looks the same.
+# executed. Applies to the local path too: a half-copied file looks the same.
 if ! head -n 1 "$TMP/install.sh" | grep -q '^#!'; then
   echo "ERROR: the installer does not look like a script (wrong path or URL?)." >&2
   exit 1

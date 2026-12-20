@@ -1,9 +1,9 @@
 {
   "id": "native-git-bridge",
   "name": "Native Git Bridge",
-  "version": "0.6.7",
+  "version": "0.7.0",
   "minAppVersion": "1.13.4",
-  "description": "Android only. Run Git on your vault through the real Git binary in Termux, with sparse-checkout safety. No background services, no servers, no open ports.",
+  "description": "Use native Git for vaults on Android with Termux and on Windows, macOS and Linux with local Git. Supports sparse checkout and submodules.",
   "author": "maxkalem",
   "isDesktopOnly": false
 }

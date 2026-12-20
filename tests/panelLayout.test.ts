@@ -45,7 +45,7 @@ function statusActions(): StatusViewActions {
   const noop = () => undefined;
   return {
     refresh: noop, sync: noop, pull: noop, push: noop, fetch: noop, commit: noop,
-    stageAll: noop, unstageAll: noop, openLog: noop, toggleTree: noop, openHistory: noop,
+    stageAll: noop, unstageAll: noop, openLog: noop, toggleTree: noop, openHistory: noop, openBranches: noop,
     finishInProgressOp: noop, abortInProgressOp: noop, cancel: noop, openFile: noop,
     openDiff: noop, openConflict: noop, stage: noop, unstage: noop, discard: noop,
     folderAction: noop, groupAction: noop, groupMenu: noop, fileMenu: noop,
@@ -78,6 +78,16 @@ function historyActions(over: Partial<HistoryViewActions> = {}): HistoryViewActi
     progressDetail: () => "",
     treeView: () => false,
     toggleTree: () => undefined,
+    graph: {
+      on: () => false,
+      allBranches: () => false,
+      remotes: () => false,
+      toggle: () => undefined,
+      toggleAllBranches: () => undefined,
+      toggleRemotes: () => undefined,
+      merge: () => null,
+      openBranches: () => undefined,
+    },
     openStatusPanel: () => undefined,
     openOutput: () => undefined,
     rowsPerGroup: () => 30,

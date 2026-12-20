@@ -17,7 +17,7 @@ import { redact, type LogEntry } from "./OperationLog";
  */
 
 export interface LogBundleParts {
-  /** Plugin version, runner version, platform, profile — the diagnostics header. */
+  /** Plugin version, runner version, platform, profile: the diagnostics header. */
   facts: Record<string, string>;
   entries: readonly LogEntry[];
   /** `runtime/runner.log` as read from the vault, or null when it is not there. */
@@ -53,7 +53,7 @@ function tail(s: string, bytes: number): { text: string; trimmed: boolean } {
 
 export function buildLogBundle(parts: LogBundleParts): string {
   const out: string[] = [];
-  out.push("Native Git Bridge — operation log bundle");
+  out.push("Native Git Bridge: operation log bundle");
   out.push(`Collected: ${parts.now}`);
   out.push("");
   out.push("## Environment");
@@ -75,7 +75,7 @@ export function buildLogBundle(parts: LogBundleParts): string {
   out.push("");
   out.push("## Termux runner log (runtime/runner.log)");
   if (parts.runnerLog === null) {
-    out.push("(not present — the runner has not written one to this vault yet)");
+    out.push("(not present: the runner has not written one to this vault yet)");
   } else {
     const t = tail(parts.runnerLog, RUNNER_LOG_TAIL_BYTES);
     if (t.trimmed) out.push(`(trimmed to the last ${RUNNER_LOG_TAIL_BYTES} bytes)`);
@@ -88,11 +88,11 @@ export function buildLogBundle(parts: LogBundleParts): string {
   const streams = parts.progress ?? [];
   out.push(`## Progress streams (${streams.length}, newest first)`);
   if (streams.length === 0) {
-    out.push("(none — no recent operation streamed one, or the runner predates them)");
+    out.push("(none: no recent operation streamed one, or the runner predates them)");
   } else {
     for (const s of streams) {
       out.push("");
-      out.push(`### ${s.id}${s.action !== undefined && s.action !== "" ? ` — ${s.action}` : ""}`);
+      out.push(`### ${s.id}${s.action !== undefined && s.action !== "" ? ` - ${s.action}` : ""}`);
       out.push(s.text === "" ? "(empty)" : s.text);
     }
   }

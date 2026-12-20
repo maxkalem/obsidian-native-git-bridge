@@ -5,17 +5,8 @@ import { renderFileBadge } from "../src/ui/modals";
 import { __fakeEl } from "./mocks/obsidian";
 
 /**
- * A conflict looks the same wherever it is stated.
- *
- * Three surfaces name conflicted files — the status panel, the changed-files
- * window and the "sync stopped" window — and they had drifted into three
- * alphabets: the panel's rows carried a warning glyph, the panel's GROUP header
- * carried a class the stylesheet has no rule for (so it read as an ordinary
- * header above rows that were all marked), and the two windows wrote a bare `!`
- * or `U` flush against the path, where it read as the path's first character.
- *
- * The glyph is the vocabulary; the letters are git's, and they belong in a chip
- * of their own.
+ * Use the same conflict chip on all three surfaces. Keep Git's status letters
+ * separate from the path.
  */
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -27,7 +18,7 @@ function statusActions(): StatusViewActions {
   const noop = () => undefined;
   return {
     refresh: noop, sync: noop, pull: noop, push: noop, fetch: noop, commit: noop,
-    stageAll: noop, unstageAll: noop, openLog: noop, toggleTree: noop, openHistory: noop,
+    stageAll: noop, unstageAll: noop, openLog: noop, toggleTree: noop, openHistory: noop, openBranches: noop,
     finishInProgressOp: noop, abortInProgressOp: noop, cancel: noop, openFile: noop,
     openDiff: noop, openConflict: noop, stage: noop, unstage: noop, discard: noop,
     folderAction: noop, groupAction: noop, groupMenu: noop, fileMenu: noop,

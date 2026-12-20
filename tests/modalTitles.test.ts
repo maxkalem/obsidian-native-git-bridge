@@ -4,16 +4,8 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 
 /**
- * A modal title is one line on a phone, and Obsidian truncates what does not
- * fit: "Native Git: Limit history on this devi." states less than a short
- * title would. The self-check headline learned this in 0.6.4 and got a 30-char
- * cap with a test; this is the same rule for every other modal, at 40 because
- * a modal title renders slightly smaller than the self-check's.
- *
- * Static strings only: a template's placeholders are measured as their static
- * text, so a `${...}` that expands long can still overflow — keep placeholders
- * short (a size, a count, never a path). Menu-entry titles are exempt: Menu
- * items wrap and are not modals (gitMenu.ts is skipped).
+ * Check modal titles against the single-line mobile layout. Menu entries can
+ * wrap.
  */
 
 const MAX = 40;

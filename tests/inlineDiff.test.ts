@@ -153,7 +153,7 @@ describe("inlineDiff, character unit", () => {
     const { before, after } = inlineDiff("a 😀 b", "a 😀 c", "char");
     expect(joined(before)).toBe("a 😀 b");
     expect(joined(after)).toBe("a 😀 c");
-    // A correct run may well CONTAIN surrogates — an emoji is a pair of them.
+    // A correct run may well CONTAIN surrogates: an emoji is a pair of them.
     // What must never appear is half a pair on its own.
     const lone = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
     for (const r of [...before, ...after]) expect(r.text).not.toMatch(lone);

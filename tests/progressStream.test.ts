@@ -7,18 +7,8 @@ import {
 import { streamAction } from "../src/main";
 
 /**
- * The plugin knew how long it had been waiting and nothing else.
- *
- * `run_git` sent git's stderr to a `mktemp` file and read it after git exited,
- * so through the fifteen minutes an object repair takes — the operation the user
- * on this device has actually been waiting on — the panel could only count
- * seconds. Three percent in and completely wedged looked the same, and when the
- * repair hit its old 90 s budget the report was a timeout with no indication of
- * how far it had got.
- *
- * The runner now appends stderr to `runtime/progress/<id>.txt` while it works.
- * These are the rules for reading it: what a terminal would have shown, with
- * credentials out, short enough to sit on one line of a phone-width panel.
+ * Keep the latest progress message readable on a phone while Git is still
+ * running.
  */
 
 /** What git really writes: chunk, carriage return, next chunk over the top. */
@@ -127,7 +117,7 @@ describe("streamAction", () => {
   });
 
   it("refuses anything that is not an action name", () => {
-    // A stream trimmed from the front — the bundle does exactly that — can begin
+    // A stream trimmed from the front, the bundle does exactly that, can begin
     // mid-word or mid-sentence, and guessing from it would put "Receiving" or
     // "(1204/1943)" where an action belongs.
     expect(streamAction("… (2048 earlier bytes omitted)")).toBeNull();

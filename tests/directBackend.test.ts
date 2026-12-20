@@ -15,10 +15,13 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import { RUNNER_SHIPPED_VERSION } from "../src/constants";
+import { parseRepoLog } from "../src/git/historyParsers";
+import { parseBranchList } from "../src/git/branches";
 import {
   DIRECT_ACTIONS,
   excludeFromOuterRepo,
   excludeRuntimeDir,
+  explainPromisorFailure,
   lockingGitCommand,
   patchPaths,
   runDirect,
@@ -223,12 +226,51 @@ describe("fetch", () => {
     const res = await runDirect(req("fetch"), d);
     expect(calls[0]).toEqual([
       "-c", "core.quotePath=false", "-c", "core.pager=cat",
+      "-c", "fetch.unpackLimit=1",
       "-c", "core.askPass=",
       "-c", "credential.helper=", "-c", "credential.helper=osxkeychain",
-      "fetch", "--prune",
+      "fetch", "--progress", "--prune",
     ]);
     expect(res.error?.code).toBe("GIT_FAILED");
     expect(res.error?.stderr).not.toContain("ghp_abcdefgh12345678");
+  });
+
+  it("limits a transfer by silence, writes its progress where the panel reads it, and leaves other commands alone", async () => {
+    const seen: { args: string[]; idle?: number; total?: number }[] = [];
+    const written = new Map<string, string>();
+    let clock = Date.parse("2026-12-16T10:00:00Z");
+    const d = deps({
+      repoDir: "/repo",
+      runtimeDir: "/vault/.obsidian/plugins/native-git-bridge/runtime",
+      now: () => new Date(clock),
+      writeText: async (p, content) => {
+        written.set(p, content);
+        return true;
+      },
+      exec: async (_f, args, opts = {}) => {
+        seen.push({ args: [...args], idle: opts.idleTimeoutMs, total: opts.timeoutMs });
+        if (args.includes("fetch")) {
+          opts.onStderr?.("From https://ghp_abcdefgh12345678@github.com/u/r\nReceiving objects:  10%\rReceiving objects:  55%");
+          // The first write finishes before the next piece arrives, as on a real transfer.
+          await new Promise((r) => setTimeout(r, 0));
+          clock += 2000;
+          // As git sends it: each step ends with the carriage return.
+          opts.onStderr?.("\rReceiving objects:  90%\r");
+          return { code: 0, stdout: "", stderr: "Receiving objects:  10%\rReceiving objects: 100%\n" };
+        }
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    });
+    await runDirect(req("fetch"), d);
+    const fetch = seen.find((c) => c.args.includes("fetch"))!;
+    expect(fetch.idle).toBe(60_000);
+    expect(fetch.total).toBe(3_600_000);
+    const file = "/vault/.obsidian/plugins/native-git-bridge/runtime/progress/r-20261208T101500Z-test01.txt";
+    expect(written.get(file)).toContain("Receiving objects:  90%");
+    expect(written.get(file)).not.toContain("10%");
+    expect(written.get(file)).not.toContain("ghp_abcdefgh12345678");
+    // Every other command of the same request keeps a plain limit or none.
+    for (const c of seen) if (!c.args.includes("fetch")) expect(c.idle).toBeUndefined();
   });
 });
 
@@ -427,6 +469,45 @@ describe.skipIf(!haveGit)("pull, commit, push and sync against a real remote", {
     expect(res.data).toMatchObject({ committed: "false", pushed: "false" });
   });
 
+  it("a commit over the size limits is held back, with the files left staged", async () => {
+    const before = localHead();
+    writeFileSync(join(here, "bulk.bin"), Buffer.alloc(3000, 7));
+    writeFileSync(join(here, "small.md"), "tiny\n");
+    // One byte over the limit for a single file.
+    const held = await runDirect(req("commit", { protectedPaths, message: "bulk", largeFileBytes: 2999 }), d());
+    expect(held.ok).toBe(false);
+    expect(held.error?.code).toBe("LARGE_COMMIT");
+    expect(held.data).toMatchObject({
+      largestPath: "bulk.bin",
+      largestBytes: "3000",
+      stagedBytes: "3005",
+      stagedFiles: "2",
+    });
+    expect(localHead()).toBe(before);
+    expect(run(here, "diff", "--cached", "--name-only").trim().split("\n").sort()).toEqual(["bulk.bin", "small.md"]);
+    // The limit on the total alone stops a sync the same way, before anything is sent.
+    const sync = await runDirect(req("sync", { protectedPaths, message: "bulk", largeTotalBytes: 3004 }), d());
+    expect(sync.error?.code).toBe("LARGE_COMMIT");
+    expect(localHead()).toBe(before);
+    expect(remoteHead()).toBe(before);
+  });
+
+  it("a commit exactly at the limits goes through, and so does a larger one the user agreed to", async () => {
+    const atLimit = await runDirect(
+      req("commit", { protectedPaths, message: "bulk", largeFileBytes: 3000, largeTotalBytes: 3005 }),
+      d()
+    );
+    expect(atLimit.data).toMatchObject({ committed: "true" });
+    writeFileSync(join(here, "bulk.bin"), Buffer.alloc(5000, 9));
+    const agreed = await runDirect(
+      req("sync", { protectedPaths, message: "bulk again", largeFileBytes: 10, allowLarge: true }),
+      d()
+    );
+    expect(agreed.ok).toBe(true);
+    expect(agreed.data).toMatchObject({ committed: "true", pushed: "true" });
+    expect(remoteHead()).toBe(localHead());
+  });
+
   it("sync commits first when the merge would otherwise be refused over a local edit", async () => {
     run(other, "pull", "-q");
     writeFileSync(join(other, "note.md"), "one\ntwo\nthree\nother\n");
@@ -592,6 +673,69 @@ describe.skipIf(!haveGit)("staging, history, diffs and conflicts against a real 
     res = await run("stage-all");
     expect(statusOf(res.data).staged.map((e) => e.path).sort()).toEqual(["Notes/a.md", "Notes/new.md"]);
     await run("unstage-all");
+  });
+
+  it("stages past a protected path that an ignore rule also covers", async () => {
+    const dir = join(root, "ignored-protected");
+    mkdirSync(join(dir, "Notes", "Private"), { recursive: true });
+    mkdirSync(join(dir, "Secret"), { recursive: true });
+    const gi = (...args: string[]): string =>
+      execFileSync("git", ["-c", "user.name=T", "-c", "user.email=t@example.com", ...args], { cwd: dir, encoding: "utf8" });
+    gi("init", "-q", "-b", "main");
+    gi("config", "core.autocrlf", "false");
+    writeFileSync(join(dir, "Notes", "a.md"), "one\n");
+    writeFileSync(join(dir, "Notes", "Private", "tracked.md"), "kept\n");
+    gi("add", ".");
+    gi("commit", "-q", "-m", "first");
+    // Both protected paths are ignored as well: one holds a tracked file, the
+    // other only untracked ones.
+    writeFileSync(join(dir, ".gitignore"), "Notes/Private/\n");
+    writeFileSync(join(dir, ".git", "info", "exclude"), "Secret/\n");
+    writeFileSync(join(dir, "Notes", "Private", "tracked.md"), "changed\n");
+    writeFileSync(join(dir, "Notes", "Private", "new.md"), "new\n");
+    writeFileSync(join(dir, "Secret", "s.md"), "s\n");
+    writeFileSync(join(dir, "Notes", "a.md"), "one\ntwo\n");
+    // A name git would read as a pattern if the list were not taken literally.
+    writeFileSync(join(dir, "Notes", "[x]odd.md"), "odd\n");
+    const prot = ["Notes/Private", "Secret"];
+    const at = (action: string, args: Record<string, unknown> = {}) =>
+      runDirect(req(action, { protectedPaths: prot, ...args }), deps({ exec: realExec, repoDir: dir }));
+    const staged = (): string[] => gi("diff", "--cached", "--name-only", "-z").split("\0").filter(Boolean).sort();
+
+    // git itself refuses this add, which is what stopped the sync.
+    expect(() => gi("add", "-A", "--", ".", ":(exclude)Notes/Private", ":(exclude)Secret")).toThrow();
+    gi("reset", "-q");
+
+    expect((await at("stage-file", { path: "Notes" })).error).toBeNull();
+    expect(staged()).toEqual(["Notes/[x]odd.md", "Notes/a.md"]);
+    gi("reset", "-q");
+
+    // A changed tracked file under a protected path is the safety gate's to
+    // refuse, so the whole-repository add is tried with that file as committed.
+    expect((await at("stage-all")).error?.code).toBe("SAFETY_BLOCKED");
+    writeFileSync(join(dir, "Notes", "Private", "tracked.md"), "kept\n");
+    expect((await at("stage-all")).error).toBeNull();
+    expect(staged()).toEqual([".gitignore", "Notes/[x]odd.md", "Notes/a.md"]);
+  });
+
+  it("diffs a staged file in a repository that has no commit yet", async () => {
+    const fresh = join(root, "fresh");
+    mkdirSync(fresh, { recursive: true });
+    execFileSync("git", ["init", "-q", "-b", "main"], { cwd: fresh });
+    execFileSync("git", ["config", "core.autocrlf", "false"], { cwd: fresh });
+    writeFileSync(join(fresh, "new.md"), "first line\n");
+    execFileSync("git", ["add", "new.md"], { cwd: fresh });
+    const at = (args: Record<string, unknown>) =>
+      runDirect(req("diff-file", { protectedPaths: [], ...args }), deps({ exec: realExec, repoDir: fresh }));
+
+    let res = await at({ path: "new.md", from: "HEAD", to: "INDEX" });
+    expect(res.error).toBeNull();
+    expect(res.data).toMatchObject({ from: "HEAD", to: "INDEX" });
+    expect(res.data!["diff"]).toContain("+first line");
+
+    writeFileSync(join(fresh, "new.md"), "first line\nsecond line\n");
+    res = await at({ path: "new.md", from: "HEAD", to: "WORKTREE" });
+    expect(res.data!["diff"]).toContain("+second line");
   });
 
   it("stage-all stops at the gate when a protected path has a change", async () => {
@@ -981,6 +1125,17 @@ describe.skipIf(!haveGit)("ignore rules, stop-tracking and the sparse check agai
 
   afterAll(() => rmSync(root, { recursive: true, force: true }));
 
+  it("check-ignore names the paths a rule keeps out of a commit and no other", async () => {
+    const res = await run("check-ignore", {
+      paths: ["x/app.log", "build/out/very long name.bin", "notes/keep.md", "../outside.log", "/abs.log"],
+    });
+    expect(res.ok).toBe(true);
+    expect(res.data).toEqual({ ignoredPaths: "x/app.log\nbuild/out/very long name.bin" });
+    expect((await run("check-ignore", { paths: ["notes/keep.md"] })).data).toEqual({ ignoredPaths: "" });
+    expect((await run("check-ignore", { paths: [] })).data).toEqual({ ignoredPaths: "" });
+    expect((await run("check-ignore")).data).toEqual({ ignoredPaths: "" });
+  });
+
   it("adds a .gitignore rule once, on its own line, in the file's own line endings", async () => {
     writeFileSync(file("scratch.tmp"), "t\n");
     let res = await run("gitignore-add", { pattern: "*.tmp" });
@@ -1200,13 +1355,50 @@ describe.skipIf(!haveGit)("sparse exclusions against a real repository", { timeo
     expect(g("ls-files").split("\n")).not.toContain("Big/stray.md");
     expect(readFileSync(file("Big", "stray.md"), "utf8")).toBe("s\n");
 
+    // Committed and unchanged in the index: nothing to undo, nothing removed.
     res = await run("unstage-protected", { paths: ["Big/one.bin"], protectedPaths });
-    expect(res.error?.code).toBe("SAFETY_BLOCKED");
+    expect(res.data).toMatchObject({ restoredProtectedCount: "0", unstagedProtectedCount: "0" });
     expect(g("ls-files").split("\n")).toContain("Big/one.bin");
     expect((await run("unstage-protected", { paths: ["Notes/a.md"], protectedPaths })).error?.code).toBe("BAD_REQUEST");
     expect((await run("unstage-protected", { paths: ["Big/stray.md"] })).error?.code).toBe("BAD_REQUEST");
     expect((await run("unstage-protected", { paths: [], protectedPaths })).error?.code).toBe("BAD_REQUEST");
     rmSync(file("Big", "stray.md"));
+  });
+
+  it("puts back a committed protected file staged as deleted, without touching the disk", async () => {
+    const protectedPaths = ["Big"];
+    const onDisk = existsSync(file("Big", "one.bin"));
+    g("update-index", "--force-remove", "Big/one.bin");
+    expect(g("diff", "--cached", "--name-only", "--diff-filter=D", "--", "Big").trim()).toBe("Big/one.bin");
+    const res = await run("unstage-all", { protectedPaths });
+    expect(res.ok).toBe(true);
+    expect(res.data).toMatchObject({ restoredProtected: "Big/one.bin", restoredProtectedCount: "1", protectedUnstagedTotal: "1" });
+    expect(g("diff", "--cached", "--name-only", "--", "Big").trim()).toBe("");
+    expect(existsSync(file("Big", "one.bin"))).toBe(onDisk);
+
+    g("update-index", "--force-remove", "Big/one.bin");
+    const one = await run("unstage-file", { path: "Big/one.bin", protectedPaths });
+    expect(one.ok).toBe(true);
+    expect(one.data).toMatchObject({ restoredProtectedCount: "1" });
+    expect(g("ls-files").split("\n")).toContain("Big/one.bin");
+  });
+});
+
+describe("explainPromisorFailure", () => {
+  it("says the network is needed when git could not fetch from the promisor", () => {
+    const info = explainPromisorFailure({
+      code: "GIT_FAILED",
+      message: "Unstaging failed.",
+      stdout: "",
+      stderr: "fatal: unable to access 'https://x/': Could not connect to server\nfatal: could not fetch 59793 from promisor remote",
+    });
+    expect(info.code).toBe("GIT_FAILED");
+    expect(info.message).toMatch(/^This needs the network: .* \(Unstaging failed\.\)$/);
+  });
+
+  it("leaves every other failure as it was", () => {
+    const info = { code: "GIT_FAILED", message: "Reset failed.", stdout: "", stderr: "fatal: bad object" };
+    expect(explainPromisorFailure(info)).toBe(info);
   });
 });
 
@@ -2117,5 +2309,558 @@ describe("lockingGitCommand", () => {
     ]) {
       expect(lockingGitCommand(c)).toBeNull();
     }
+  });
+});
+
+describe.skipIf(!haveGit)("the extended log behind the branch graph", { timeout: 60_000 }, () => {
+  const root = mkdtempSync(join(tmpdir(), "ngb-direct-graph-"));
+  const repo = join(root, "repo");
+  const g = (...args: string[]): string =>
+    execFileSync("git", ["-c", "user.name=T", "-c", "user.email=t@example.com", "-c", "core.autocrlf=false", ...args], {
+      cwd: repo,
+      encoding: "utf8",
+    });
+  const run = (args: Record<string, unknown>) => runDirect(req("repo-log", args), deps({ exec: realExec, repoDir: repo }));
+  const subjects = (log: string): string[] => parseRepoLog(log, true).map((e) => e.subject);
+  let n = 0;
+  const commit = (subject: string): void => {
+    writeFileSync(join(repo, `f${(n += 1)}.md`), `${subject}\n`);
+    g("add", ".");
+    g("commit", "-q", "-m", subject);
+  };
+
+  mkdirSync(repo, { recursive: true });
+  g("init", "-q", "-b", "main");
+  commit("base");
+  g("checkout", "-q", "-b", "feature");
+  commit("on feature");
+  g("checkout", "-q", "main");
+  commit("on main");
+  g("merge", "-q", "--no-ff", "-m", "merge feature", "feature");
+  g("checkout", "-q", "-b", "side", "HEAD~1");
+  commit("on side");
+  g("update-ref", "refs/remotes/origin/elsewhere", "HEAD");
+  g("checkout", "-q", "main");
+  g("update-ref", "-d", "refs/heads/side");
+  g("branch", "local-only", "HEAD~1");
+  g("tag", "v1");
+
+  afterAll(() => rmSync(root, { recursive: true, force: true }));
+
+  it("answers as before when nothing more is asked for", async () => {
+    const res = await run({ limit: 10 });
+    expect(res.data!["extended"]).toBeUndefined();
+    expect(parseRepoLog(res.data!["log"]!)[0]).toMatchObject({ subject: "merge feature" });
+    expect(parseRepoLog(res.data!["log"]!)[0]!.parents).toBeUndefined();
+  });
+
+  it("carries parents and ref names for the current branch", async () => {
+    const res = await run({ limit: 10, extended: true });
+    expect(res.data).toMatchObject({ extended: "1", scope: "current", remotes: "false" });
+    const entries = parseRepoLog(res.data!["log"]!, true);
+    expect(entries.map((e) => e.subject).sort()).toEqual(["base", "merge feature", "on feature", "on main"]);
+    expect(entries[0]).toMatchObject({ subject: "merge feature" });
+    expect(entries[0]!.parents).toHaveLength(2);
+    expect(entries[0]!.refs).toBe("HEAD -> main, tag: v1");
+    expect(entries.find((e) => e.subject === "base")!.parents).toEqual([]);
+    // A merge commit has no file list of its own; the others keep theirs.
+    expect(entries.find((e) => e.subject === "on feature")!.files).toEqual([{ code: "A", path: "f2.md" }]);
+  });
+
+  it("follows the remote's branches only when asked, and every branch only when asked", async () => {
+    expect(subjects((await run({ limit: 10, extended: true, scope: "all" })).data!["log"]!)).not.toContain("on side");
+    const all = await run({ limit: 10, extended: true, scope: "all", remotes: true });
+    expect(all.data).toMatchObject({ scope: "all", remotes: "true" });
+    expect(subjects(all.data!["log"]!)).toContain("on side");
+    expect(all.data!["log"]).toContain("origin/elsewhere");
+    // No upstream is set, so the current branch with remotes is the current branch.
+    expect(subjects((await run({ limit: 10, extended: true, remotes: true })).data!["log"]!)).not.toContain("on side");
+    // A switch that is not one of the two words is the default, never an argument.
+    expect((await run({ limit: 10, extended: true, scope: "--all" })).data!["scope"]).toBe("current");
+  });
+
+  it("names both ends of a merge that stopped halfway and lists the commit being merged in", async () => {
+    expect((await run({ limit: 10, extended: true })).data).toMatchObject({ mergeHead: "", head: "" });
+    g("checkout", "-q", "-b", "theirs", "HEAD~1");
+    writeFileSync(join(repo, "f1.md"), "theirs\n");
+    g("commit", "-q", "-am", "theirs changes f1");
+    const theirs = g("rev-parse", "HEAD").trim();
+    g("checkout", "-q", "main");
+    writeFileSync(join(repo, "f1.md"), "mine\n");
+    g("commit", "-q", "-am", "mine changes f1");
+    const mine = g("rev-parse", "HEAD").trim();
+    g("update-ref", "-d", "refs/heads/theirs");
+    try {
+      g("merge", "-q", theirs);
+    } catch {
+      // The conflict is the point.
+    }
+    const res = await run({ limit: 10, extended: true });
+    expect(res.data).toMatchObject({ mergeHead: theirs, head: mine, mergeConflicts: "1" });
+    expect(subjects(res.data!["log"]!)).toContain("theirs changes f1");
+    g("merge", "--abort");
+    expect((await run({ limit: 10, extended: true })).data).toMatchObject({ mergeHead: "", head: "" });
+    g("reset", "-q", "--hard", "HEAD~1");
+  });
+
+  it("pages through the same order", async () => {
+    const whole = subjects((await run({ limit: 10, extended: true })).data!["log"]!);
+    const first = subjects((await run({ limit: 2, extended: true })).data!["log"]!);
+    const second = subjects((await run({ limit: 2, skip: 2, extended: true })).data!["log"]!);
+    expect([...first, ...second]).toEqual(whole);
+  });
+});
+
+describe.skipIf(!haveGit)("branches: list, create, switch, delete", { timeout: 60_000 }, () => {
+  const root = mkdtempSync(join(tmpdir(), "ngb-direct-branches-"));
+  const repo = join(root, "repo");
+  const g = (...args: string[]): string =>
+    execFileSync("git", ["-c", "user.name=T", "-c", "user.email=t@example.com", "-c", "core.autocrlf=false", ...args], {
+      cwd: repo,
+      encoding: "utf8",
+    });
+  const run = (action: string, args: Record<string, unknown> = {}) =>
+    runDirect(req(action, args), deps({ exec: realExec, repoDir: repo }));
+  const names = (data: Record<string, string> | undefined) => parseBranchList(data!["branchList"]!);
+
+  mkdirSync(repo, { recursive: true });
+  g("init", "-q", "-b", "main");
+  writeFileSync(join(repo, "a.md"), "one\n");
+  g("add", ".");
+  g("commit", "-q", "-m", "first");
+  g("update-ref", "refs/remotes/origin/main", "HEAD");
+  g("update-ref", "refs/remotes/origin/remote-only", "HEAD");
+  g("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main");
+  g("config", "remote.origin.url", "file:///nowhere/x.git");
+  g("config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*");
+
+  afterAll(() => rmSync(root, { recursive: true, force: true }));
+
+  it("lists local branches and the remote's branches that have no local one", async () => {
+    const res = await run("branch-list");
+    expect(res.data!["currentBranch"]).toBe("main");
+    const list = names(res.data);
+    expect(list.local.map((b) => [b.name, b.current])).toEqual([["main", true]]);
+    expect(list.remoteOnly.map((b) => b.ref)).toEqual(["origin/remote-only"]);
+  });
+
+  it("creates a branch and switches to it, with a fresh status in the same answer", async () => {
+    const res = await run("branch-create", { name: "feature/x", switch: true });
+    expect(res.ok).toBe(true);
+    expect(res.data!["currentBranch"]).toBe("feature/x");
+    expect(parseStatusPorcelainV2(res.data!["branchInfo"]!).branch).toBe("feature/x");
+    expect((await run("branch-create", { name: "feature/x" })).error?.code).toBe("BAD_REQUEST");
+    expect((await run("branch-create", { name: "-bad" })).error?.code).toBe("BAD_REQUEST");
+    expect((await run("branch-create", { name: "ok", from: "main; rm" })).error?.code).toBe("BAD_REQUEST");
+  });
+
+  it("switches to a local branch, and to a branch of the remote by creating one that follows it", async () => {
+    expect((await run("branch-switch", { name: "main" })).data!["currentBranch"]).toBe("main");
+    const res = await run("branch-switch", { name: "remote-only", track: "origin/remote-only" });
+    expect(res.data!["currentBranch"]).toBe("remote-only");
+    expect(names(res.data).local.find((b) => b.current)!.upstream).toBe("origin/remote-only");
+    expect((await run("branch-switch", { name: "nowhere" })).error?.code).toBe("BAD_REQUEST");
+    expect((await run("branch-switch", { name: "nowhere", track: "origin/none" })).error?.code).toBe("BAD_REQUEST");
+  });
+
+  it("keeps a local change that the other branch would overwrite, and says so", async () => {
+    await run("branch-switch", { name: "feature/x" });
+    writeFileSync(join(repo, "a.md"), "on feature\n");
+    g("commit", "-q", "-am", "feature edit");
+    await run("branch-switch", { name: "main" });
+    writeFileSync(join(repo, "a.md"), "uncommitted\n");
+    const res = await run("branch-switch", { name: "feature/x" });
+    expect(res.error?.code).toBe("GIT_FAILED");
+    expect(res.error?.message).toContain("commit or discard that change first");
+    expect(readFileSync(join(repo, "a.md"), "utf8")).toBe("uncommitted\n");
+    g("checkout", "-q", "--", "a.md");
+  });
+
+  it("deletes a merged branch, refuses the current one, and asks before losing commits", async () => {
+    expect((await run("branch-delete", { name: "main" })).error?.code).toBe("BAD_REQUEST");
+    const merged = await run("branch-delete", { name: "remote-only" });
+    expect(merged.ok).toBe(true);
+    expect(names(merged.data).local.map((b) => b.name)).toEqual(["main", "feature/x"]);
+    const refused = await run("branch-delete", { name: "feature/x" });
+    expect(refused.error?.code).toBe("BRANCH_NOT_MERGED");
+    const forced = await run("branch-delete", { name: "feature/x", force: true });
+    expect(names(forced.data).local.map((b) => b.name)).toEqual(["main"]);
+    expect((await run("branch-delete", { name: "feature/x" })).error?.code).toBe("BAD_REQUEST");
+  });
+
+  it("changes no branch while a merge is in progress", async () => {
+    g("checkout", "-q", "-b", "theirs");
+    writeFileSync(join(repo, "a.md"), "theirs\n");
+    g("commit", "-q", "-am", "theirs");
+    g("checkout", "-q", "main");
+    writeFileSync(join(repo, "a.md"), "mine\n");
+    g("commit", "-q", "-am", "mine");
+    try {
+      g("merge", "-q", "theirs");
+    } catch {
+      // The conflict is the point.
+    }
+    expect((await run("branch-switch", { name: "theirs" })).error?.code).toBe("CONFLICT");
+    expect((await run("branch-create", { name: "mid", switch: true })).error?.code).toBe("CONFLICT");
+    g("merge", "--abort");
+  });
+});
+
+describe.skipIf(!haveGit)("pull and sync on a branch that follows nothing yet", { timeout: 60_000 }, () => {
+  const root = mkdtempSync(join(tmpdir(), "ngb-direct-unpublished-"));
+  const remote = join(root, "remote.git");
+  const repo = join(root, "repo");
+  const other = join(root, "other");
+  const gitIn = (cwd: string, ...args: string[]): string =>
+    execFileSync("git", ["-c", "user.name=T", "-c", "user.email=t@example.com", "-c", "core.autocrlf=false", ...args], {
+      cwd,
+      encoding: "utf8",
+    });
+  const g = (...args: string[]): string => gitIn(repo, ...args);
+  const run = (action: BridgeRequest["action"], args: Record<string, unknown> = {}) =>
+    runDirect(req(action, { protectedPaths: [], ...args }), deps({ exec: realExec, repoDir: repo }));
+  const upstream = (): string => {
+    try {
+      return g("rev-parse", "--abbrev-ref", "@{upstream}").trim();
+    } catch {
+      return "";
+    }
+  };
+
+  mkdirSync(remote, { recursive: true });
+  gitIn(remote, "init", "-q", "--bare", "-b", "main");
+  mkdirSync(repo, { recursive: true });
+  g("init", "-q", "-b", "main");
+  g("config", "user.name", "T");
+  g("config", "user.email", "t@example.com");
+  // The backend runs git without this test's -c options.
+  g("config", "core.autocrlf", "false");
+  g("remote", "add", "origin", remote);
+  writeFileSync(join(repo, "a.md"), "one\n");
+  g("add", ".");
+  g("commit", "-q", "-m", "base");
+  g("push", "-q", "-u", "origin", "main");
+  gitIn(root, "clone", "-q", remote, other);
+
+  it("a pull on an unpublished branch succeeds and says there is nothing to pull", async () => {
+    g("checkout", "-q", "-b", "draft");
+    const res = await run("pull");
+    expect(res.ok).toBe(true);
+    expect(res.data!["unpublished"]).toBe("true");
+    expect(res.data!["pullOutput"]).toContain("not on the remote yet");
+    expect(upstream()).toBe("");
+  });
+
+  it("an automatic sync commits on the branch and leaves it on this device", async () => {
+    writeFileSync(join(repo, "draft.md"), "draft\n");
+    const res = await run("sync", { message: "auto", keepUnpublished: true });
+    expect(res.ok).toBe(true);
+    expect(res.data!["committed"]).toBe("true");
+    expect(res.data!["pushed"]).toBe("false");
+    expect(res.data!["unpublished"]).toBe("true");
+    expect(res.data!["steps"]).toContain("kept-local");
+    expect(upstream()).toBe("");
+    expect(gitIn(remote, "branch", "--list", "draft")).toBe("");
+    const push = await run("push", { keepUnpublished: true });
+    expect(push.ok).toBe(true);
+    expect(push.data!["unpublished"]).toBe("true");
+    expect(gitIn(remote, "branch", "--list", "draft")).toBe("");
+  });
+
+  it("a sync publishes the branch even with nothing new to commit", async () => {
+    const res = await run("sync", { message: "m" });
+    expect(res.ok).toBe(true);
+    expect(res.data!["pushed"]).toBe("true");
+    expect(upstream()).toBe("origin/draft");
+    expect(gitIn(remote, "branch", "--list", "draft")).toContain("draft");
+  });
+
+  it("a pull starts following a branch of the same name that someone else published", async () => {
+    gitIn(other, "checkout", "-q", "-b", "shared");
+    writeFileSync(join(other, "b.md"), "theirs\n");
+    gitIn(other, "add", ".");
+    gitIn(other, "commit", "-q", "-m", "theirs");
+    gitIn(other, "push", "-q", "-u", "origin", "shared");
+    g("checkout", "-q", "main");
+    g("checkout", "-q", "--no-track", "-b", "shared", "main");
+    expect(upstream()).toBe("");
+    const res = await run("pull");
+    expect(res.ok).toBe(true);
+    expect(res.data!["unpublished"]).toBeUndefined();
+    expect(upstream()).toBe("origin/shared");
+    expect(readFileSync(join(repo, "b.md"), "utf8")).toBe("theirs\n");
+  });
+
+  it("an automatic sync still publishes the first branch of an empty remote", async () => {
+    const emptyRemote = join(root, "empty.git");
+    const fresh = join(root, "fresh");
+    mkdirSync(emptyRemote, { recursive: true });
+    gitIn(emptyRemote, "init", "-q", "--bare", "-b", "main");
+    mkdirSync(fresh, { recursive: true });
+    gitIn(fresh, "init", "-q", "-b", "main");
+    gitIn(fresh, "config", "user.name", "T");
+    gitIn(fresh, "config", "user.email", "t@example.com");
+    gitIn(fresh, "remote", "add", "origin", emptyRemote);
+    writeFileSync(join(fresh, "a.md"), "one\n");
+    const res = await runDirect(
+      req("sync", { protectedPaths: [], message: "first", keepUnpublished: true }),
+      deps({ exec: realExec, repoDir: fresh })
+    );
+    expect(res.ok).toBe(true);
+    expect(res.data!["pushed"]).toBe("true");
+    expect(gitIn(emptyRemote, "branch", "--list", "main")).toContain("main");
+  });
+
+  it("a pull on a detached HEAD is left to git, as before", async () => {
+    g("checkout", "-q", "--detach");
+    const res = await run("pull");
+    expect(res.ok).toBe(false);
+    expect(res.error?.code).toBe("GIT_FAILED");
+    g("checkout", "-q", "main");
+  });
+});
+
+describe.skipIf(!haveGit)("merging a branch into the current one", { timeout: 60_000 }, () => {
+  const root = mkdtempSync(join(tmpdir(), "ngb-direct-merge-"));
+  const repo = join(root, "repo");
+  const g = (...args: string[]): string =>
+    execFileSync("git", ["-c", "user.name=T", "-c", "user.email=t@example.com", "-c", "core.autocrlf=false", ...args], {
+      cwd: repo,
+      encoding: "utf8",
+    });
+  const run = (args: Record<string, unknown>) =>
+    runDirect(req("branch-merge", { protectedPaths: [], ...args }), deps({ exec: realExec, repoDir: repo }));
+
+  mkdirSync(repo, { recursive: true });
+  g("init", "-q", "-b", "main");
+  g("config", "user.name", "T");
+  g("config", "user.email", "t@example.com");
+  g("config", "core.autocrlf", "false");
+  writeFileSync(join(repo, "a.md"), "one\n");
+  g("add", ".");
+  g("commit", "-q", "-m", "base");
+  g("checkout", "-q", "-b", "side");
+  writeFileSync(join(repo, "b.md"), "side\n");
+  g("add", ".");
+  g("commit", "-q", "-m", "on side");
+  g("checkout", "-q", "-b", "clash", "main");
+  writeFileSync(join(repo, "a.md"), "clash\n");
+  g("commit", "-q", "-am", "clash");
+  g("checkout", "-q", "main");
+
+  it("refuses the current branch, an unknown one and a name that is an option", async () => {
+    expect((await run({ name: "main" })).error?.code).toBe("BAD_REQUEST");
+    expect((await run({ name: "nowhere" })).error?.code).toBe("BAD_REQUEST");
+    expect((await run({ name: "--abort" })).error?.code).toBe("BAD_REQUEST");
+  });
+
+  it("merges a branch and answers with the status and the branch list", async () => {
+    const res = await run({ name: "side" });
+    expect(res.ok).toBe(true);
+    expect(readFileSync(join(repo, "b.md"), "utf8")).toBe("side\n");
+    expect(res.data!["currentBranch"]).toBe("main");
+    expect(parseBranchList(res.data!["branchList"]!).local.map((b) => b.name)).toContain("side");
+  });
+
+  it("keeps a local change the merge would overwrite, and says so", async () => {
+    writeFileSync(join(repo, "a.md"), "uncommitted\n");
+    const res = await run({ name: "clash" });
+    expect(res.error?.code).toBe("GIT_FAILED");
+    expect(res.error?.message).toContain("commit or discard that change first");
+    expect(readFileSync(join(repo, "a.md"), "utf8")).toBe("uncommitted\n");
+    g("checkout", "-q", "--", "a.md");
+  });
+
+  it("stops at a conflict, names the files and leaves the merge open", async () => {
+    writeFileSync(join(repo, "a.md"), "mine\n");
+    g("commit", "-q", "-am", "mine");
+    const res = await run({ name: "clash" });
+    expect(res.error?.code).toBe("CONFLICT");
+    expect(res.data!["conflicts"]).toContain("a.md");
+    expect(existsSync(join(repo, ".git", "MERGE_HEAD"))).toBe(true);
+    // Asked again mid-merge: refused, and the refusal still names the files.
+    const again = await run({ name: "side" });
+    expect(again.error?.code).toBe("CONFLICT");
+    expect(again.data!["conflicts"]).toContain("a.md");
+    g("merge", "--abort");
+  });
+});
+
+// A shallow boundary can hide the common ancestor when the local branch is far behind
+// upstream.
+describe.skipIf(!haveGit)("a shortened history that cut the branch off from its upstream", { timeout: 120_000 }, () => {
+  const root = mkdtempSync(join(tmpdir(), "ngb-direct-cut-"));
+  const remote = join(root, "remote.git");
+  const seed = join(root, "seed");
+  const here = join(root, "here");
+  const run = (cwd: string, ...args: string[]): string =>
+    execFileSync("git", ["-c", "user.name=T", "-c", "user.email=t@example.com", "-c", "core.autocrlf=false", ...args], {
+      cwd,
+      encoding: "utf8",
+    });
+  const fileUrl = (dir: string): string => "file:///" + dir.replace(/\\/g, "/").replace(/^\//, "");
+  const go = (action: string, args: Record<string, unknown> = {}) =>
+    runDirect(req(action, args), deps({ exec: realExec, repoDir: here, vaultDir: here }));
+
+  mkdirSync(remote);
+  run(remote, "init", "-q", "--bare", "-b", "main");
+  run(root, "clone", "-q", remote, "seed");
+  for (let i = 1; i <= 5; i++) {
+    writeFileSync(join(seed, `n${i}.md`), `${i}\n`);
+    run(seed, "add", ".");
+    run(seed, "commit", "-q", "-m", `c${i}`);
+  }
+  run(seed, "push", "-q", "-u", "origin", "main");
+  run(root, "clone", "-q", fileUrl(remote), "here");
+  run(here, "config", "user.name", "T");
+  run(here, "config", "user.email", "t@example.com");
+  for (let i = 6; i <= 160; i++) {
+    writeFileSync(join(seed, `n${i}.md`), `${i}\n`);
+    run(seed, "add", ".");
+    run(seed, "commit", "-q", "-m", `c${i}`);
+  }
+  run(seed, "push", "-q", "origin", "main");
+  run(here, "fetch", "-q", "--depth=3", "origin");
+
+  afterAll(() => rmSync(root, { recursive: true, force: true }));
+
+  it("the triage names the cut, and a full history or an intact one is not called cut", async () => {
+    expect(() => run(here, "merge-base", "HEAD", "origin/main")).toThrow();
+    const res = await go("repair-triage");
+    expect(res.ok).toBe(true);
+    expect(res.data!["historyCut"]).toBe("true");
+    expect(res.data!["shallow"]).toBe("true");
+  });
+
+  it("the deepen fetches older commits until the two meet, touches nothing local, and the pull then works", async () => {
+    const before = readFileSync(join(here, "n5.md"), "utf8");
+    const res = await go("repair-deepen");
+    expect(res.ok).toBe(true);
+    expect(res.data!["historyCut"]).toBe("false");
+    // 155 behind with a cut at 3: one round of 100 is not enough, two are.
+    expect(res.data!["deepenedBy"]).toBe("300");
+    expect(readFileSync(join(here, "n5.md"), "utf8")).toBe(before);
+    expect(run(here, "rev-list", "--count", "origin/main..HEAD").trim()).toBe("0");
+    expect((await go("repair-triage")).data!["historyCut"]).toBe("false");
+    const pull = await go("pull");
+    expect(pull.ok).toBe(true);
+    expect(run(here, "log", "-1", "--format=%s").trim()).toBe("c160");
+    // Nothing left to deepen: the action answers without fetching.
+    expect((await go("repair-deepen")).data).toMatchObject({ historyCut: "false", deepenedBy: "0" });
+  });
+});
+
+// Exercise the same submodule behavior as the Termux runner with real Git.
+describe.skipIf(!haveGit)("submodules", { timeout: 120_000 }, () => {
+  const root = mkdtempSync(join(tmpdir(), "ngb-direct-sub-"));
+  const remote = join(root, "remote.git");
+  const subRemote = join(root, "sub.git");
+  const here = join(root, "here");
+  const run = (cwd: string, ...args: string[]): string =>
+    execFileSync("git", ["-c", "user.name=T", "-c", "user.email=t@example.com", "-c", "core.autocrlf=false", ...args], {
+      cwd,
+      encoding: "utf8",
+    });
+  const fileUrl = (dir: string): string => "file:///" + dir.replace(/\\/g, "/").replace(/^\//, "");
+  const go = (action: string, args: Record<string, unknown> = {}) =>
+    runDirect(req(action, args), deps({ exec: realExec, repoDir: here, vaultDir: here }));
+  const saved = { ...process.env };
+
+  // An update of a submodule at a file:// address reads it only where the
+  // configuration allows; the user's own git config is not this test's.
+  process.env.GIT_CONFIG_COUNT = "1";
+  process.env.GIT_CONFIG_KEY_0 = "protocol.file.allow";
+  process.env.GIT_CONFIG_VALUE_0 = "always";
+  mkdirSync(remote);
+  run(remote, "init", "-q", "--bare", "-b", "main");
+  mkdirSync(subRemote);
+  run(subRemote, "init", "-q", "--bare", "-b", "main");
+  run(root, "clone", "-q", fileUrl(subRemote), "subseed");
+  writeFileSync(join(root, "subseed", "Sub note.md"), "inside\n");
+  run(join(root, "subseed"), "add", ".");
+  run(join(root, "subseed"), "commit", "-q", "-m", "sub 1");
+  run(join(root, "subseed"), "push", "-q", "origin", "main");
+  run(root, "clone", "-q", fileUrl(remote), "here");
+  run(here, "config", "user.name", "T");
+  run(here, "config", "user.email", "t@example.com");
+  writeFileSync(join(here, "a.md"), "a\n");
+  run(here, "add", ".");
+  run(here, "commit", "-q", "-m", "first");
+  run(here, "push", "-q", "-u", "origin", "HEAD:main");
+
+  afterAll(() => {
+    process.env = saved;
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it("adds one, reports it, and keeps it apart from a nested repository", async () => {
+    const res = await go("submodule-add", { url: fileUrl(subRemote), path: "Libs/Sub" });
+    expect(res.ok, JSON.stringify(res.error)).toBe(true);
+    expect(res.data!["submoduleAdded"]).toBe("Libs/Sub");
+    expect(res.data!["submoduleStatus"]).toMatch(/^ [0-9a-f]+ Libs\/Sub/);
+    expect(run(here, "ls-files", "-s", "--", "Libs/Sub")).toMatch(/^160000 /);
+    const staged = await go("stage-all", { protectedPaths: [] });
+    expect(staged.data!["nestedExcluded"] ?? "").toBe("");
+    expect((await go("commit", { protectedPaths: [], message: "add submodule" })).ok).toBe(true);
+    expect(run(here, "ls-tree", "HEAD", "Libs/Sub")).toMatch(/^160000 commit /);
+  });
+
+  it("commit takes a note edited inside with it, and push sends the submodule first", async () => {
+    writeFileSync(join(here, "Libs", "Sub", "two.md"), "two\n");
+    const res = await go("commit", { protectedPaths: [], message: "edit inside" });
+    expect(res.ok, JSON.stringify(res.error)).toBe(true);
+    expect(res.data!["submodulesCommitted"]).toBe("Libs/Sub");
+    const subHead = run(join(here, "Libs", "Sub"), "rev-parse", "HEAD").trim();
+    expect(run(join(here, "Libs", "Sub"), "log", "-1", "--format=%s").trim()).toBe("edit inside");
+    expect(run(here, "ls-tree", "HEAD", "Libs/Sub")).toContain(subHead);
+    const push = await go("push", { protectedPaths: [] });
+    expect(push.ok, JSON.stringify(push.error)).toBe(true);
+    expect(push.data!["submodulesPushed"]).toBe("Libs/Sub");
+    expect(run(subRemote, "rev-parse", "main").trim()).toBe(subHead);
+  });
+
+  it("submodule-commit commits inside one and stages its link", async () => {
+    writeFileSync(join(here, "Libs", "Sub", "three.md"), "three\n");
+    const res = await go("submodule-commit", { path: "Libs/Sub", message: "inside only" });
+    expect(res.ok, JSON.stringify(res.error)).toBe(true);
+    expect(res.data!["submoduleCommitted"]).toBe("true");
+    const head = run(join(here, "Libs", "Sub"), "rev-parse", "HEAD").trim();
+    expect(run(here, "ls-files", "-s", "--", "Libs/Sub")).toContain(head);
+    expect((await go("submodule-commit", { path: "a.md", message: "x" })).error?.code).toBe("BAD_REQUEST");
+  });
+
+  it("update brings a moved submodule back to the recorded commit, on its branch", async () => {
+    expect((await go("commit", { protectedPaths: [], message: "record" })).ok).toBe(true);
+    expect((await go("push", { protectedPaths: [] })).ok).toBe(true);
+    const sub = join(here, "Libs", "Sub");
+    run(sub, "checkout", "-q", "--detach", "HEAD~1");
+    expect((await go("status")).data!["submoduleStatus"]).toMatch(/^\+[0-9a-f]+ Libs\/Sub/);
+    const res = await go("submodule-update", { path: "Libs/Sub" });
+    expect(res.ok, JSON.stringify(res.error)).toBe(true);
+    expect(res.data!["submoduleStatus"]).toMatch(/^ [0-9a-f]+ Libs\/Sub/);
+    expect(run(sub, "symbolic-ref", "--short", "HEAD").trim()).toBe("main");
+  });
+
+  it("a clone downloads the submodules with the vault", async () => {
+    const other = join(root, "other");
+    mkdirSync(other);
+    const res = await runDirect(
+      req("clone-into-vault", { url: fileUrl(remote), branch: "main" }),
+      deps({
+        exec: realExec,
+        repoDir: "",
+        vaultDir: other,
+        runtimeInRepo: ".obsidian/plugins/native-git-bridge/runtime",
+        runtimeDir: join(other, ".obsidian", "plugins", "native-git-bridge", "runtime"),
+      })
+    );
+    expect(res.ok, JSON.stringify(res.error)).toBe(true);
+    expect(res.data!["submodulesReady"]).toBe("true");
+    expect(readFileSync(join(other, "Libs", "Sub", "Sub note.md"), "utf8")).toMatch(/^inside\r?\n$/);
+  });
+
+  it("refuses an address that is not https, ssh or file, and a folder outside", async () => {
+    expect((await go("submodule-add", { url: "ext::sh -c id", path: "Libs/Bad" })).error?.code).toBe("BAD_REQUEST");
+    expect((await go("submodule-add", { url: fileUrl(subRemote), path: "../out" })).error?.code).toBe("BAD_REQUEST");
   });
 });

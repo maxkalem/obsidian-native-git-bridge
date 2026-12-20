@@ -146,6 +146,10 @@ export interface RepoLogEntry {
   author: string;
   subject: string;
   files: RepoLogFile[];
+  /** Parent hashes; present only in an extended log (the branch graph). */
+  parents?: string[];
+  /** git's `%D` for the commit, as printed; present only in an extended log. */
+  refs?: string;
 }
 
 /**
@@ -154,14 +158,19 @@ export interface RepoLogEntry {
  * carrying the full changed-file list so a commit can expand without another
  * Termux round trip.
  */
-export function parseRepoLog(raw: string): RepoLogEntry[] {
+export function parseRepoLog(raw: string, extended = false): RepoLogEntry[] {
   const out: RepoLogEntry[] = [];
   for (const record of raw.split(RS)) {
     if (record.trim() === "") continue;
     const lines = record.split("\n");
     const header = lines[0] ?? "";
-    const [hash, date, author, ...subj] = header.split(FS);
+    const [hash, date, author, ...rest] = header.split(FS);
     if (!hash || !/^[0-9a-f]{7,40}$/i.test(hash)) continue;
+    // An extended record carries the parents and the ref names before the
+    // subject. The subject stays last in both, because it is the one field
+    // that may hold a separator of its own.
+    const graph = extended && rest.length >= 3 ? { parents: rest[0]!, refs: rest[1]! } : null;
+    const subj = graph ? rest.slice(2) : rest;
     const files: RepoLogFile[] = [];
     for (const rawLine of lines.slice(1)) {
       const line = rawLine.replace(/\r$/, "");
@@ -184,6 +193,9 @@ export function parseRepoLog(raw: string): RepoLogEntry[] {
       author: author ?? "",
       subject: (subj ?? []).join(FS),
       files,
+      ...(graph
+        ? { parents: graph.parents.split(" ").filter((p) => /^[0-9a-f]{7,40}$/i.test(p)), refs: graph.refs }
+        : {}),
     });
   }
   return out;

@@ -1,23 +1,6 @@
-/**
- * "Tap to see the whole thing" for a label that had to be shortened.
- *
- * Two places need it and they need the same interaction, not two similar ones:
- * the file-count badge, whose column is a fixed four characters wide, and the
- * "moved from" hint on a rename row, whose path is longer than any phone. In
- * both cases the shortened text is the only thing on screen, so the exact value
- * has to be reachable — and reachable the same way, or the panel teaches two
- * gestures for one idea.
- *
- * Tap shows the popup for three seconds; holding the finger (or the mouse
- * button) down keeps it open and the countdown restarts on release.
- */
+/** Hold to keep the full label visible. Restart the dismissal timer on release. */
 
-/**
- * Obsidian's trash, at the vault root. Named here rather than written twice:
- * `.trash` is the user's own folder — nothing this plugin creates ever goes
- * there — and this module only ever reads the name to tell a deletion apart
- * from a move.
- */
+/** Share the vault-relative trash path between deletion and rename detection. */
 const TRASH_DIR = ".trash";
 
 /** Which edge of the target the popup lines up with. */
@@ -40,10 +23,8 @@ export function describeMove(from: string, to: string): string[] {
     const i = p.lastIndexOf("/");
     return i >= 0 ? p.slice(i + 1) : p;
   };
-  // Git reports a delete-to-trash as a rename, because that is what it is on
-  // disk: same content, new path. It is not what the user did, though — they
-  // deleted a file — and reading `Private/Inbox/x.jpg ↓ .trash/x.jpg` as a
-  // rename is how someone goes looking for a file they think they moved.
+  // A move into vault trash looks like a rename to Git. Present it as a
+  // deletion.
   if (to === TRASH_DIR || to.startsWith(`${TRASH_DIR}/`)) {
     return [from, "↓ deleted, into Obsidian's trash", to];
   }

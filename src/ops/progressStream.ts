@@ -1,18 +1,8 @@
 import { redact } from "./OperationLog";
 
 /**
- * Reading what the runner writes while it is still working.
- *
- * A long operation used to be silent on both sides. The runner captured git's
- * stderr into a private temporary file and read it only after git exited, so
- * for the fifteen minutes an object repair takes, the plugin had nothing to
- * show but its own count of elapsed seconds — three percent in and completely
- * wedged looked exactly the same.
- *
- * The runner now appends that stderr to `runtime/progress/<id>.txt`. This module
- * turns the file into something a person can read; the file itself is raw,
- * because collapsing it is the reader's job and the runner must not spend the
- * device's battery reformatting a stream nobody may ever look at.
+ * Read progress only when needed to avoid repeatedly formatting an unseen
+ * stream.
  */
 
 /**
@@ -39,17 +29,8 @@ export function collapseProgress(raw: string): string {
 }
 
 /**
- * The single line worth putting next to the elapsed-seconds ticker: the newest
- * one that says anything.
- *
- * Redacted, and not as a formality. Progress output carries the remote URL —
- * `remote: Enumerating objects`, `From https://…@github.com/…` — and a token
- * lives in exactly that position for anyone using a PAT over https. This text
- * goes to the screen and into the shareable log bundle, so it passes the same
- * filter as every other line the plugin records.
- *
- * Long lines are cut rather than wrapped: the caller appends this to an
- * existing status line on a phone-width panel.
+ * Use the newest nonempty line. Redact and shorten it for the elapsed-time
+ * display.
  */
 export function lastProgressLine(raw: string, maxChars = 64): string | null {
   const lines = collapseProgress(raw)

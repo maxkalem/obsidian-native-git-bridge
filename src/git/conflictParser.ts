@@ -1,13 +1,13 @@
 /**
  * Parsing and resolving git conflict markers in working-tree text files.
- * Pure functions — the ConflictView renders what these produce, and writing
+ * Pure functions: the ConflictView renders what these produce, and writing
  * the resolved text back goes through the vault adapter.
  */
 
 export interface ConflictBlock {
   /** Index into the segments array (for stable references across renders). */
   index: number;
-  /** Label after `<<<<<<<` (usually HEAD — the local side). */
+  /** Label after `<<<<<<<` (usually HEAD: the local side). */
   oursLabel: string;
   /** Label after `>>>>>>>` (the incoming side). */
   theirsLabel: string;
@@ -44,10 +44,8 @@ function markerLabel(line: string, marker: string): string | null {
 const isDivider = (l: string) => l === "=======" || l === "-=======";
 
 /**
- * Split file content into plain-text runs and conflict blocks. Tolerant of
- * diff3-style blocks (`||||||| base` section). Malformed marker sequences
- * (e.g. a `<<<<<<<` without its closing `>>>>>>>`) are kept as PLAIN TEXT
- * rather than guessed at — resolving must never invent content.
+ * Accept diff3 markers. Preserve malformed blocks as text so resolution cannot
+ * invent file content.
  */
 export function parseConflictFile(content: string): ParsedConflictFile {
   const lines = content.split("\n");

@@ -11,15 +11,8 @@ import {
 import { parseFileLog } from "../src/git/historyParsers";
 
 /**
- * Deterministic fuzzing of the git output parsers. All randomness is seeded
- * (mulberry32) so a failure is reproducible; no test depends on Math.random.
- *
- * Invariants under test:
- *  1. No parser ever throws — not on garbage, not on truncated output, not on
- *     CRLF line endings. A parser exception would surface as a silent UI break.
- *  2. Round-trip fidelity: a path quoted the way git (core.quotePath=true)
- *     quotes it is decoded back to the original string.
- *  3. Truncated output degrades to fewer/partial entries, never to a crash.
+ * Seed the parser inputs for reproducible failures. Malformed output may yield
+ * partial results but must not crash the parser.
  */
 
 // ---------------------------------------------------------------- PRNG

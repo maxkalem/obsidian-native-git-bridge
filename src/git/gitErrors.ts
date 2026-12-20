@@ -1,30 +1,9 @@
 /**
- * The sentence in git's output that says what went wrong.
- *
- * A failed sync reported "git pull failed during sync." and put everything else
- * behind a collapsed `stderr` — which on a repository of this size opens with
- * the reason and then buries it under two hundred lines of
- * `Updating index flags: 67% (4590/6783)`. The user could not tell why the sync
- * failed without expanding it and scrolling back up.
- *
- * Progress is written with carriage returns, so it arrives as one enormous
- * "line" that no amount of scrolling makes readable. Splitting on `\r` as well
- * as `\n` is what turns it back into something that can be filtered.
+ * Extract the actionable Git error from the runner's surrounding progress
+ * output.
  */
 
-/**
- * Does this output say the object database is damaged?
- *
- * The shape seen on the device: `error: object file …/2d/9ebf… is empty` then
- * `fatal: unable to read tree (…)`. It is what git leaves behind when it was
- * killed between creating an object file and writing to it — routine on
- * Android, where the system stops Termux in the background, and guaranteed by
- * any operation cancelled while git was mid-write.
- *
- * It has to be recognised because the symptom is unrelated to the cause: the
- * commit fails, or the merge fails, or the checkout fails, and none of the
- * messages mention that the repository itself is the problem.
- */
+/** Distinguish object corruption from errors that merely mention the repository. */
 export function looksLikeObjectCorruption(stderr?: string, stdout?: string): boolean {
   const s = `${stderr ?? ""}\n${stdout ?? ""}`;
   return (
@@ -36,15 +15,8 @@ export function looksLikeObjectCorruption(stderr?: string, stdout?: string): boo
 }
 
 /**
- * Does this output say git needed credentials it had no way to ask for?
- *
- * The runner never permits a prompt (`GIT_TERMINAL_PROMPT=0`), so a remote
- * that wants authentication fails with one of these instead of hanging. The
- * answer to every one of them is the same: run the runner interactively in a
- * Termux terminal (v15), where git can ask and the answer is saved. Patterns
- * that an interactive prompt would NOT fix — a missing SSH key, a revoked
- * account — are deliberately not matched: offering the terminal there would
- * send the user somewhere the fix is not.
+ * Offer credential setup only when Git needed a prompt that the runner
+ * suppressed.
  */
 export function needsTermuxCredentials(stderr?: string, stdout?: string): boolean {
   const s = `${stderr ?? ""}\n${stdout ?? ""}`;
@@ -56,16 +28,7 @@ export function needsTermuxCredentials(stderr?: string, stdout?: string): boolea
   );
 }
 
-/**
- * Does this output say a leftover lock file is blocking git?
- *
- * Example error: `fatal: Unable to create '….git/index.lock':
- * File exists.` plus git's own "Another git process seems to be running in
- * this repository". A process the system killed mid-write leaves the lock
- * behind, and every later operation fails on it until the file is removed —
- * which the plugin offers (`repair-stale-lock`, runner v15) instead of
- * leaving the user to find the file by hand.
- */
+/** Recognize an existing lock so the panel can offer lock recovery. */
 export function looksLikeStaleLock(stderr?: string, stdout?: string): boolean {
   const s = `${stderr ?? ""}\n${stdout ?? ""}`;
   return (
@@ -75,14 +38,8 @@ export function looksLikeStaleLock(stderr?: string, stdout?: string): boolean {
 }
 
 /**
- * Does this output say git has no identity to commit with?
- *
- * Two sources, one meaning. The runner's own `require_identity` refuses a
- * commit or sync up front with "user.name / user.email are not configured";
- * git itself, reached without that guard, says "Please tell me who you are"
- * or "unable to auto-detect email address". The answer everywhere is the
- * same: set a LOCAL identity, at a Termux terminal, where the values stay —
- * the plugin offers the command instead of a sentence to retype.
+ * Git and the runner report missing commit identity differently. Both need the
+ * same setup command.
  */
 export function needsGitIdentity(stderr?: string, stdout?: string): boolean {
   const s = `${stderr ?? ""}\n${stdout ?? ""}`;
@@ -102,6 +59,14 @@ export function needsGitIdentity(stderr?: string, stdout?: string): boolean {
  * an unusable profile, which quotes the same fix. It is the most common
  * first-run failure on shared storage, and the fix is one clipboard command.
  */
+/**
+ * Offer to deepen history only when the shallow boundary could hide the common
+ * ancestor.
+ */
+export function looksLikeUnrelatedHistories(stderr?: string, stdout?: string): boolean {
+  return /refusing to merge unrelated histories/i.test(`${stderr ?? ""}\n${stdout ?? ""}`);
+}
+
 export function looksLikeDubiousOwnership(stderr?: string, stdout?: string): boolean {
   const s = `${stderr ?? ""}\n${stdout ?? ""}`;
   return /dubious ownership/i.test(s) || /safe\.directory/i.test(s);

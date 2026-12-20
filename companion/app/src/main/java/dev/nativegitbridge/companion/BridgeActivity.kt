@@ -15,7 +15,7 @@ import android.widget.Toast
 class BridgeActivity : Activity() {
 
     companion object {
-        /** Latest release page — the versioned companion APK is listed there. */
+        /** Latest release page: the versioned companion APK is listed there. */
         const val APK_URL =
             "https://github.com/maxkalem/obsidian-native-git-bridge/releases/latest"
 
@@ -27,11 +27,8 @@ class BridgeActivity : Activity() {
         const val FDROID_PACKAGE = "org.fdroid.fdroid"
 
         /**
-         * The one way to GET Termux, shared by every path that finds it
-         * missing. With F-Droid installed, go straight to its Termux page
-         * (one Install tap). Otherwise open the OFFICIAL SITE in the real
-         * browser — termux.dev lists the supported download sources itself,
-         * which is friendlier than dropping the user on a repository page.
+         * Prefer the F-Droid install page. Fall back to the official Termux site
+         * for other download options.
          */
         fun openTermuxStore(activity: Activity) {
             val inFdroid = Intent(Intent.ACTION_VIEW, Uri.parse(TERMUX_FDROID_URL))
@@ -98,14 +95,8 @@ class BridgeActivity : Activity() {
             }
             uri.host != "run" ->
                 toast(R.string.err_unknown_action)
-            // A quiet run: the trigger fired as Obsidian was leaving the
-            // foreground (window blur, still visible, so Android let this
-            // activity start). Forward and vanish. No ack — that is a
-            // startActivity of obsidian://, which would pull the app the user
-            // just left back onto the screen; no toast; and no repair screen
-            // or Termux window either, because nobody is looking. Whatever
-            // failed here fails again, visibly, on the next foreground
-            // trigger. The request file the plugin wrote simply waits.
+            // Acknowledging a background trigger would reopen Obsidian. Leave
+            // failed requests queued and show errors on the next foreground run.
             uri.getQueryParameter("quiet") == "1" -> {
                 if (TermuxForwarder.hasPermission(this)) TermuxForwarder.forward(this)
             }
@@ -141,7 +132,7 @@ class BridgeActivity : Activity() {
      * effort - if Obsidian is not installed there is nobody to notify.
      */
     private fun ackObsidian(src: String) {
-        // `termux` tells the plugin whether Termux is installed — the WebView
+        // `termux` tells the plugin whether Termux is installed: the WebView
         // cannot query other packages, but this app can (declared in <queries>).
         val termux = if (TermuxForwarder.isTermuxInstalled(this)) "1" else "0"
         val cv = try {

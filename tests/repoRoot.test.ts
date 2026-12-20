@@ -22,7 +22,7 @@ const VAULT_IN_REPO: RootOffset = { kind: "vault-in-repo", offset: "docs" };
 const REPO_IN_VAULT: RootOffset = { kind: "repo-in-vault", offset: "project" };
 
 describe("parseRootOffset", () => {
-  it("absent means the roots coincide — every installation shipped so far", () => {
+  it("absent means the roots coincide: every installation shipped so far", () => {
     expect(parseRootOffset({})).toEqual(SAME);
     expect(parseRootOffset({ vaultInRepo: "", repoInVault: "" })).toEqual(SAME);
     expect(parseRootOffset({ vaultInRepo: "   " })).toEqual(SAME);
@@ -74,7 +74,7 @@ describe("toVault / toRepo", () => {
 
   it("vault inside the repository: a file above the vault has NO vault path", () => {
     // This is the answer, not a failure. Such a file is still listed, diffed
-    // and staged — all of that goes through the runner. Only Obsidian cannot
+    // and staged: all of that goes through the runner. Only Obsidian cannot
     // address it, and the callers have to say so instead of guessing.
     expect(toVault(VAULT_IN_REPO, "src/main.ts")).toBeNull();
     expect(toVault(VAULT_IN_REPO, "README.md")).toBeNull();
@@ -103,10 +103,8 @@ describe("toVault / toRepo", () => {
   });
 
   it("round-trips every repository path the vault can address", () => {
-    // `toRepo(toVault(p)) === p`, stated for the paths where both
-    // directions exist. A repository path the vault cannot address answers
-    // null on the way out and is not part of the claim — that case is the
-    // "no vault path" test above, not a round trip that lost something.
+    // Only paths inside both roots can round-trip between repository and vault
+    // coordinates.
     const repoPaths = [
       "",
       "a.md",

@@ -18,10 +18,10 @@ function fakeBackend(): KeyValueBackend & { map: Map<string, string> } {
 }
 
 describe("DeviceLocalSettingsStore", () => {
-  it("returns defaults when empty and is disabled by default", () => {
+  it("returns defaults when empty and is enabled by default", () => {
     const s = new DeviceLocalSettingsStore(fakeBackend(), "vault1").read();
     expect(s).toEqual(DEFAULT_DEVICE_SETTINGS);
-    expect(s.enabledOnThisDevice).toBe(false);
+    expect(s.enabledOnThisDevice).toBe(true);
     // Nothing happens on launch unless the user asks for it. "sync" in
     // particular would publish, on every open, whatever is lying around.
     expect(s.onOpenAction).toBe("nothing");
@@ -35,11 +35,11 @@ describe("DeviceLocalSettingsStore", () => {
   it("persists patches under a vault-scoped key", () => {
     const b = fakeBackend();
     const store = new DeviceLocalSettingsStore(b, "vaultA");
-    store.write({ enabledOnThisDevice: true, repoPathHint: "/storage/emulated/0/V" });
+    store.write({ enabledOnThisDevice: false, repoPathHint: "/storage/emulated/0/V" });
     expect([...b.map.keys()][0]).toContain("vaultA");
-    expect(new DeviceLocalSettingsStore(b, "vaultA").read().enabledOnThisDevice).toBe(true);
+    expect(new DeviceLocalSettingsStore(b, "vaultA").read().enabledOnThisDevice).toBe(false);
     // other vault scope unaffected
-    expect(new DeviceLocalSettingsStore(b, "vaultB").read().enabledOnThisDevice).toBe(false);
+    expect(new DeviceLocalSettingsStore(b, "vaultB").read().enabledOnThisDevice).toBe(true);
   });
 
   it("migrates unknown/typed-wrong fields back to defaults", () => {
@@ -52,7 +52,7 @@ describe("DeviceLocalSettingsStore", () => {
     b.map.set("ngb:v1:v:settings", JSON.stringify({ schemaVersion: 0, enabledOnThisDevice: "yes", protectedPaths: [42], junk: 1 }));
     const s = store.read();
     expect(s.schemaVersion).toBe(CURRENT_SCHEMA_VERSION);
-    expect(s.enabledOnThisDevice).toBe(false); // wrong type dropped
+    expect(s.enabledOnThisDevice).toBe(true); // wrong type dropped, the default stands
     expect(s.protectedPaths).toEqual(DEFAULT_DEVICE_SETTINGS.protectedPaths);
     expect((s as unknown as Record<string, unknown>).junk).toBeUndefined();
   });
@@ -91,9 +91,9 @@ describe("DeviceLocalSettingsStore", () => {
   it("reset restores defaults", () => {
     const b = fakeBackend();
     const store = new DeviceLocalSettingsStore(b, "v");
-    store.write({ enabledOnThisDevice: true });
+    store.write({ enabledOnThisDevice: false });
     store.reset();
-    expect(store.read().enabledOnThisDevice).toBe(false);
+    expect(store.read().enabledOnThisDevice).toBe(true);
   });
 
   it("generateToken produces distinct url-safe tokens", () => {

@@ -115,10 +115,8 @@ describe("file history, the wait ticker", () => {
   });
 
   it("does not stop a ticker that a later wait owns", async () => {
-    // Nothing serialises renderCommitDiff: expanding two commits sends two
-    // requests. `renderWaiting` gives the panel ONE ticker, so the second
-    // expansion takes it over — and then whichever diff arrives first must not
-    // clear the indicator the other one is still using.
+    // Concurrent diff requests share an indicator. Finishing one must not hide
+    // the other.
     const gates = new Map<string, (v: { diff: string; truncated: boolean }) => void>();
     const view = expandedView({
       loadCommitDiff: (e: Any) =>

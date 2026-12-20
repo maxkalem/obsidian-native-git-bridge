@@ -16,21 +16,21 @@ describe("describeInProgressOp", () => {
     const b = describeInProgressOp({ mergeInProgress: true, conflictCount: 0 });
     expect(b).not.toBeNull();
     expect(b!.kind).toBe("merge");
-    expect(b!.title).toBe("Merge in progress — everything is resolved");
+    expect(b!.title).toBe("Merge in progress: everything is resolved");
     expect(b!.finish).toEqual({ label: "Commit merge", enabled: true });
     expect(b!.abort).toEqual({ label: "Abort merge", enabled: true });
   });
 
   it("refuses to finish while files are still conflicted, but never blocks the abort", () => {
     const b = describeInProgressOp({ mergeInProgress: true, conflictCount: 2 })!;
-    expect(b.title).toBe("Merge in progress — 2 files are still conflicted");
+    expect(b.title).toBe("Merge in progress: 2 files are still conflicted");
     expect(b.finish.enabled).toBe(false);
     expect(b.abort.enabled).toBe(true);
   });
 
   it("gets the singular right", () => {
     const b = describeInProgressOp({ mergeInProgress: true, conflictCount: 1 })!;
-    expect(b.title).toBe("Merge in progress — 1 file is still conflicted");
+    expect(b.title).toBe("Merge in progress: 1 file is still conflicted");
   });
 
   it("uses rebase vocabulary for a rebase", () => {

@@ -1,11 +1,6 @@
 /**
- * Which untracked entries a delete at a given scope will touch.
- *
- * Pure, and its own module, because the answer is used twice and the two uses
- * must not drift: the confirmation shows this list, and the deletion iterates
- * it. Git reports a fully untracked directory as one `dir/` entry rather than
- * as its contents, and that is deliberately preserved here — one entry means
- * one trash move or one runner request, not one per file inside.
+ * Count the same targets the delete action will use. A directory can represent
+ * one operation for many files.
  */
 
 /**

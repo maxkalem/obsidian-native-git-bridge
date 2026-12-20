@@ -11,7 +11,7 @@ export interface ConflictViewActions {
   /** File content, or null when the file is binary/unreadable. */
   readFile(path: string): Promise<string | null>;
   writeFile(path: string, content: string): Promise<void>;
-  /** Stage the file — for a conflicted path this marks it resolved. */
+  /** Stage the file: for a conflicted path this marks it resolved. */
   stageFile(path: string): Promise<void>;
   /**
    * Shared preference: show the RAW marker lines (<<<<<<< / ======= /
@@ -43,12 +43,8 @@ export interface ConflictViewActions {
 }
 
 /**
- * Per-block merge-conflict resolution for TEXT files. The working-tree file
- * (with git's conflict markers) is rendered with real file line numbers;
- * every block shows its "ours" and "theirs" sides with a Keep button on the
- * marker rows. Lines wrap (no horizontal scrolling), so the buttons can never
- * scroll out of reach. The bridge never picks a side by itself — every
- * resolution here is an explicit user tap, written back through the vault.
+ * Read conflict markers from the work tree and write each explicit choice
+ * through the vault.
  */
 export class ConflictView extends ItemView {
   private path: string | null = null;
@@ -93,7 +89,7 @@ export class ConflictView extends ItemView {
 
   /**
    * Custom colours (shared preference, off by default) as inline CSS
-   * variables — the only way to beat the stylesheet's defaults on the same
+   * variables: the only way to beat the stylesheet's defaults on the same
    * element. Removing them hands the pane back to the theme, no reload needed.
    */
   private applyColors(): void {
@@ -143,11 +139,8 @@ export class ConflictView extends ItemView {
       const stage = btns.createEl("button", { text: "Mark resolved (stage this file)", cls: "mod-cta" });
       stage.addEventListener("click", () => {
         void (async () => {
-          // Staging is a Termux round trip, and on this device that is seconds,
-          // not milliseconds. Without a sign here the pane sat perfectly still
-          // while the status panel showed an operation running — so the button
-          // read as having done nothing, and the obvious response is to press
-          // it again.
+          // Show staging progress immediately so a slow Termux round trip does
+          // not invite a second tap.
           stage.disabled = true;
           const waiting = btns.createSpan({ cls: "ngb-conf-waiting" });
           waiting.createSpan({ cls: "ngb-anim-spin ngb-sv-icon-active" });
@@ -160,7 +153,7 @@ export class ConflictView extends ItemView {
             stage.disabled = false;
           }
           new Notice("Marked resolved.");
-          // The job here is done — leaving a stale resolution pane open
+          // The job here is done: leaving a stale resolution pane open
           // only confused people.
           this.leaf.detach();
         })();
@@ -169,13 +162,11 @@ export class ConflictView extends ItemView {
     }
     c.createEl("p", {
       cls: "ngb-settings-note",
-      text: `${this.parsed.conflictCount} conflict${this.parsed.conflictCount === 1 ? "" : "s"} — pick a side per block. Other lines stay untouched.`,
+      text: `${this.parsed.conflictCount} conflict${this.parsed.conflictCount === 1 ? "" : "s"}: pick a side per block. Other lines stay untouched.`,
     });
     const list = c.createDiv({ cls: "ngb-conf-list" });
-    // The rows live one level deeper so that container can be `max-content`
-    // wide: without it every row is only as wide as the scrollport, and
-    // scrolling right leaves the row backgrounds — and the coloured side edges
-    // — ending in the middle of the screen.
+    // Allow rows to span the widest line so backgrounds extend through the full
+    // horizontal scroll range.
     const rows = list.createDiv({ cls: "ngb-conf-rows" });
     const rawMarkers = this.actions.markersVisible();
     let lineNo = 1;
@@ -197,11 +188,8 @@ export class ConflictView extends ItemView {
       return r;
     };
     /**
-     * Chrome row (side label + Keep button): visually unmistakable for file
-     * content — own background, chip-styled label, button pinned right, no
-     * overlap. With markers hidden it carries the marker line's NUMBER; with
-     * raw markers shown it carries ▸ instead, so an un-numbered chrome row
-     * can never be misread as a wrapped continuation of a file line.
+     * Separate controls from file text so wrapped lines cannot be mistaken for
+     * side labels.
      */
     const chromeRow = (
       num: number | null,
@@ -227,7 +215,7 @@ export class ConflictView extends ItemView {
       }
       const idx = seg.index;
       // Say WHO the conflict is with: "local (yours)" vs "remote" plus the
-      // incoming side's marker label — a branch name, or the first characters
+      // incoming side's marker label: a branch name, or the first characters
       // of the merged commit's hash.
       const remote = shortRefLabel(seg.theirsLabel);
       const oursChip = `Local (${seg.oursLabel || "HEAD"})`;
@@ -258,7 +246,7 @@ export class ConflictView extends ItemView {
         row(lineNo++, rawMarkers ? "|||||||" : "……… common ancestor:", "ngb-conf-base ngb-conf-raw");
         for (const l of seg.base) row(lineNo++, l, "ngb-conf-base");
       }
-      row(lineNo++, rawMarkers ? "=======" : "———", "ngb-conf-divider ngb-conf-raw");
+      row(lineNo++, rawMarkers ? "=======" : "---", "ngb-conf-divider ngb-conf-raw");
       seg.theirs.forEach((l, k) => row(lineNo++, l, "ngb-conf-theirs", marks.after[k]));
       if (rawMarkers) {
         row(lineNo++, `>>>>>>> ${seg.theirsLabel}`.trimEnd(), "ngb-conf-raw ngb-conf-theirs");
@@ -280,7 +268,7 @@ export class ConflictView extends ItemView {
     // editor, sync, another device). Never overwrite unseen changes.
     const current = await this.actions.readFile(path);
     if (current !== this.originalText) {
-      new Notice("The file changed on disk — reloading instead of overwriting.");
+      new Notice("The file changed on disk: reloading instead of overwriting.");
       await this.reload();
       return;
     }

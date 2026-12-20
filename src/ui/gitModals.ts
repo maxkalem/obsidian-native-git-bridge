@@ -18,13 +18,7 @@ export class CommitMessageModal extends Modal {
        * message for existing callers.
        */
       subject?: string;
-      /**
-       * Two pickers under the input: "Recent messages" and "Templates", side by side, opening one
-       * CLOSES the other, and a picked entry APPENDS to the text instead of
-       * replacing it, so a message can be composed from pieces. Entries are
-       * RAW template text — variables like {{date}} stay visible here and
-       * are substituted at commit time, which the ? button explains.
-       */
+      /** Leave {{date}} visible in the picker. Expand it only when committing. */
       recents?: string[];
       templates?: string[];
       /** Show the ? button that lists the usable variables. */
@@ -44,10 +38,8 @@ export class CommitMessageModal extends Modal {
     ta.rows = 3;
     ta.placeholder = this.opts.placeholder;
     ta.value = this.opts.initial ?? "";
-    // Two STANDARD dropdowns side by side. Native selects allow only one open picker at a time. Choosing an entry APPENDS it to the message — with a space
-    // when one is needed — and the select snaps back to its label; closing
-    // the picker without choosing adds nothing. Both are always present so
-    // the layout never changes; an empty one is disabled rather than absent.
+    // Keep both native selects in place and disable the empty one to avoid
+    // shifting the input.
     const recents = this.opts.recents ?? [];
     const templates = this.opts.templates ?? [];
     if (recents.length > 0 || templates.length > 0) {
@@ -75,6 +67,8 @@ export class CommitMessageModal extends Modal {
       // The ? sits in the modal's own corner: what the
       // {{…}} variables mean, one modal away, with each token copyable.
       const help = this.modalEl.createEl("button", { cls: "clickable-icon ngb-msg-help" });
+      // The title starts in the same corner; the class moves it aside.
+      this.modalEl.addClass("ngb-has-help");
       help.setAttribute("aria-label", "Which variables can a message use?");
       setIcon(help, "help-circle");
       help.addEventListener("click", () => new TemplateVarsModal(this.app).open());
@@ -97,7 +91,7 @@ export class CommitMessageModal extends Modal {
       // caller does with the message.
       void this.onDone(msg);
     };
-    // No Cancel button — the X closes and resolves null. The action button
+    // No Cancel button: the X closes and resolves null. The action button
     // carries the same check icon as the panel's commit button; top-left on
     // mobile, bottom-center on desktop.
     placeModalAction(this, {
@@ -151,13 +145,7 @@ export function entryPromptModal(
   });
 }
 
-/**
- * The template list's own window (settings shows only a count and a button):
- * one editable row per template with a delete button, and an add row — a list
- * of any length stopped fitting the settings page. Every
- * change is saved immediately through the callbacks; `onChanged` lets the
- * settings tab refresh the trigger dropdowns behind it.
- */
+/** Edit templates separately and refresh trigger choices when the window closes. */
 export class TemplateManagerModal extends Modal {
   constructor(
     app: App,
@@ -224,7 +212,7 @@ export class TemplateManagerModal extends Modal {
 
 /**
  * The commit window's ? answer: every variable a message may carry, what it
- * becomes, and a copy button per token — substitution happens at commit
+ * becomes, and a copy button per token: substitution happens at commit
  * time, in typed messages and templates alike.
  */
 export class TemplateVarsModal extends Modal {
@@ -275,7 +263,7 @@ export class ConflictModal extends Modal {
 
   onOpen(): void {
     this.modalEl.addClass("ngb-modal");
-    this.titleEl.setText("Merge conflicts — sync stopped");
+    this.titleEl.setText("Merge conflicts: sync stopped");
     const c = this.contentEl;
     c.createDiv({
       cls: "ngb-warning",

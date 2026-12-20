@@ -89,10 +89,8 @@ describe("actionSlots", () => {
 });
 
 /**
- * Animation scoping for per-path operations in the status panel: a stage /
- * unstage / discard on one path must light up ONLY that row (or, for a
- * folder, the folder row and its visible descendants) — never sibling rows
- * that merely share the action name, and never the global toolbar buttons.
+ * A per-path operation animates its own row without activating the global
+ * toolbar.
  */
 describe("isRowAffected", () => {
   it("matches the acted file exactly", () => {

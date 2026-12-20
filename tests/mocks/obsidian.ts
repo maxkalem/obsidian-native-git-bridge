@@ -1,27 +1,10 @@
-/**
- * Minimal runtime mock of the "obsidian" module, used ONLY by vitest (see the
- * resolve.alias in vitest.config.ts). The real `obsidian` npm package is
- * types-only, so importing src/main.ts in a test needs a runtime stand-in.
- *
- * tsc still typechecks src/ against the real obsidian typings — this file is
- * never imported by production code and changes nothing about the build.
- *
- * The mock records side effects (notices, opened modals) so orchestration
- * tests can assert on user-visible behavior without any DOM.
- */
+/** Capture visible behavior without a DOM. Vitest resolves obsidian to this mock. */
 
 export const __notices: string[] = [];
 
 /**
- * Answer every ConfirmModal automatically, for the tests that need to reach
- * what lies BEYOND a confirmation.
- *
- * `open()` deliberately does not call `onOpen()` — orchestration tests assert
- * which window appeared, not its DOM — so the confirm buttons are never built
- * and the decision callback never fires. A walk that ends past a confirmation
- * (the repair's refetch, for one) therefore hangs until vitest's timeout.
- * Opt-in and reset between tests, because "the confirmation was NOT taken" is
- * exactly what several other tests assert.
+ * Opt in to automatic confirmation. Other tests verify that opening a dialog
+ * alone does not run the action.
  */
 export const __autoConfirm = { answer: null as boolean | null };
 /** Body text of every modal opened, one entry per open, lines joined by \n. */
@@ -37,12 +20,7 @@ function __modalLineText(line: Any): string {
   return String(line ?? "");
 }
 export const __openedModals: string[] = [];
-/**
- * Titles of opened modals, where the modal carries one (ResultModal and the
- * confirm family keep it as a field). Two windows of the same CLASS can mean
- * two very different things — "clone failed" and "clone needs credentials"
- * are both a ResultModal — and the class list alone cannot tell them apart.
- */
+/** Titles distinguish dialogs that share a modal class. */
 export const __modalTitles: string[] = [];
 /**
  * Action-button labels of opened modals (ResultModal keeps them in its opts).
@@ -51,6 +29,8 @@ export const __modalTitles: string[] = [];
  * was attached.
  */
 export const __modalActionLabels: string[] = [];
+/** The same buttons with what a press does, for a test that has to press one. */
+export const __modalActions: { label: string; onClick: () => void }[] = [];
 /** obsidian:// protocol handlers registered by the plugin (action -> handler). */
 export const __protocolHandlers = new Map<string, (params: Record<string, string>) => void>();
 export function __resetObsidianMock(): void {
@@ -60,6 +40,7 @@ export function __resetObsidianMock(): void {
   __openedModals.length = 0;
   __modalTitles.length = 0;
   __modalActionLabels.length = 0;
+  __modalActions.length = 0;
   __protocolHandlers.clear();
   // Popups and overlays are appended to the shared body; without this one
   // test's popup is visible to the next one's assertions.
@@ -71,17 +52,8 @@ export function __resetObsidianMock(): void {
 type Any = any;
 
 /**
- * Element stand-in that remembers its TREE: tag, classes, text and children.
- *
- * It used to return a fresh disconnected object from every createDiv/createEl,
- * which made panel structure untestable — and structure is where the bugs have
- * been. A control rendered into the wrong region, a scrolling body that was
- * never created, a banner attached to a container that is not on screen: all
- * of those pass a type check and all of them shipped. `findByClass` below is
- * what lets a test say "the toolbar is inside the bottom bar" out loud.
- *
- * It is still not a DOM: no layout, no styles, no events. CSS-level behaviour
- * (what actually scrolls, what gets clipped) can only be confirmed on a device.
+ * Model the element tree for structural assertions. Check actual layout and
+ * clipping on a device.
  */
 function fakeEl(tag = "div", cls = "", text = ""): Any {
   const el: Any = {
@@ -142,15 +114,7 @@ function fakeEl(tag = "div", cls = "", text = ""): Any {
     createDiv: (o?: Any) => adopt(el, fakeEl("div", o?.cls ?? "", o?.text ?? "")),
     createSpan: (o?: Any) => adopt(el, fakeEl("span", o?.cls ?? "", o?.text ?? "")),
     appendChild: (child: Any) => adopt(el, child),
-    /**
-     * Listeners are REMEMBERED, not swallowed. They used to be dropped, which
-     * meant a control's behaviour could only be tested by calling the handler
-     * the test itself had constructed — proving nothing about what the code
-     * wired up. `__fire` below is what lets a test tap a real element.
-     *
-     * Still not a DOM: no bubbling, no default actions, no event object beyond
-     * what `__fire` is handed.
-     */
+    /** Retain listeners for __fire. Tests supply the event object directly. */
     listeners: new Map<string, Array<(e: Any) => void>>(),
     addEventListener: (type: string, fn: (e: Any) => void) => {
       const cur = el.listeners.get(type) ?? [];
@@ -249,7 +213,7 @@ export function __findAllByClass(root: Any, cls: string): Any[] {
   return out;
 }
 
-/** All text in the subtree, joined — for asserting what a panel actually says. */
+/** All text in the subtree, joined: for asserting what a panel actually says. */
 export function __textOf(root: Any): string {
   const parts = [root.textContent ?? ""];
   for (const c of root.children ?? []) parts.push(__textOf(c));
@@ -336,20 +300,19 @@ export class Modal {
     const t = (this as unknown as { title?: unknown }).title;
     if (typeof t === "string") __modalTitles.push(t);
     const o = (this as unknown as {
-      opts?: { actions?: { label?: unknown }[]; body?: unknown[]; title?: unknown };
+      opts?: { actions?: { label?: unknown; onClick?: unknown }[]; body?: unknown[]; title?: unknown };
     }).opts;
-    // ConfirmModal keeps its title inside `opts`, ResultModal as a field of
-    // its own, and only the second was collected — so every assertion about a
-    // confirmation had to name the CLASS and could not tell one confirmation
-    // from another.
+    // Read each modal's title from its own storage so tests can distinguish
+    // confirmations.
     if (typeof o?.title === "string") __modalTitles.push(o.title);
     for (const a of o?.actions ?? []) {
-      if (typeof a?.label === "string") __modalActionLabels.push(a.label);
+      if (typeof a?.label === "string") {
+        __modalActionLabels.push(a.label);
+        if (typeof a.onClick === "function") __modalActions.push({ label: a.label, onClick: a.onClick as () => void });
+      }
     }
-    // The BODY, flattened to text. onOpen() is deliberately not called (see
-    // below), so without this a test could assert which window opened but
-    // never what it said — and several windows now differ only in their text,
-    // a set-aside repository with and without its manifest among them.
+    // Collect body text without calling onOpen or requiring a live plugin
+    // instance.
     const body = (this as unknown as { lines?: unknown[] }).lines ?? o?.body;
     if (Array.isArray(body)) __modalBodies.push(body.map(__modalLineText).join("\n"));
     // See __autoConfirm: a decision nobody can take is a test that hangs.
@@ -413,12 +376,7 @@ export class PluginSettingTab {
   app: Any;
   plugin: Any;
   containerEl = fakeEl();
-  /**
-   * The declarative half (1.13+): the tab is data, and `update()` is what the
-   * real class calls to re-read it. Counted, so a test can say "a change that
-   * alters the structure re-reads the definitions" — and NOT one that does
-   * not, since every update re-renders the page.
-   */
+  /** Mimic the Obsidian 1.13+ settings lifecycle by rerendering on update. */
   settingItems: Any[] = [];
   __updates = 0;
   constructor(app: Any, plugin: Any) {
@@ -537,3 +495,11 @@ export class Plugin {
 // harmless values in case a value import sneaks in later.
 export class WorkspaceLeaf {}
 export class App {}
+
+/** No network in tests: a request answers 503 unless a test replaces this. */
+export const __requestUrl = {
+  impl: async (_req: { url: string }): Promise<{ status: number; text: string }> => ({ status: 503, text: "" }),
+};
+export async function requestUrl(req: { url: string; throw?: boolean }): Promise<{ status: number; text: string }> {
+  return __requestUrl.impl(req);
+}

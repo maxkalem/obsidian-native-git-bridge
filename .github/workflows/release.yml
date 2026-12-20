@@ -6,12 +6,8 @@ name: Release
 on:
   push:
     tags: ["[0-9]+.[0-9]+.[0-9]+"]
-  # Manual re-run. A tag push is a one-shot event: if the run never happened
-  # (Actions disabled at the time, a GitHub incident, a push that turned out to
-  # be a no-op), the only other way to get one used to be deleting and
-  # re-pushing the tag. Pick the TAG in the "Run workflow" ref dropdown — the
-  # version check below compares the ref name with manifest.json, so choosing a
-  # branch fails immediately and says why.
+  # Select the release tag for a manual run. The version check rejects branch
+  # names.
   workflow_dispatch:
 
 permissions:
@@ -37,20 +33,6 @@ jobs:
           [ "$MV" = "${GITHUB_REF_NAME}" ] \
             || { echo "Tag ${GITHUB_REF_NAME} != manifest version $MV"; exit 1; }
 
-      # Repeated from build-plugin.yml, which no longer runs on a push, so this
-      # is now the only automatic check of it. The tag check above covers
-      # manifest.json alone; a package.json left behind, or a versions.json with
-      # no entry for this release, would otherwise reach users. Obsidian reads
-      # versions.json to decide which build an older app may install, so a
-      # missing entry is not cosmetic.
-      - name: Version consistency (manifest vs package vs versions.json)
-        run: |
-          MV=$(jq -r .version manifest.json)
-          PV=$(jq -r .version package.json)
-          [ "$MV" = "$PV" ] || { echo "manifest.json ($MV) != package.json ($PV)"; exit 1; }
-          jq -e --arg v "$MV" 'has($v)' versions.json >/dev/null \
-            || { echo "versions.json has no entry for $MV"; exit 1; }
-
       - name: Install dependencies (locked)
         run: npm ci
 
@@ -61,14 +43,13 @@ jobs:
 
       # Same stamp as the committed main.js, or the comparison below fails on
       # the banner alone (see build-plugin.yml).
-      - name: Build plugin
+      - name: Check versions and build plugin
         run: |
           NGB_BUILD_STAMP=$(sed -n 's/^Build: //p' main.js | head -n 1)
           [ -n "$NGB_BUILD_STAMP" ] || { echo "::error::main.js carries no Build: line."; exit 1; }
           NGB_BUILD_STAMP="$NGB_BUILD_STAMP" npm run build
 
-      # Release assets must be byte-identical to what a manual install (copying
-      # native-git-bridge/) or BRAT (fetching the release) delivers.
+      # Check the reproducible build before adding the optional OAuth credential.
       - name: Committed artifacts must match the build exactly
         run: |
           git diff --exit-code -- \
@@ -76,6 +57,18 @@ jobs:
             native-git-bridge/main.js \
             native-git-bridge/manifest.json \
             native-git-bridge/styles.css
+
+      # This credential is public in the distributed bundle. User tokens stay separate.
+      - name: Put the GitHub OAuth client secret into the release build
+        env:
+          NGB_GITHUB_OAUTH_SECRET: ${{ secrets.NGB_GITHUB_OAUTH_SECRET }}
+        run: |
+          if [ -z "$NGB_GITHUB_OAUTH_SECRET" ]; then
+            echo "::warning::No NGB_GITHUB_OAUTH_SECRET: GitHub sign-in in this release is by access token only."
+            exit 0
+          fi
+          NGB_BUILD_STAMP=$(sed -n 's/^Build: //p' main.js | head -n 1)
+          NGB_BUILD_STAMP="$NGB_BUILD_STAMP" NGB_GITHUB_OAUTH_SECRET="$NGB_GITHUB_OAUTH_SECRET" npm run build
 
       - name: Attest build provenance for the plugin assets
         uses: actions/attest-build-provenance@v2
@@ -91,12 +84,11 @@ jobs:
           distribution: temurin
           java-version: "17"
       - uses: gradle/actions/setup-gradle@v5
+        with:
+          gradle-version: "8.7"
 
-      # With a keystore configured, ONLY the properly signed release APK is
-      # attached. Without one, a debug APK is attached as a clearly-named
-      # fallback — installable, but each CI run signs it with a fresh debug
-      # key, so Android will not update-install it across releases
-      # (uninstall/reinstall required). See docs/release.md for signing setup.
+      # Without a keystore, each run signs the debug APK with a new key. Android
+      # requires a reinstall after a key change. See docs/release.md.
       - name: Build companion APK (signed release or debug fallback)
         run: |
           if [ "${{ vars.NGB_HAS_KEYSTORE }}" = "true" ]; then
@@ -109,7 +101,7 @@ jobs:
                "git-bridge-companion-${GITHUB_REF_NAME}-DEBUG-SIGNATURE.apk"
           fi
 
-      # Signing runs only when the keystore secrets are configured — see
+      # Signing runs only when the keystore secrets are configured: see
       # docs/release.md for how to create the keystore and add the secrets.
       - name: Sign release APK (optional)
         if: ${{ vars.NGB_HAS_KEYSTORE == 'true' }}
@@ -129,12 +121,17 @@ jobs:
             --ks-key-alias "$KEY_ALIAS" \
             --key-pass "pass:$KEY_PASSWORD" \
             git-bridge-companion.apk
-          "$BT/apksigner" verify git-bridge-companion.apk
           rm -f /tmp/ngb-release.jks
-          # Versioned name only: the plugin links to the RELEASE PAGE, not to a
-          # fixed asset (Obsidian's in-app browser tab discards direct APK
-          # downloads anyway), so no stable-name copy is needed.
           mv git-bridge-companion.apk "git-bridge-companion-${GITHUB_REF_NAME}.apk"
+
+      - name: Check APK version and signature
+        run: |
+          BT="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)"
+          apks=(git-bridge-companion-*.apk)
+          [ "${#apks[@]}" -eq 1 ] && [ -f "${apks[0]}" ] || exit 1
+          "$BT/apksigner" verify "${apks[0]}"
+          "$BT/aapt" dump badging "${apks[0]}" > "$RUNNER_TEMP/ngb-badging.txt"
+          grep '^package: ' "$RUNNER_TEMP/ngb-badging.txt" | grep -F "versionName='${GITHUB_REF_NAME}'"
 
       - name: Create GitHub release
         uses: softprops/action-gh-release@v2
@@ -144,6 +141,7 @@ jobs:
           generate_release_notes: true
           body: |
             ## Update notes ${{ github.ref_name }}
+          fail_on_unmatched_files: true
           files: |
             main.js
             manifest.json
@@ -152,5 +150,3 @@ jobs:
             native-git-bridge/termux/install.sh
             native-git-bridge/termux/bootstrap.sh
             git-bridge-companion-*.apk
-        # The signed APK is only present when signing ran; softprops tolerates
-        # missing patterns with fail_on_unmatched_files unset.

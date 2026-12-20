@@ -1,16 +1,6 @@
 /**
- * Repositories that were put aside when a vault was re-cloned.
- *
- * Re-cloning never deletes the repository it replaces: it may hold commits
- * that exist nowhere else, and a lost commit is the kind of loss nobody
- * notices for weeks. The old `.git` is renamed into the runtime folder and the
- * runner writes a small manifest next to it, so the plugin can describe it —
- * size, commits, branch, last commit — without walking a large directory.
- *
- * The cost of that safety is disk: a vault with thousands of files can leave
- * hundreds of megabytes sitting there, invisible, for as long as the user
- * forgets about it. Hence the reminder, and hence this module: parsing and
- * deciding are pure, so both are testable without a vault.
+ * Keep the previous repository after a fresh clone. The decision to remove it
+ * must be independent of vault I/O.
  */
 
 export interface PreviousRepo {
@@ -92,7 +82,7 @@ export const REMIND_INTERVAL_MS = 24 * 60 * 60 * 1000;
 /**
  * Which stashed repositories to mention now. At most once a day, never about
  * one the user has already waved away, and never at all when there is nothing
- * to say — a reminder that fires on every start is one that gets ignored.
+ * to say: a reminder that fires on every start is one that gets ignored.
  */
 export function reposToRemindAbout(
   repos: readonly PreviousRepo[],

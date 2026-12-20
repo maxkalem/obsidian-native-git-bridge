@@ -63,12 +63,7 @@ describe("ignoreEntryMatches", () => {
   });
 });
 
-/**
- * Ignore rules affect untracked files only. `trackedPathsAmong` is what lets
- * the plugin say so at the moment a rule is added for a tracked path, instead
- * of leaving the user to conclude that the refresh "did not work" — the real
- * case was `.obsidian/workspace-mobile.json`, modified in every commit.
- */
+/** An ignore rule cannot hide a tracked file. Warn before the next commit. */
 describe("trackedPathsAmong", () => {
   const entry = (path: string, origPath?: string) => ({ path, origPath, index: "M", worktree: "." });
   const status = (partial: Partial<GitStatusSummary>): GitStatusSummary => ({

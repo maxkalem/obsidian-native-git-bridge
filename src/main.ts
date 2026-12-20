@@ -1,8 +1,11 @@
-import { Menu, Notice, Plugin, Platform, type WorkspaceLeaf } from "obsidian";
+import { Menu, Notice, Plugin, Platform, requestUrl, type EventRef, type WorkspaceLeaf } from "obsidian";
+import { compareBuilds, mayReloadNow, readBuildStamp } from "./ops/selfUpdate";
 import {
   BUILD_STAMP,
   DEFAULT_TIMEOUT_SECONDS,
+  SELF_UPDATE_CHECK_SECONDS,
   DESKTOP_GIT_PATH_KEY,
+  DESKTOP_LAYOUT_KEY,
   EMPTY_TREE_HASH,
   PUSH_DENIED_KEY,
   PUSH_OK_KEY,
@@ -34,7 +37,25 @@ import {
   type BridgeKind,
   type TriggerTransport,
 } from "./bridge/transport";
-import { DesktopBridge } from "./desktop/desktopBridge";
+import { DesktopBridge, missingStoreAdvice, parseDesktopLayout, type DesktopLayout } from "./desktop/desktopBridge";
+import { hostFromCredentialError, loginPlacesTried, loginRoute, type LoginRoute } from "./desktop/loginProbe";
+import { accountChoices, accountSourceLabel, type FoundAccount } from "./desktop/accounts";
+import { AccountModal } from "./ui/accountModal";
+import { SignInModal } from "./ui/signInModal";
+import {
+  authorizeUrl,
+  exchangeCode,
+  fetchLogin,
+  loopbackPortFor,
+  oauthProviderFor,
+  oauthReady,
+  pkcePair,
+  randomToken,
+  tokenNameFor,
+  tokenPageFor,
+  type Http,
+} from "./desktop/oauth";
+import { openLoopback } from "./desktop/loopback";
 import {
   groupUntrackedChildren,
   parseLastCommit,
@@ -48,6 +69,7 @@ import { localWorkPending } from "./ops/autoSyncGate";
 import {
   allowedForAutomatic,
   looksLikePushDenied,
+  pushRefusedForSize,
   planSync,
   singleRequestFor,
   type AllowedSteps,
@@ -74,6 +96,14 @@ import {
 } from "./ui/modals";
 import { DiagnosticsModal, type DiagnosticsReport } from "./ui/DiagnosticsModal";
 import { CommitMessageModal, ConflictModal } from "./ui/gitModals";
+import {
+  describeSubmodule,
+  needsUpdate,
+  parseSubmoduleStatus,
+  submoduleAt,
+  withEntryFlags,
+  type SubmoduleInfo,
+} from "./git/submodules";
 import { FileAtCommitView, NGB_FILE_AT_COMMIT_VIEW } from "./ui/FileAtCommitView";
 import { parsePairingFile } from "./settings/pairing";
 import {
@@ -93,6 +123,7 @@ import {
   looksLikeStaleLock,
   needsGitIdentity,
   needsTermuxCredentials,
+  looksLikeUnrelatedHistories,
   summarizeGitError,
 } from "./git/gitErrors";
 import {
@@ -167,6 +198,9 @@ import {
   COMPANION_OPEN_TERMUX_URI,
   COMPANION_RELEASES_URL,
   timeoutSecondsFor,
+  NETWORK_WAIT_CAP_SECONDS,
+  DIRECT_WAIT_GRACE_MS,
+  NETWORK_ACTIONS,
   LONG_OPERATION_SECONDS,
   COMPANION_SETUP_URI,
   CLAIM_FILE,
@@ -184,6 +218,8 @@ import {
   TERMUX_FDROID_URL,
   TERMUX_SITE_URL,
 } from "./constants";
+import { syncTickIsNear } from "./autoSchedule";
+import { largeCommitArgs, largeCommitBody, largeCommitSummary, readLargeCommit } from "./git/largeCommit";
 import { TFile, TFolder, type TAbstractFile } from "obsidian";
 import { OperationLogModal } from "./ui/OperationLogModal";
 import { SetupWizardModal } from "./ui/SetupWizard";
@@ -198,8 +234,13 @@ import {
   type RepairContext,
   type RepairStage,
   type RepairTriageFacts,
+  countLines,
+  hiddenPutBackLine,
+  repairRefetchLine,
 } from "./ops/repairJob";
-import { checkPathLimits, proposeRename } from "./git/pathLimits";
+import { checkPathLimits, proposeRename, type PathLimitIssue } from "./git/pathLimits";
+import { parseBranchList, type BranchList } from "./git/branches";
+import { BranchesModal } from "./ui/BranchesModal";
 import {
   NGB_OUTPUT_VIEW,
   RunnerOutputView,
@@ -221,6 +262,8 @@ interface SharedUiPrefs {
   showRibbonIcon: boolean;
   /** Wrap long lines in the diff pane instead of scrolling horizontally. */
   wrapDiffLines: boolean;
+  /** Draw the diff pane in two columns, old and new, when the pane is wide enough. */
+  sideBySideDiff: boolean;
   /** Wrap long lines in the output panel's console field. Its own toggle, not
    * `wrapDiffLines`: a diff is code read in columns, a console is prose-ish
    * git output, and the user reading one has no reason to re-wrap the other. */
@@ -263,13 +306,8 @@ interface SharedUiPrefs {
    */
   showMenuHeader: boolean;
   /**
-   * Open the output panel by itself once an operation has run for a while.
-   *
-   * Off by default, and that is the cautious answer rather than the obvious one:
-   * a panel that appears on its own takes a slot in the sidebar while the user
-   * is reading something else. The state line is tappable either way, so nothing
-   * is unreachable without this — it only saves the tap for someone who has
-   * decided they always want to watch.
+   * Open the output panel automatically only when enabled and the operation
+   * outlasts the delay.
    */
   openOutputForLongOps: boolean;
   /**
@@ -282,26 +320,24 @@ interface SharedUiPrefs {
   /** Conflict pane: show raw <<<<<<< markers with separate action rows. */
   showConflictMarkers: boolean;
   /**
-   * Commit message templates: an open-ended list, each row deletable in
-   * settings, offered as a dropdown in the commit window. `{{date}}` renders
-   * in device-local time with `commitDateFormat` (moment-style tokens; the
-   * supported subset is in commitMessage.ts) — compatible with obsidian-git. Shared through data.json: a template is a
-   * preference about how the history READS, the same on every device. The
-   * typed-message RECENTS are not here — they are this device's typing
-   * history and live in localStorage, with their cap in the device settings.
+   * Share editable templates across devices. Keep recent messages and their size
+   * limit local.
    */
   commitTemplates: string[];
   /**
-   * Set once the defaults have been written into `commitTemplates`, so they
-   * are seeded exactly one time per data.json and never re-added — a user
-   * who deletes them means it. The three trigger
-   * SLOTS are not here: they live in the device-local settings as plain
-   * strings, so each device picks its own trigger messages.
+   * Seed defaults once per data.json so deleted templates stay deleted. Trigger
+   * messages are device-local.
    */
   commitTemplatesSeeded: boolean;
   commitDateFormat: string;
   /** Render file lists as a folder tree (status + history panels). */
   treeView: boolean;
+  /** Draw the branch graph in the history panel. Off by default. */
+  historyGraph: boolean;
+  /** The history panel lists every local branch, not only the current one. */
+  historyAllBranches: boolean;
+  /** The history panel also follows the branches of the remote. */
+  historyRemotes: boolean;
   /**
    * Use the colours below instead of the theme's own. Off by default: the
    * pickers only appear (and the variables are only written) once it is on.
@@ -315,6 +351,7 @@ const DEFAULT_SHARED_PREFS: SharedUiPrefs = {
   showStatusBar: true,
   showRibbonIcon: true,
   wrapDiffLines: false,
+  sideBySideDiff: false,
   wrapOutputLines: false,
   showInvisibles: false,
   keepLineSelection: false,
@@ -328,23 +365,17 @@ const DEFAULT_SHARED_PREFS: SharedUiPrefs = {
   commitTemplatesSeeded: false,
   commitDateFormat: DEFAULT_COMMIT_DATE_FORMAT,
   treeView: false,
+  historyGraph: false,
+  historyAllBranches: false,
+  historyRemotes: false,
   customColors: false,
   colorsLight: { ...DEFAULT_COLORS.light },
   colorsDark: { ...DEFAULT_COLORS.dark },
 };
 
 /**
- * Everything worth keeping about a failed request, for the log entry's detail.
- *
- * It used to be `code: message` and nothing else, so git's own words — the part
- * that says *why* — existed only in the result window, which closes. A log
- * bundle collected an hour later then carried twenty `GIT_FAILED: git pull
- * failed.` lines and no reason for any of them; the runner's own log records
- * outcomes, not output, so it could not fill the gap either.
- *
- * `OperationLog.add` redacts and truncates what it is given, so the size and
- * the credentials are already somebody else's problem. Pure, and exported for
- * the test.
+ * Retain request details for diagnosis when the short error message omits Git's
+ * output.
  */
 export function failureDetail(result: BridgeResult): string | undefined {
   const err = result.error;
@@ -431,14 +462,13 @@ export default class NativeGitBridgePlugin extends Plugin {
 
   private activeCancel: CancelToken | null = null;
   /**
-   * Every request currently in flight, oldest first (insertion order).
-   *
-   * Two read-only requests may overlap on purpose: only a mutation takes the
-   * lock, and the runner drains its queue one at a time regardless. The
-   * display, though, has one slot for the action, the path, the progress line
-   * and the cancel token — so a teardown needs to know what else is running
-   * before it empties them.
+   * Preserve insertion order for overlapping reads. Queue cleanup must account
+   * for every outstanding request.
    */
+  /** The modification time of main.js last read, so an unchanged file is not read again. */
+  private selfUpdateMtime = 0;
+  /** The build on disk already announced or being reloaded into: once per build. */
+  private selfUpdateSeen = "";
   private inFlight = new Map<
     string,
     {
@@ -489,8 +519,10 @@ export default class NativeGitBridgePlugin extends Plugin {
   private lastStatus: {
     status: GitStatusSummary;
     sparse: SparseStateSummary;
+    /** Submodules with their state (runner v18; empty without `.gitmodules`). */
+    submodules?: SubmoduleInfo[];
     lastCommit?: { hash: string; date: string; subject: string };
-    /** Display form, in the device's locale. NOT parseable — see below. */
+    /** Display form, in the device's locale. NOT parseable: see below. */
     fetchedAt: string;
     /**
      * The same moment as a number. `fetchedAt` is a `toLocaleString()`, which
@@ -507,11 +539,8 @@ export default class NativeGitBridgePlugin extends Plugin {
     shallow?: boolean;
     partialFilter?: string;
     /**
-     * Whether TERMUX-SIDE credentials exist that a re-clone could use: the
-     * profile's credential file or a global helper in Termux's own gitconfig
-     * (runner v15). Credentials are never reused from inside the vault, so a
-     * vault-local helper does not count. Undefined on older runners —
-     * unknown, not "no".
+     * Only credentials available in Termux can authenticate a fresh clone. Older
+     * runners leave this unknown.
      */
     credsConfigured?: boolean;
   } | null = null;
@@ -585,6 +614,7 @@ export default class NativeGitBridgePlugin extends Plugin {
           toggleTree: () => void this.setSharedPref({ treeView: !this.sharedPrefs.treeView }),
           folderAction: (group, folderPath, kind) => this.folderAction(group, folderPath, kind),
           openHistory: () => void this.openHistoryPanel(),
+          openBranches: () => this.cmdBranches(),
           createRepository: () => void this.startRepositoryFromPanel("create"),
           cloneRepository: () => void this.startRepositoryFromPanel("clone"),
           addRemote: () => this.promptSetRemote(),
@@ -631,7 +661,7 @@ export default class NativeGitBridgePlugin extends Plugin {
           openDiffAtCommit: (file, entry) => void this.openCommitDiff(file, entry),
           openFile: (p) => this.openRepoFile(p),
           // Long press / right click on a file row: the file-at-commit menu
-          // (restore, view as of the commit, diff, history, copy) — the same
+          // (restore, view as of the commit, diff, history, copy): the same
           // answers the file-history panel gives for the same file.
           fileMenu: (file, entry, pos) => {
             const menu = new Menu();
@@ -650,7 +680,34 @@ export default class NativeGitBridgePlugin extends Plugin {
           openOutput: () => void this.openOutputPanel(),
           treeView: () => this.sharedPrefs.treeView,
           toggleTree: () => void this.setSharedPref({ treeView: !this.sharedPrefs.treeView }),
-          openStatusPanel: () => void this.openStatusPanel(),
+          graph: {
+            on: () => this.sharedPrefs.historyGraph,
+            allBranches: () => this.sharedPrefs.historyAllBranches,
+            remotes: () => this.sharedPrefs.historyRemotes,
+            toggle: () => void this.setHistoryPref({ historyGraph: !this.sharedPrefs.historyGraph }),
+            toggleAllBranches: () =>
+              void this.setHistoryPref({ historyAllBranches: !this.sharedPrefs.historyAllBranches }),
+            toggleRemotes: () => void this.setHistoryPref({ historyRemotes: !this.sharedPrefs.historyRemotes }),
+            openBranches: () => this.cmdBranches(),
+            merge: () =>
+              this.historyMerge === null
+                ? null
+                : {
+                    head: this.historyMerge.head,
+                    mergeHead: this.historyMerge.mergeHead,
+                    // The log's own count first: a status may be older than the
+                    // merge, or not read at all. Null when neither knows.
+                    conflicts:
+                      this.historyMerge.conflicts ??
+                      (this.lastStatus?.mergeInProgress ? this.lastStatus.status.conflicted.length : null),
+                  },
+          },
+          // From the merge row: the panel may never have read a status, and
+          // the conflicts are what the user came for.
+          openStatusPanel: () => {
+            void this.openStatusPanel();
+            void this.cmdStatus(true);
+          },
           rowsPerGroup: () => this.deviceSettings.rowsPerGroup,
         })
     );
@@ -691,6 +748,7 @@ export default class NativeGitBridgePlugin extends Plugin {
               ).open();
             }),
           wrapLines: () => this.sharedPrefs.wrapDiffLines,
+          sideBySide: () => this.sharedPrefs.sideBySideDiff,
           showInvisibles: () => this.sharedPrefs.showInvisibles,
           inlineUnit: () => this.sharedPrefs.inlineDiffUnit,
           keepLineSelection: () => this.sharedPrefs.keepLineSelection,
@@ -781,15 +839,152 @@ export default class NativeGitBridgePlugin extends Plugin {
       // whatever the last status left (nothing, on a fresh start).
       this.explorerSigns.schedule();
       void this.startupChecks();
+      this.watchOwnFiles();
     });
     this.registerAutomaticActions();
   }
 
   /**
-   * Right-click / long-tap entries on files and folders: stage/unstage,
-   * .gitignore, sparse hide/show, .git/info/exclude. All decisions come from
-   * in-memory caches (last status, .gitignore, exclude list) because menu
-   * building is synchronous — no Termux round trip here.
+   * Detect a replaced main.js even when its version stays the same. Check the
+   * modification time before reading it again.
+   */
+  private watchOwnFiles(): void {
+    const dir = this.manifest.dir;
+    if (dir === undefined || dir === "") return;
+    const main = `${dir}/main.js`;
+    let soon: number | null = null;
+    const check = (): void => void this.checkOwnBuild(main);
+    const vault = this.app.vault as unknown as { on(name: string, cb: (path: unknown) => void): EventRef };
+    this.registerEvent(
+      vault.on("raw", (path) => {
+        if (path !== main && path !== `${dir}/manifest.json`) return;
+        // A store update writes three files and a pull many: wait until
+        // they have stopped arriving.
+        if (soon !== null) window.clearTimeout(soon);
+        soon = window.setTimeout(check, 2000);
+      })
+    );
+    this.register(() => {
+      if (soon !== null) window.clearTimeout(soon);
+    });
+    this.registerInterval(window.setInterval(check, SELF_UPDATE_CHECK_SECONDS * 1000));
+    check();
+  }
+
+  private async checkOwnBuild(main: string): Promise<void> {
+    const adapter = this.app.vault.adapter;
+    let text: string;
+    try {
+      const st = await adapter.stat(main);
+      if (st === null || st.mtime === this.selfUpdateMtime) return;
+      this.selfUpdateMtime = st.mtime;
+      text = await adapter.read(main);
+    } catch {
+      return;
+    }
+    const verdict = compareBuilds(BUILD_STAMP, readBuildStamp(text));
+    if (verdict.kind !== "differs" || verdict.onDisk === this.selfUpdateSeen) return;
+    this.selfUpdateSeen = verdict.onDisk;
+    // A reload into this very build already happened and the code still
+    // runs another stamp: the file's banner and its code disagree (a
+    // hand-edited or half-written main.js). Reloading again would loop.
+    if (this.selfStore("get") === verdict.onDisk) {
+      this.log.add(
+        "warn",
+        "plugin",
+        `main.js on disk says build ${verdict.onDisk}, but after a reload into it build ${verdict.running} runs; not reloading again. Restart Obsidian or reinstall the plugin.`
+      );
+      return;
+    }
+    this.log.add(
+      "info",
+      "plugin",
+      `main.js on disk is build ${verdict.onDisk} (${verdict.newer ? "newer" : "older"}), running ${verdict.running}.`
+    );
+    if (this.deviceSettings.reloadWhenUpdatedOnDisk) {
+      this.reloadSelfWhenIdle(verdict.onDisk);
+      return;
+    }
+    const frag = document.createDocumentFragment();
+    const msg = document.createElement("div");
+    msg.textContent = verdict.newer
+      ? `Native Git Bridge was updated in this vault (build ${verdict.onDisk}); the one running is build ${verdict.running}. Reload it to use the new one.`
+      : `The Native Git Bridge files in this vault are an older build (${verdict.onDisk}) than the one running (${verdict.running}), probably from a pull. Reloading runs the files in the vault.`;
+    const btn = document.createElement("button");
+    btn.textContent = "Reload plugin";
+    frag.append(msg, btn);
+    // 0: it stays until pressed or dismissed; a reload is the user's moment.
+    const notice = new Notice(frag, 0);
+    btn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      notice.hide();
+      this.reloadSelfWhenIdle(verdict.onDisk);
+    });
+  }
+
+  /**
+   * The build the last self-reload went to, kept across the reload in
+   * Obsidian's vault-scoped local storage; the loop guard of checkOwnBuild.
+   */
+  private selfStore(op: "get" | "set", value = ""): string | null {
+    const app = this.app as unknown as {
+      loadLocalStorage?: (key: string) => string | null;
+      saveLocalStorage?: (key: string, value: string) => void;
+    };
+    const key = `${STORAGE_PREFIX}:selfReloadTo`;
+    try {
+      if (op === "set") {
+        app.saveLocalStorage?.(key, value);
+        return value;
+      }
+      return app.loadLocalStorage?.(key) ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Reload once nothing is running; asks again every few seconds until then. */
+  private reloadSelfWhenIdle(build: string): void {
+    const attempt = (): void => {
+      if (this.selfUpdateSeen !== build) return;
+      if (!mayReloadNow({ requestsInFlight: this.inFlight.size, operationActive: this.lock.active !== null })) {
+        const t = window.setTimeout(attempt, 5000);
+        this.register(() => window.clearTimeout(t));
+        return;
+      }
+      void this.reloadSelf();
+    };
+    attempt();
+  }
+
+  /**
+   * Disabling unloads this instance and saves its views. Enabling reads the
+   * replacement main.js from disk.
+   */
+  private async reloadSelf(): Promise<void> {
+    const plugins = (this.app as unknown as {
+      plugins?: {
+        loadManifests?: () => Promise<void>;
+        disablePlugin(id: string): Promise<void>;
+        enablePlugin(id: string): Promise<boolean>;
+      };
+    }).plugins;
+    if (plugins === undefined) return;
+    const id = this.manifest.id;
+    this.log.add("info", "plugin", "Reloading to run the build on disk.");
+    this.selfStore("set", this.selfUpdateSeen);
+    try {
+      await plugins.loadManifests?.();
+      await plugins.disablePlugin(id);
+      await plugins.enablePlugin(id);
+    } catch (e) {
+      new Notice(`Native Git Bridge could not reload itself: ${String(e)}. Restart Obsidian to use the new build.`);
+    }
+  }
+
+  /**
+   * Build the file menu synchronously from cached status. Opening it must not
+   * wait for Termux.
    */
   private registerFileMenu(): void {
     this.registerEvent(
@@ -824,12 +1019,7 @@ export default class NativeGitBridgePlugin extends Plugin {
     this.addMenuEntries(menu, scope);
   }
 
-  /**
-   * The path as this DEVICE spells it, from the repository path hint in
-   * settings ("Copy path (from system root)"), or null while the hint is
-   * unset — the entry is not offered then, because a guessed root is worse
-   * than no entry.
-   */
+  /** Omit Copy path when the device's absolute repository root is unknown. */
   private absolutePathOf(rel: string): string | null {
     const root = this.vaultPathOnDevice();
     if (root === null) return null;
@@ -875,9 +1065,9 @@ export default class NativeGitBridgePlugin extends Plugin {
   }
 
   /**
-   * Whether a request can leave this device at all. The master switch is off
-   * on every new device and on every new computer, and nothing automatic
-   * runs until its user switches it on. Android needs its pairing as well.
+   * Whether a request can leave this device at all. The master switch is on
+   * from the start and kept per device; while it is off nothing automatic
+   * runs. Android needs its pairing as well.
    */
   private bridgeReady(): boolean {
     const s = this.deviceSettings;
@@ -915,6 +1105,7 @@ export default class NativeGitBridgePlugin extends Plugin {
     // name to fit one line and the file explorer shows no path at all, so this
     // was the only surface offering "Discard changes" without naming the file.
     const head = this.sharedPrefs.showMenuHeader ? menuHeader(scope) : null;
+    const submoduleMenu = scope.kind === "file" || scope.kind === "folder";
     if (head !== null) {
       menu.addItem((i) => {
         const frag = createFragment((f) => {
@@ -926,6 +1117,7 @@ export default class NativeGitBridgePlugin extends Plugin {
       });
       menu.addSeparator();
     }
+    if (submoduleMenu) this.addSubmoduleEntries(menu, path);
     for (const e of entries) {
       menu.addItem((i) => {
         i.setTitle(e.title).setIcon(e.icon);
@@ -971,12 +1163,8 @@ export default class NativeGitBridgePlugin extends Plugin {
           void this.openFileHistoryPanel(scope.path);
           return;
         case "copy-remote-link": {
-          // Recomputed rather than carried: the entry existed because this
-          // answered, and the URL never contains userinfo (remoteFileUrl
-          // drops it, the runner redacted it before that). Copied, never
-          // opened — a private repository's page needs whichever browser the
-          // user is actually signed into, and Android's app links would hand
-          // the URL to the GitHub app regardless.
+          // Rebuild the link without credentials. Copying avoids Android routing
+          // the URL straight to an installed app.
           const url = remoteFileUrl(this.lastRemoteUrl, scope.path, scope.hash);
           if (url !== null) {
             void navigator.clipboard.writeText(url);
@@ -1112,11 +1300,8 @@ export default class NativeGitBridgePlugin extends Plugin {
 
   private lastAutoSyncMs = 0;
   /**
-   * Obsidian reported a vault change since the last successful sync — inside
-   * the repository and outside the protected paths. The freshest evidence the
-   * periodic sync's gate has (`localWorkPending`); cleared by a sync that
-   * pushed, never by a commit, because a commit the remote does not have is
-   * still work to send.
+   * Track edits inside the repository but outside protected paths. Unpushed
+   * commits also count as pending work.
    */
   private get editsSinceSync(): boolean {
     return this.editCount > this.editsSyncedUpTo;
@@ -1199,7 +1384,7 @@ export default class NativeGitBridgePlugin extends Plugin {
   /**
    * (Re)start the status auto-refresh timer (Settings → "Auto-refresh
    * status"). Fires only while the status panel exists, Obsidian is visible
-   * and nothing is in flight — every refresh is a Termux round trip.
+   * and nothing is in flight: every refresh is a Termux round trip.
    */
   restartStatusPoll(): void {
     if (this.statusPollId !== null) {
@@ -1235,10 +1420,15 @@ export default class NativeGitBridgePlugin extends Plugin {
     if (document.visibilityState === "hidden") return;
     if (this.lock.active || this.runningAction !== null) return;
     if (this.app.workspace.getLeavesOfType(NGB_STATUS_VIEW).length === 0) return;
+    // The periodic sync is due in the same moment: it reads the status itself,
+    // and a status sent just ahead of it is out of date once the sync commits.
+    if (syncTickIsNear(Date.now(), this.nextPeriodicSyncAt, this.lastPeriodicSyncTickAt)) return;
     await this.cmdStatus(true);
   }
 
   private periodicSyncId: number | null = null;
+  private nextPeriodicSyncAt: number | null = null;
+  private lastPeriodicSyncTickAt: number | null = null;
 
   /** Restart the periodic timer when its setting changes. */
   restartPeriodicSync(): void {
@@ -1246,11 +1436,16 @@ export default class NativeGitBridgePlugin extends Plugin {
       window.clearInterval(this.periodicSyncId);
       this.periodicSyncId = null;
     }
+    this.nextPeriodicSyncAt = null;
     const minutes = Math.floor(this.deviceSettings.periodicSyncMinutes);
     if (!Number.isFinite(minutes) || minutes <= 0) return;
+    const everyMs = minutes * 60_000;
+    this.nextPeriodicSyncAt = Date.now() + everyMs;
     this.periodicSyncId = window.setInterval(() => {
+      this.lastPeriodicSyncTickAt = Date.now();
+      this.nextPeriodicSyncAt = this.lastPeriodicSyncTickAt + everyMs;
       void this.maybeAutoSync("periodic");
-    }, minutes * 60_000);
+    }, everyMs);
     this.registerInterval(this.periodicSyncId);
   }
 
@@ -1290,8 +1485,8 @@ export default class NativeGitBridgePlugin extends Plugin {
     if (Date.now() - this.lastAutoSyncMs < minGap) return;
     if (!this.autoActionAllowed()) return;
     // Nothing local to send means no round trip. Decided
-    // from what is already known — vault edits since the last sync and the
-    // last status — never by asking git, which is the cost being avoided.
+    // from what is already known: vault edits since the last sync and the
+    // last status: never by asking git, which is the cost being avoided.
     if (!localWorkPending(this.autoSyncEvidence())) {
       if (!this.periodicSkipLogged) {
         this.periodicSkipLogged = true;
@@ -1312,10 +1507,8 @@ export default class NativeGitBridgePlugin extends Plugin {
   }
 
   /**
-   * Queue a sync request without waiting (used only when leaving the
-   * foreground). `moment` is which signal fired it — logged, because the
-   * device's log is the only place that shows whether the blur path wins the
-   * race against onStop.
+   * Queue without waiting on background transitions. Log which signal arrived
+   * before Android stopped the activity.
    */
   private async queueSyncAndForget(moment: "blur" | "hide" = "hide"): Promise<void> {
     const s = this.deviceSettings;
@@ -1336,18 +1529,14 @@ export default class NativeGitBridgePlugin extends Plugin {
     this.lastAutoSyncMs = Date.now();
     try {
       const args: Record<string, unknown> = { protectedPaths: this.effectiveProtectedPaths() };
-      if (action === "sync" || action === "commit") args["message"] = this.renderedSlotMessage("sync-on-close");
+      if (action === "sync" || action === "commit") {
+        args["message"] = this.renderedSlotMessage("sync-on-close");
+        Object.assign(args, largeCommitArgs(this.deviceSettings, false));
+      }
       const req = createRequest(action, args, s.authToken, s.opTimeoutSeconds);
-      // Trigger FIRST, then write. The start has to leave while the window is
-      // still visible, and that window is the launcher's transition — a few
-      // hundred milliseconds. The id is known before the write; the runner
-      // takes a second or more to come up in Termux, and a write of a few
-      // hundred bytes is long done by then. If the write fails, the runner
-      // finds an empty queue and says so in the log, which is harmless.
-      //
-      // `quiet`: no ack, no toast. The companion's ack is a startActivity of
-      // obsidian://, which would pull the app the user is leaving back to the
-      // front; the plugin does not wait for anything here anyway.
+      // Trigger while Android still considers Obsidian visible, then write the
+      // request. A failed write leaves an empty queue. Quiet mode avoids
+      // bringing Obsidian back to the foreground.
       this.makeTransport().trigger(req.id, { quiet: true });
       await this.client.submit(req);
       this.log.add("info", "auto", `Sync-on-close request ${req.id} queued on ${moment} (fire and forget).`);
@@ -1386,11 +1575,8 @@ export default class NativeGitBridgePlugin extends Plugin {
   }
 
   /**
-   * Route a short informational message according to the device setting.
-   * Failures never go through here — they always surface as a modal.
-   *
-   * Note: an Obsidian plugin cannot raise native Android toasts; the choices are
-   * an in-app notice, the status panel, or the log only.
+   * Apply the display preference only to informational messages. Failures remain
+   * visible.
    */
   private notify(message: string): void {
     const mode = this.deviceSettings.notificationMode;
@@ -1571,7 +1757,7 @@ export default class NativeGitBridgePlugin extends Plugin {
           profileId: pairing.profileId ?? this.deviceSettings.profileId,
           // The layout comes from the side that knows both directories. A
           // pairing file without the fields is an older installer, and its
-          // profile has one root — which is what empty means.
+          // profile has one root, which is what empty means.
           vaultInRepo: pairing.vaultInRepo ?? "",
           repoInVault: pairing.repoInVault ?? "",
           termuxIntegrationEnabled: true,
@@ -1619,11 +1805,8 @@ export default class NativeGitBridgePlugin extends Plugin {
   }
 
   /**
-   * A result names the profile that answered. The first one teaches this vault
-   * its own id; after that the id travels in every request and the runner
-   * rejects anything that names a different profile. A mismatch is never
-   * silently adopted — that would be the plugin re-pointing itself at another
-   * vault's repository.
+   * Learn the profile ID from the first result. Reject later mismatches to
+   * prevent switching repositories silently.
    */
   private async learnProfileId(result: BridgeResult): Promise<void> {
     const id = typeof result.profileId === "string" ? result.profileId : "";
@@ -1658,14 +1841,8 @@ export default class NativeGitBridgePlugin extends Plugin {
   pairingWaitMs = PAIRING_WAIT_MS;
 
   /**
-   * `repoInVault` names a folder INSIDE this vault as the repository (ADR-003
-   * stage C); absent, the vault itself is the repository, as always. The
-   * choice is made here, at pairing, and not at "create" or "clone": the
-   * profile the runner writes carries the repository directory, and the
-   * runner never re-points a profile on a request's say-so (ADR-002). A
-   * relative, downward-only offset is the whole of what a claim may say
-   * about location — the other arrangement, a repository ABOVE the vault, is
-   * the installer's alone, where the user types both paths at a terminal.
+   * repoInVault accepts only a descendant. Pairing an ancestor requires explicit
+   * paths in the Termux installer.
    */
   async cmdPairThisVault(opts: { repoInVault?: string; quiet?: boolean } = {}): Promise<boolean> {
     if (!Platform.isAndroidApp) {
@@ -1837,25 +2014,14 @@ export default class NativeGitBridgePlugin extends Plugin {
   }
 
   /**
-   * Once a day, if a re-clone left a repository behind, say so.
-   *
-   * It is invisible (inside a dot-folder inside the config directory) and it
-   * can be hundreds of megabytes on a vault of a few thousand files. Nobody
-   * goes looking for it; the plugin that created it should be the one to
-   * mention it — once a day, never twice in a session, and never again about a
-   * copy the user has decided to keep.
+   * Remind at most once a day about a hidden backup until the user decides to
+   * keep it.
    */
   private async remindAboutPreviousRepos(): Promise<void> {
     const repos = await this.listPreviousRepos();
     if (repos.length === 0) return;
-    // NEVER offer to delete the set-aside repository while this one cannot
-    // stand on its own. A filtered re-clone whose materialize failed (no
-    // credentials for the promisor fetches) lists its unmaterialized files as
-    // deletions — and on the real phone the reminder offered to delete the one
-    // full local copy while exactly that state stood, and the user took the
-    // offer. Suppress the reminder but keep the swap. An ordinary deletion also matches this test; the
-    // cost is a reminder delayed for a day, in a state where deleting the
-    // backup would be reckless anyway.
+    // Suppress deletion prompts while the new checkout shows missing files.
+    // After a failed partial clone the backup may be the only complete copy.
     if (
       this.footprintState()?.partial === true &&
       (this.lastStatus?.status.unstaged.some((e) => e.worktree === "D") ?? false)
@@ -1881,7 +2047,7 @@ export default class NativeGitBridgePlugin extends Plugin {
         ? "Re-cloning this vault put the repository it replaced aside instead of deleting it, because it may hold commits that exist nowhere else."
         : `Re-cloning this vault put ${repos.length} earlier repositories aside instead of deleting them.`,
       "",
-      ...repos.map((r) => `${r.dir} — ${describePreviousRepo(r)}${r.lastCommit ? `, last: ${r.lastCommit}` : ""}`),
+      ...repos.map((r) => `${r.dir} - ${describePreviousRepo(r)}${r.lastCommit ? `, last: ${r.lastCommit}` : ""}`),
       "",
       `Total: ${formatSize(total)}, in ${root}/`,
       "",
@@ -1925,7 +2091,7 @@ export default class NativeGitBridgePlugin extends Plugin {
         body: [
           `${repos.length === 1 ? "One repository" : `${repos.length} repositories`}, ${formatSize(total)}, ${commits} commit${commits === 1 ? "" : "s"} in total.`,
           "Only the history goes: your notes are the files in the vault and are not touched.",
-          "This cannot be undone from here. Any commit that exists only in this copy — anything never pushed — is gone with it.",
+          "This cannot be undone from here. Any commit that exists only in this copy, anything never pushed, is gone with it.",
         ],
         confirmLabel: "Delete permanently",
         icon: "trash",
@@ -1989,18 +2155,8 @@ export default class NativeGitBridgePlugin extends Plugin {
   }
 
   /**
-   * The vault is one folder of a larger repository (a documentation folder in
-   * a code repository, ADR-003). A claim cannot point upward — a file on
-   * shared storage naming an ancestor could name any directory on the phone
-   * (threat model T13) — so the choice travels to the INSTALLER instead: the
-   * plugin writes `runtime/setup.json` saying how many folders up the
-   * repository is, and the one command the user pastes into Termux anyway
-   * (the runner install) finds the vault, reads the file, prints both
-   * absolute paths and asks the user to confirm them at the terminal before
-   * pairing. The runner never reads this file. The repository need not exist
-   * yet: the installer pairs the folder for bootstrap and Create / Clone here
-   * then land the repository above the vault. Nothing here needs git
-   * knowledge, and nothing beyond that one paste happens in Termux.
+   * For a repository above the vault, let the installer confirm both paths in
+   * one terminal session.
    */
   /** Folders between this vault and its repository per a pending setup intent; 0 when none. */
   private setupIntentAbove = 0;
@@ -2045,18 +2201,15 @@ export default class NativeGitBridgePlugin extends Plugin {
   }
 
   /**
-   * Second question: is there a remote to clone? With a URL the installer
-   * clones in the same Termux session the paste opens — git's own credential
-   * prompt appears there if the remote needs one, and the answer is saved for
-   * the repository — so nothing is left for the plugin to fetch afterwards.
-   * Empty means "create it later from here".
+   * An empty URL defers repository creation. Otherwise the installer can clone
+   * in the same Termux session.
    */
   private promptParentClone(levels: number): void {
     new CommitMessageModal(
       this.app,
       {
         title: "Clone a remote into it?",
-        placeholder: "https://github.com/you/project.git — or leave empty",
+        placeholder: "https://github.com/you/project.git, or leave empty",
         submitLabel: "Continue",
         initial: "",
       },
@@ -2179,6 +2332,10 @@ export default class NativeGitBridgePlugin extends Plugin {
    * vault immediately.
    */
   async runSetupChoice(choice: SetupChoice, route: SetupRoute): Promise<void> {
+    if (this.bridgeKind === "direct" && this.desktop !== null) {
+      await this.runDesktopSetupChoice(choice);
+      return;
+    }
     if (route === "paste") {
       await this.writeIntentFile(intentFor(choice, this.app.vault.getName(), new Date()));
       return;
@@ -2234,6 +2391,55 @@ export default class NativeGitBridgePlugin extends Plugin {
     });
   }
 
+  /**
+   * The wizard's answer on a computer: the layout is saved for this device,
+   * git looks again there, and a repository it finds is used as it is;
+   * otherwise it is created or cloned there.
+   */
+  private async runDesktopSetupChoice(choice: SetupChoice): Promise<void> {
+    const layout: DesktopLayout =
+      choice.layout === "above"
+        ? { kind: "above", levels: choice.above }
+        : choice.layout === "inside"
+          ? { kind: "inside", folder: choice.inside }
+          : { kind: "vault" };
+    this.store.setValue(DESKTOP_LAYOUT_KEY, JSON.stringify(layout));
+    this.desktop!.forget();
+    this.rootOffset = parseRootOffset({ vaultInRepo: "", repoInVault: layout.kind === "inside" ? layout.folder : "" });
+    this.lastStatus = null;
+    const facts = await this.desktop!.discover();
+    this.log.add("info", "pairing", `Repository place on this computer: ${JSON.stringify(layout)} (${facts.repoDir || "none yet"})`);
+    if (facts.repoDir !== "") {
+      new Notice(`There is a repository there already (${facts.repoDir}); this vault now uses it.`);
+      await this.cmdStatus(false, false);
+      return;
+    }
+    if (choice.mode === "create") {
+      await this.runInitDirect();
+      return;
+    }
+    const branch = await this.chooseBranch(choice.url);
+    if (branch === null) return;
+    await this.runClone(choice.url, false, choice.lightweight ? "blob:none" : undefined, branch);
+  }
+
+  /** Where this computer keeps its repository, in words, for the setup window. */
+  private desktopLayoutLine(): string {
+    const l = parseDesktopLayout(this.store.getValue(DESKTOP_LAYOUT_KEY));
+    switch (l.kind) {
+      case "auto":
+        return "Where the repository is: the nearest one above this vault, the vault's own included (not chosen yet).";
+      case "vault":
+        return "Where the repository is: this vault.";
+      case "above":
+        return l.levels === 1
+          ? "Where the repository is: the folder that contains this vault."
+          : `Where the repository is: ${l.levels} folders above this vault.`;
+      case "inside":
+        return `Where the repository is: the folder ${l.folder} inside this vault.`;
+    }
+  }
+
   /** Create the repository on `main`, the vault's files staged and nothing committed. */
   private async runInitDirect(): Promise<void> {
     const result = await this.runOperation("init-repo", {
@@ -2270,7 +2476,8 @@ export default class NativeGitBridgePlugin extends Plugin {
     new SetupWizardModal(this.app, {
       vaultName: this.app.vault.getName(),
       configDir: this.app.vault.configDir,
-      paired: this.deviceSettings.authToken !== "",
+      paired: this.bridgeKind === "direct" || this.deviceSettings.authToken !== "",
+      desktop: this.bridgeKind === "direct",
       onDone: (choice, route) => void this.runSetupChoice(choice, route),
       onAdvanced: () => void this.cmdSetupRepositoryAdvanced(),
     }).open();
@@ -2382,17 +2589,8 @@ export default class NativeGitBridgePlugin extends Plugin {
   }
 
   /**
-   * Does this vault hold a repository? Answered from the vault itself, without
-   * a Termux round trip: `.git` is either a directory (normal) or a file (a
-   * worktree link), at the REPOSITORY root — the vault root, or the folder
-   * inside the vault the profile was paired to. Used to decide which
-   * bootstrap steps make sense.
-   *
-   * With the vault INSIDE the repository, `.git` lies above the vault where
-   * Obsidian cannot look, so the answer is the runner's last word
-   * (`repoMissingReported`): the installer pairs such a vault for bootstrap
-   * too, and the first status then says `REPO_MISSING`, which is what turns
-   * the setup window's buttons into Create / Clone.
+   * Check for a local repository before offering Create or Clone. This avoids a
+   * round trip to Termux.
    */
   async vaultHasRepository(): Promise<boolean> {
     // A desktop asks git, which also finds a repository above the vault.
@@ -2521,7 +2719,7 @@ export default class NativeGitBridgePlugin extends Plugin {
 
   /**
    * "Set up the repository for this vault": the missing beginning of the
-   * story, in the same shape as the setup guide — a short list of steps, one
+   * story, in the same shape as the setup guide: a short list of steps, one
    * action each, decided from what this vault actually is right now.
    */
   async cmdSetupRepository(): Promise<void> {
@@ -2529,11 +2727,18 @@ export default class NativeGitBridgePlugin extends Plugin {
     // routes on it is the whole of setting up.
     if (this.bridgeKind === "direct") {
       if (!(await this.setupPrecondition())) return;
+      // The same wizard as Android (0.7.0): Clone or Create, where the
+      // repository is, one action. A repository that exists is managed from
+      // the window with every route, which the wizard reaches as Advanced.
+      if (!(await this.vaultHasRepository())) {
+        this.openSetupWizard();
+        return;
+      }
       await this.cmdSetupRepositoryAdvanced();
       return;
     }
     if (!Platform.isAndroidApp) {
-      new Notice("Native Git Bridge works on Android, and on macOS and Windows where git is installed.");
+      new Notice("Native Git Bridge works on Android, and on macOS, Windows and Linux where git is installed.");
       return;
     }
     // Nothing here yet: the wizard. A repository that exists is managed
@@ -2556,7 +2761,7 @@ export default class NativeGitBridgePlugin extends Plugin {
     const actions: ResultModalAction[] = [];
 
     // Once paired, the repository has a place: the vault, or a folder inside
-    // it. Before pairing it is always "this vault" — the folder is chosen by
+    // it. Before pairing it is always "this vault": the folder is chosen by
     // pairing, and a stale offset from an earlier pairing must not be shown.
     const layout = paired ? describeRootOffset(this.rootOffset) : "";
     const place = paired ? this.repoPlaceName() : "this vault";
@@ -2574,7 +2779,7 @@ export default class NativeGitBridgePlugin extends Plugin {
         "1. Pair this vault (Termux generates the token and answers).",
         "2. Then come back here to create or clone the repository.",
         "",
-        "The repository is normally the vault itself. It can instead be one folder inside the vault — the rest of the vault then stays outside git — and that is decided when pairing, because Termux writes the folder into the profile it creates."
+        "The repository is normally the vault itself. It can instead be one folder inside the vault, the rest of the vault then stays outside git, and that is decided when pairing, because Termux writes the folder into the profile it creates."
       );
       actions.push(...this.pairActions());
       new ResultModal(this.app, "Set up the repository", lines, { actions }).open();
@@ -2584,12 +2789,12 @@ export default class NativeGitBridgePlugin extends Plugin {
     if (!hasRepo) {
       lines.push(
         "Two ways to give it one:",
-        `• Start fresh — create an empty repository in ${place} and, if you want, commit what ${place === "this vault" ? "the vault" : "that folder"} already contains. You can add a remote afterwards.`,
-        `• Clone an existing one — ${place === "this vault" ? "the vault" : "the folder"} keeps the files it already has; anything that exists on both sides is reported and you decide, nothing is overwritten silently.`,
+        `• Start fresh: create an empty repository in ${place} and, if you want, commit what ${place === "this vault" ? "the vault" : "that folder"} already contains. You can add a remote afterwards.`,
+        `• Clone an existing one: ${place === "this vault" ? "the vault" : "the folder"} keeps the files it already has; anything that exists on both sides is reported and you decide, nothing is overwritten silently.`,
         "",
         desktop
           ? "Credentials never come through the plugin. It uses a login this computer already has: Git Credential Manager, the keychain, an SSH key, or `gh auth login`."
-          : "Credentials never come through the plugin. Set them up once in Termux (a credential helper, an SSH key, or `gh auth login`) — see docs/setup.md."
+          : "Credentials never come through the plugin. Set them up once in Termux (a credential helper, an SSH key, or `gh auth login`): see docs/setup.md."
       );
       actions.push(
         { label: "Create a repository here", cta: true, keepOpen: true, onClick: () => this.promptInitRepo() },
@@ -2599,7 +2804,7 @@ export default class NativeGitBridgePlugin extends Plugin {
       // Only what the last status actually reported: claiming "no remote"
       // when the plugin simply has not asked yet would be a lie.
       lines.push(
-        `Remote, as of the last status: ${this.lastRemoteUrl || "not seen yet — run Status to find out"}`,
+        `Remote, as of the last status: ${this.lastRemoteUrl || "not seen yet: run Status to find out"}`,
         "",
         "Fetch, pull and push need one. Set it if the repository has none, or change it if it moved or was set up with the wrong account."
       );
@@ -2616,6 +2821,12 @@ export default class NativeGitBridgePlugin extends Plugin {
         onClick: () => this.promptClone(true),
       });
     }
+    if (desktop) {
+      // The place is this computer's choice and can be changed: the wizard
+      // again, which uses a repository it finds there or makes one.
+      lines.push("", this.desktopLayoutLine());
+      actions.push({ label: "Choose where the repository is…", onClick: () => this.openSetupWizard() });
+    }
     new ResultModal(this.app, "Set up the repository", lines, { actions }).open();
   }
 
@@ -2627,13 +2838,13 @@ export default class NativeGitBridgePlugin extends Plugin {
   private async setupPrecondition(): Promise<boolean> {
     if (this.bridgeKind === "direct") {
       if (!this.deviceSettings.enabledOnThisDevice) {
-        new Notice("Native Git Bridge is switched off on this computer. Switch it on in the plugin's settings first.");
+        new Notice("Native Git Bridge is switched off on this device. Switch it on in its settings.");
         return false;
       }
       return true;
     }
     if (!Platform.isAndroidApp) {
-      new Notice("Native Git Bridge works on Android, and on macOS and Windows where git is installed.");
+      new Notice("Native Git Bridge works on Android, and on macOS, Windows and Linux where git is installed.");
       return false;
     }
     if (this.deviceSettings.authToken === "") {
@@ -2691,12 +2902,7 @@ export default class NativeGitBridgePlugin extends Plugin {
 
   /** Remote URL of the repository as of the last status (already redacted by the runner). */
   lastRemoteUrl = "";
-  /**
-   * Where the vault sits relative to the repository, as the runner reports it.
-   * Absent means they coincide, which is every installation before this and
-   * every runner too old to report it — so the default is not a placeholder,
-   * it is the correct answer for the overwhelming majority of vaults.
-   */
+  /** Older runners omit the offset when the vault and repository roots coincide. */
   private rootOffset: RootOffset = ROOTS_COINCIDE;
   /** One `exclude-add` per session at most; the runner's own add is idempotent. */
   private trashExcludeChecked = false;
@@ -2804,7 +3010,7 @@ export default class NativeGitBridgePlugin extends Plugin {
           body: [
             "The repository will be cloned again from a remote you give next.",
             "Your notes are not touched: files that exist on both sides keep your version and show up as local changes, files that exist only here stay untracked.",
-            "The repository that is here now is NOT deleted — it is set aside in the plugin's runtime folder, with its history intact, and you decide later what to do with it.",
+            "The repository that is here now is NOT deleted: it is set aside in the plugin's runtime folder, with its history intact, and you decide later what to do with it.",
             "Nothing happens until the clone succeeds: a clone that fails leaves everything exactly as it is.",
           ],
           confirmLabel: "Choose the remote",
@@ -2870,14 +3076,8 @@ export default class NativeGitBridgePlugin extends Plugin {
   }
 
   /**
-   * Clone into a vault that already holds files.
-   *
-   * Nothing the vault already has is written over: the repository's tree goes
-   * into the index, everything the vault does not have is written out of it,
-   * and the files that exist on both sides stay as they are and appear in the
-   * panel as ordinary local changes. So the decision the user faces is not a
-   * blind "keep mine or take theirs" before they can see anything — it is the
-   * per-file one they already know, with a diff, after the fact.
+   * Materialize only missing files. Show overlapping vault files as local
+   * changes for individual review.
    */
   /**
    * Setting a remote is where the two ways of attaching a repository either
@@ -2914,7 +3114,7 @@ export default class NativeGitBridgePlugin extends Plugin {
     if (d.remoteReachable !== "true") {
       new ResultModal(this.app, "Remote saved", [
         `Origin is now ${shown}.`,
-        "It could not be reached just now, so there is nothing more to say about it yet — usually credentials that are not set up in Termux, or no connection. Run Fetch once they are.",
+        "It could not be reached just now, so there is nothing more to say about it yet: usually credentials that are not set up in Termux, or no connection. Run Fetch once they are.",
       ]).open();
       return;
     }
@@ -2928,10 +3128,10 @@ export default class NativeGitBridgePlugin extends Plugin {
     if (!localCommits) {
       new ResultModal(
         this.app,
-        "Remote saved — it already has content",
+        "Remote saved: it already has content",
         [
           `Origin is now ${shown}, and it already contains: ${remoteBranches.join(", ")}.`,
-          "This vault has no commits yet, so it can simply take that history over. Your existing files are kept: the ones that also exist in the repository become ordinary local changes, and the rest of the repository is checked out around them — the same result cloning would have given.",
+          "This vault has no commits yet, so it can simply take that history over. Your existing files are kept: the ones that also exist in the repository become ordinary local changes, and the rest of the repository is checked out around them, the same result cloning would have given.",
         ],
         {
           actions: [
@@ -2950,7 +3150,7 @@ export default class NativeGitBridgePlugin extends Plugin {
       "Remote saved; histories are unrelated",
       [
         `Origin is now ${shown}, and it already contains: ${remoteBranches.join(", ")}.`,
-        "This vault also has commits of its own, made here. Git treats the two as unrelated histories: pull will refuse to merge them, and push will be rejected. Nothing is broken — but they cannot simply be joined.",
+        "This vault also has commits of its own, made here. Git treats the two as unrelated histories: pull will refuse to merge them, and push will be rejected. Nothing is broken, but they cannot simply be joined.",
         "",
         "The clean way out: open a NEW empty vault and clone the repository into it, then move your notes across.",
         "The deliberate way: in Termux, either `git pull --allow-unrelated-histories` (keeps both, expect conflicts) or reset onto the remote branch (throws your local commits away). This plugin does neither for you.",
@@ -3049,17 +3249,8 @@ export default class NativeGitBridgePlugin extends Plugin {
   }
 
   /**
-   * The manual route: the DOWNLOAD half is a plain `git clone` command the
-   * user pastes into Termux — git's own prompts and git's own progress meter,
-   * because the first design (an interactive runner run) hid both behind the
-   * progress redirection and read as a hang the moment the credential prompt
-   * was answered. What the user types is saved per repository by the
-   * clone-time credential helper, in Termux. The FINISH half stays the
-   * runner's collision-safe clone-into-vault: pressing Continue queues it,
-   * and a v15 runner adopts the repository already downloaded in
-   * `runtime/clone-tmp/` instead of downloading again. Nothing is queued
-   * until Continue, so nothing can expire or be claimed while the user is
-   * still typing a token.
+   * Run the manual download in Termux before queuing follow-up work so
+   * credential entry cannot outlast the request.
    */
   private runCloneViaTermux(args: Record<string, unknown>): void {
     if (this.lastRunnerVersion > 0 && this.lastRunnerVersion < 15) {
@@ -3094,7 +3285,7 @@ export default class NativeGitBridgePlugin extends Plugin {
     });
     if (cmd === null) {
       new Notice(
-        "Set the repository path in settings first — the clone command addresses the vault by its absolute path in Termux."
+        "Set the repository path in settings first: the clone command addresses the vault by its absolute path in Termux."
       );
       return;
     }
@@ -3106,7 +3297,7 @@ export default class NativeGitBridgePlugin extends Plugin {
       [
         // Two short lines; the command itself sits collapsed below. The previous inline command filled the screen.
         "1. The command is copied. In Termux: paste, Enter, answer git's username/token prompts (saved and reused). Keep Termux visible until the download finishes.",
-        "2. Come back and press Continue — the repository is moved into the vault, nothing is downloaded twice, your notes are kept.",
+        "2. Come back and press Continue: the repository is moved into the vault, nothing is downloaded twice, your notes are kept.",
       ],
       {
         collapsed: { label: "The copied command", text: cmd },
@@ -3120,7 +3311,7 @@ export default class NativeGitBridgePlugin extends Plugin {
             },
           },
           {
-            label: "Continue — finish the clone",
+            label: "Continue: finish the clone",
             cta: true,
             onClick: () => void this.finishManualClone(args),
           },
@@ -3150,7 +3341,7 @@ export default class NativeGitBridgePlugin extends Plugin {
       "The clone needs credentials",
       [
         "The remote asked for credentials and none are saved for this repository. Credentials live only in Termux, and git can only ask for them at a terminal.",
-        "Download the repository in Termux instead: the button opens the instructions — a plain git clone command to paste, with git's own prompts and progress — and the clone is finished here afterwards without a second download.",
+        "Download the repository in Termux instead: the button opens the instructions, a plain git clone command to paste, with git's own prompts and progress, and the clone is finished here afterwards without a second download.",
         ...summarizeGitError(result.error?.stderr, result.error?.stdout, 3),
       ],
       {
@@ -3178,7 +3369,7 @@ export default class NativeGitBridgePlugin extends Plugin {
     } else {
       lines.push(
         `The repository's files are in the vault, and ${collisions.length} of them also existed here.`,
-        "Your versions were kept — they now show in the panel as local changes:",
+        "Your versions were kept: they now show in the panel as local changes:",
         ...collisions.slice(0, 10),
         collisions.length > 10 ? `…and ${collisions.length - 10} more` : "",
         "",
@@ -3199,7 +3390,7 @@ export default class NativeGitBridgePlugin extends Plugin {
     if (result.data?.previousGit) {
       lines.push(
         "",
-        `The repository that was here is not deleted — it is set aside as ${result.data.previousGit} in the plugin's runtime folder. The plugin will remind you about the disk it uses; delete it once you are sure nothing in it is needed.`
+        `The repository that was here is not deleted: it is set aside as ${result.data.previousGit} in the plugin's runtime folder. The plugin will remind you about the disk it uses; delete it once you are sure nothing in it is needed.`
       );
     }
     if (result.data?.configDirTracked === "true" && result.data?.empty !== "true") {
@@ -3255,16 +3446,8 @@ export default class NativeGitBridgePlugin extends Plugin {
         `Recovered result for operation ${marker.id} finished while Obsidian was closed (ok=${r.ok}).`
       );
       await this.client.consume(marker.id);
-      // A recovered result used to be logged and dropped, which is the worst
-      // possible handling of the one case it exists for: a pull that finished
-      // in Termux after Obsidian was gone can have left the repository in a
-      // merge with conflict markers in the files. The user got one info line in
-      // a log they had no reason to open, no error, and a panel with no status
-      // at all — so the next thing they saw was a repository that looked clean.
-      //
-      // Treated exactly like a live result now: the fresh status the runner
-      // attaches to failures is absorbed, and a failure is reported through the
-      // same path, which is what puts the conflict window back on screen.
+      // Send recovered results through the normal handler so interrupted merges
+      // reopen the conflict view.
       this.absorbStatusData(r.data ?? {});
       if (!r.ok) {
         this.renderMutationError(`Native Git: ${marker.action} finished while Obsidian was closed`, r);
@@ -3282,10 +3465,8 @@ export default class NativeGitBridgePlugin extends Plugin {
   }
 
   /**
-   * A repair the last session never finished. Offered, not resumed: nothing
-   * that touches the object store restarts by itself. Continuing
-   * reruns the job from the scan — the scan is idempotent, and whatever an
-   * earlier step already fetched stays fetched.
+   * Offer to resume interrupted repair only after confirmation. Completed
+   * fetches remain available.
    */
   private offerInterruptedRepair(): void {
     const raw = this.store.getValue(REPAIR_JOB_KEY);
@@ -3379,6 +3560,8 @@ export default class NativeGitBridgePlugin extends Plugin {
       { id: "commit", name: "Commit", cb: () => void this.cmdCommit() },
       { id: "sync", name: "Sync", cb: () => void this.cmdSync() },
       { id: "fetch", name: "Fetch", cb: () => void this.cmdFetch() },
+      { id: "choose-account", name: "Choose the account for the remote", cb: () => void this.cmdChooseAccount() },
+      { id: "sign-in", name: "Sign in to the remote", cb: () => void this.cmdSignIn() },
       { id: "stage-all", name: "Stage all changes", cb: () => void this.cmdStageAll() },
       { id: "unstage-all", name: "Unstage all changes", cb: () => void this.cmdUnstageAll() },
       { id: "discard-all", name: "Discard all local changes (keep staged)", cb: () => this.cmdDiscardAll() },
@@ -3394,6 +3577,12 @@ export default class NativeGitBridgePlugin extends Plugin {
       { id: "open-operation-log", name: "Open operation log", cb: () => this.openOperationLog() },
       { id: "open-status-panel", name: "Open status panel", cb: () => void this.openStatusPanel() },
       { id: "open-history-panel", name: "Open history panel", cb: () => void this.openHistoryPanel() },
+      { id: "branches", name: "Branches (switch, create, merge, delete)", cb: () => this.cmdBranches() },
+      { id: "toggle-side-by-side-diff", name: "Toggle side-by-side diff", cb: () => {
+        const on = !this.sharedPrefs.sideBySideDiff;
+        void this.setSharedPref({ sideBySideDiff: on });
+        this.notify(on ? "Native Git: side-by-side diff on (in panes wide enough for it)." : "Native Git: side-by-side diff off.");
+      } },
       { id: "open-output-panel", name: "Show what Termux is doing (output panel)", cb: () => void this.openOutputPanel() },
       { id: "open-file-history-panel", name: "Open history panel for the current file", cb: () => {
         const p = this.activeFilePath();
@@ -3418,15 +3607,17 @@ export default class NativeGitBridgePlugin extends Plugin {
       // The palette command can edit an existing identity because git config overwrites
       // the current value.
       { id: "set-git-identity", name: "Set or change the git identity (typed in Termux, never read here)", cb: () => this.cmdSetGitIdentity() },
-      // The unified repair (0.6.6): one command walks every known problem in
-      // sequence. The routes that start from an error window stay where they
-      // are — a window that caught a specific failure is the shortest path to
-      // its fix — but this is the one place to start from nothing.
+      // Keep repair available before the first successful status.
       { id: "repair-repository", name: "Repair the repository (walk every problem)", cb: () => void this.cmdRepairObjects() },
+      // Submodules (0.7.0): palette commands only; the panel's toolbar stays
+      // as it is, and the per-submodule entries live in the
+      // menu of its row and of its folder in the file explorer.
+      { id: "submodule-add", name: "Add a submodule (another repository in a folder)", cb: () => this.cmdAddSubmodule() },
+      { id: "submodule-update", name: "Update submodules (download them, or bring them to the recorded version)", cb: () => void this.cmdUpdateSubmodules() },
     ];
     for (const c of cmds) this.addCommand({ id: c.id, name: c.name, callback: c.cb });
 
-    // The companion bounces this back for every URI it handles — the
+    // The companion bounces this back for every URI it handles: the
     // deterministic "companion installed and reachable" signal.
     this.registerObsidianProtocolHandler("native-git-bridge-ack", (params) => {
       const p = params as Record<string, string> | undefined;
@@ -3441,14 +3632,15 @@ export default class NativeGitBridgePlugin extends Plugin {
     action: BridgeAction,
     args: Record<string, unknown> = {},
     /**
-     * True only for a step the repair job itself sends. Everything else is
-     * refused while the job runs: the queue is created by one user action and
-     * blocks all other requests until it finishes — the lock's own semantics,
-     * held across the gaps between steps.
+     * Hold the queue lock between repair steps. Only the job itself can bypass
+     * it.
      */
     fromRepairJob = false
   ): Promise<BridgeResult | null> {
     const s = this.deviceSettings;
+    // A pull or a clone is what moves submodule links under the user: the
+    // status that comes back with one may say "Update submodules".
+    if (action === "pull" || action === "sync" || action === "clone-into-vault") this.submoduleHintArmed = true;
     if (this.repairJobStep !== null && !fromRepairJob) {
       new Notice(`A repair is running (${this.repairJobStep}). Wait for it to finish.`);
       return null;
@@ -3458,16 +3650,15 @@ export default class NativeGitBridgePlugin extends Plugin {
       // git this plugin has been checked against. A request could only ever
       // time out.
       new Notice(
-        "Native Git Bridge works on Android, and on macOS and Windows for the repository's state and syncing. " +
-          "On this computer, use git directly or the obsidian-git plugin."
+        "Native Git Bridge works on Android, and on macOS, Windows and Linux where it can start git. " +
+          "On this device, use git directly or the obsidian-git plugin."
       );
       return null;
     }
-    // A desktop has the master switch and nothing else to set up: it starts
-    // git itself. Pairing, the token and the Termux switch belong to the
-    // companion transport.
-    if (this.bridgeKind === "direct" && !s.enabledOnThisDevice) {
-      new Notice("Native Git Bridge is switched off on this computer. Switch it on in its settings.");
+    // The master switch says the same thing on every device. It is on from
+    // the start, so off is somebody's decision, not a setup step left undone.
+    if (!s.enabledOnThisDevice) {
+      new Notice("Native Git Bridge is switched off on this device. Switch it on in its settings.");
       return null;
     }
     if (this.bridgeKind === "companion") {
@@ -3475,10 +3666,6 @@ export default class NativeGitBridgePlugin extends Plugin {
       // notice. A fresh install has no token, and the old message ("run the
       // installer, then paste the token") never mentioned that the companion app
       // and Termux come first.
-      if (!s.enabledOnThisDevice) {
-        this.openSetupGuide("Native Git Bridge is not enabled on this device yet.");
-        return null;
-      }
       if (!s.termuxIntegrationEnabled) {
         this.openSetupGuide("Termux integration is switched off on this device.");
         return null;
@@ -3606,14 +3793,22 @@ export default class NativeGitBridgePlugin extends Plugin {
       await this.client.submit(req);
       const ackBaseline = this.lastCompanionAckMs;
       this.makeTransport().trigger(req.id);
-      const waited = await this.client.awaitResult(req.id, req.timeoutSeconds * 1000, cancel);
+      // A network operation is waited for as long as its progress keeps moving.
+      // On a desktop git is stopped by the same count that ends this wait; a
+      // few seconds on top let its answer, with git's own words, arrive first.
+      const waited = await this.client.awaitResult(
+        req.id,
+        req.timeoutSeconds * 1000 + (this.bridgeKind === "direct" ? DIRECT_WAIT_GRACE_MS : 0),
+        cancel,
+        NETWORK_ACTIONS.has(action) ? NETWORK_WAIT_CAP_SECONDS * 1000 : undefined
+      );
       if (waited.kind === "timeout") {
         // Write the cancel flag so an operation the user stopped waiting for
         // can never execute at some arbitrary later trigger (the runner skips
         // and archives cancelled requests; one already mid-flight in Termux is
         // unaffected and its orphan result is reconciled/swept later).
         await this.client.requestCancel(req.id);
-        // Nothing came back, and a mutation may well have happened anyway — the
+        // Nothing came back, and a mutation may well have happened anyway: the
         // runner finishes what it started. The panel must stop presenting the
         // state it had before.
         if (mutating) this.statusStale = true;
@@ -3641,20 +3836,11 @@ export default class NativeGitBridgePlugin extends Plugin {
         }
         // Diagnose locally right away: a Termux round trip would time out too.
         await this.cmdSelfCheck(true);
-        // A timeout usually means the trigger never reached the runner
-        // (companion missing, permission not granted, allow-external-apps off).
-        // If the companion ACKED this very trigger, it is installed and
-        // reachable — the break is further down (Termux / runner / paths), so
-        // opening its checklist would point at the wrong suspect. Otherwise
-        // open the checklist — once per session, not on every retry.
+        // Show the checklist once per session unless the companion acknowledged
+        // this trigger. An acknowledgement puts the fault further downstream.
         if (this.lastCompanionAckMs > ackBaseline) {
-          // Do NOT call this a Termux fault. The companion took the trigger and
-          // the runner is one-shot: it finishes what it started whether or not
-          // anybody is still waiting, and a result that lands later is picked up
-          // on the next launch. What is actually known is that the budget ran
-          // out, and on a slow device with a short budget that is the whole
-          // story — the earlier wording sent the user hunting a break that was
-          // not there.
+          // A timeout ends the wait. The runner can still finish and leave a
+          // result for the next launch.
           this.log.add(
             "warn",
             action,
@@ -3696,18 +3882,8 @@ export default class NativeGitBridgePlugin extends Plugin {
       this.lastVerdict = result.ok
         ? `${action} finished`
         : `${action} failed: ${result.error?.message ?? `exit ${result.exitCode}`}`;
-      // The one failure whose answer is a window, not a message: the runner
-      // says there is no repository here, and the vault agrees (no .git).
-      // Every operation lands in this seam — pull, push, sync, commit, a
-      // diff, a history page — so the catch lives here once, opens the
-      // repository setup window (Create / Clone), and hands the caller null:
-      // already handled, nothing further to render. `status` is the
-      // exception, because it is also sent automatically in the background;
-      // its user-initiated paths make the same offer through the flag in
-      // cmdStatus, and a background refresh must never pop a window. A vault
-      // that HAS a .git the runner cannot use keeps its ordinary error
-      // window — offering to create a repository over one that exists would
-      // be worse than the honest failure.
+      // Offer setup only after confirming no repository exists. A failed probe
+      // alone is inconclusive.
       if (!result.ok && result.error?.code === "REPO_MISSING") {
         this.repoMissingReported = true;
         await this.probeRepository();
@@ -3734,17 +3910,8 @@ export default class NativeGitBridgePlugin extends Plugin {
       window.clearInterval(ticker);
       this.inFlight.delete(req.id);
       if (mutating) this.lock.release(req.id);
-      // The display slots are single, and two READ-ONLY requests are allowed to
-      // overlap by design: only a mutation takes the lock, and the runner
-      // drains its queue one request at a time anyway. What was not allowed for
-      // was the teardown — it cleared the slots unconditionally, so the first
-      // answer to arrive wiped the progress line AND the cancel token of a
-      // request that was still running, leaving the panel idle over live work
-      // and the Cancel button pointing at nothing.
-      //
-      // Same ownership rule the three wait tickers were given in 0.6.3, one
-      // level up: clear only what is still yours, and hand the slots to
-      // whatever is still in flight rather than to nobody.
+      // Overlapping reads share one display. On completion, restore the request
+      // still in flight.
       if (this.runningId === req.id) this.adoptNewestInFlight();
       // The history panels' copy of the state line is written only by the
       // per-second tick, and the ticker is already cleared by now, so without
@@ -3788,12 +3955,8 @@ export default class NativeGitBridgePlugin extends Plugin {
   }
 
   /**
-   * Take the newest line out of the runner's progress stream for one request.
-   *
-   * Silent about everything: no such file (an older runner, or a request that
-   * never started), an unreadable one, a stream with nothing in it yet. This
-   * decorates a status line — an operation that works without it must not be
-   * made to look broken because a decoration failed.
+   * Progress is optional. A missing stream must not turn a running operation
+   * into an error.
    */
   private async refreshLiveProgress(id: string): Promise<void> {
     try {
@@ -3833,7 +3996,7 @@ export default class NativeGitBridgePlugin extends Plugin {
       this.app,
       "Termux runner is outdated",
       [
-        `Runner version: ${version} — this plugin needs ${RUNNER_MIN_VERSION}.`,
+        `Runner version: ${version}, this plugin needs ${RUNNER_MIN_VERSION}.`,
         RUNNER_OUTDATED_HINT,
       ],
       { isError: true }
@@ -3847,6 +4010,7 @@ export default class NativeGitBridgePlugin extends Plugin {
       isDesktopApp: Platform.isDesktopApp,
       isMacOS: Platform.isMacOS,
       isWin: Platform.isWin,
+      isLinux: Platform.isLinux,
     });
     if (kind !== "direct") return kind;
     return this.desktop !== null ? "direct" : "none";
@@ -3856,12 +4020,19 @@ export default class NativeGitBridgePlugin extends Plugin {
   desktop: DesktopBridge | null = null;
 
   private setUpBridgeKind(): void {
-    if (!Platform.isDesktopApp || !(Platform.isMacOS || Platform.isWin)) return;
+    if (!Platform.isDesktopApp || !(Platform.isMacOS || Platform.isWin || Platform.isLinux)) return;
     // The desktop adapter knows the vault's folder on disk; the mobile one
     // has no such method, and this branch is never reached there.
     const adapter = this.app.vault.adapter as { getBasePath?: () => string };
     const vaultDir = typeof adapter.getBasePath === "function" ? adapter.getBasePath() : "";
-    const desktop = new DesktopBridge(Platform.isWin ? "win32" : "darwin", vaultDir, () => this.store.getValue(DESKTOP_GIT_PATH_KEY) ?? "", undefined, new RuntimePaths(this.app.vault.configDir).root);
+    const desktop = new DesktopBridge(
+      Platform.isWin ? "win32" : Platform.isLinux ? "linux" : "darwin",
+      vaultDir,
+      () => this.store.getValue(DESKTOP_GIT_PATH_KEY) ?? "",
+      undefined,
+      new RuntimePaths(this.app.vault.configDir).root,
+      () => parseDesktopLayout(this.store.getValue(DESKTOP_LAYOUT_KEY))
+    );
     if (vaultDir !== "" && desktop.available) this.desktop = desktop;
   }
 
@@ -3889,33 +4060,15 @@ export default class NativeGitBridgePlugin extends Plugin {
   }
 
   /**
-   * Open an https URL the most reliable way available.
-   *
-   * Obsidian routes https to a Chrome Custom Tab, whose download session is
-   * ephemeral — APK downloads started there frequently never reach Downloads.
-   * The companion, being a real app, can fire a plain ACTION_VIEW that lands
-   * in the default browser, where downloads behave normally. So: if a
-   * companion has answered at least once, ask IT to open the URL; otherwise
-   * fall back to Obsidian's own handling.
-   *
-   * `companionUri` must be a fixed companion host (the URL itself lives in the
-   * companion), which keeps the "URI carries intent, never payload" property.
+   * Prefer the external browser for downloads. The companion accepts a fixed
+   * destination rather than an arbitrary URL.
    */
   private openUrlPreferCompanion(companionUri: string, directUrl: string): void {
     if (this.lastCompanionAckMs > 0) this.openExternalUri(companionUri);
     else this.openExternalUri(directUrl);
   }
 
-  /**
-   * Bring Termux to the foreground — the ONE place every "open Termux"
-   * goes through. When the companion has reported Termux missing, opening
-   * it is impossible, so route to getting it instead: the companion opens
-   * Termux's page inside F-Droid (one Install tap) and falls back to the
-   * official site when F-Droid is not installed either; without a companion
-   * ack the site is the only reliable target. When the report is "installed"
-   * or nothing has answered yet, send open-termux — a current companion
-   * applies the same F-Droid-then-site fallback on its side.
-   */
+  /** Use the companion's install fallback when Termux is missing. */
   openTermux(): void {
     if (this.lastAckTermuxInstalled === false) {
       this.openUrlPreferCompanion(COMPANION_GET_TERMUX_URI, TERMUX_SITE_URL);
@@ -3951,11 +4104,8 @@ export default class NativeGitBridgePlugin extends Plugin {
   private ackWaiters: Array<() => void> = [];
 
   /**
-   * The companion (>= 0.4.0) bounces obsidian://native-git-bridge-ack back for
-   * every URI it receives, giving a DETERMINISTIC "companion is installed and
-   * reachable" signal — and, since 0.4.1, whether Termux itself is installed
-   * (the WebView cannot query other packages; the companion can). Registered
-   * in onload.
+   * Companion 0.4.0+ acknowledges received URIs. Use the acknowledgement to
+   * distinguish delivery from runner completion.
    */
   onCompanionAck(src?: string, termux?: string, companionVersion?: string): void {
     this.lastCompanionAckMs = Date.now();
@@ -3989,11 +4139,8 @@ export default class NativeGitBridgePlugin extends Plugin {
   }
 
   /**
-   * Secondary signal: the WebView losing visibility when another activity
-   * comes to the front. Kept alongside the ack because a pre-0.4.0 companion
-   * never acks — visibility is the only evidence it opened. Noisy by nature
-   * (Obsidian goes background for many reasons), which is why the ack, when
-   * available, decides first.
+   * A visibility change can come from another app. Prefer an explicit
+   * acknowledgement.
    */
   private awaitAppSwitch(): Promise<boolean> {
     return new Promise((resolve) => {
@@ -4029,7 +4176,7 @@ export default class NativeGitBridgePlugin extends Plugin {
 
   /**
    * Open the companion app's setup checklist. When nothing opens (no handler
-   * for the scheme), the companion is not installed — explain and hand the
+   * for the scheme), the companion is not installed: explain and hand the
    * user the APK download link.
    */
   async openCompanionSetup(): Promise<void> {
@@ -4038,14 +4185,8 @@ export default class NativeGitBridgePlugin extends Plugin {
       return;
     }
     this.log.add("info", "companion", "Opening companion setup checklist.");
-    // Version metadata for display only: the companion has no access to the
-    // vault, so it cannot learn the plugin/runner versions any other way.
-    // Numbers only — no paths, no token, nothing the companion acts upon.
-    // `rship` (what this build ships) joined `rmin` because the companion,
-    // given only the floor, treated it as THE correct runner version and
-    // branded every up-to-date runner stale and the plugin lagging. `cmin` is the companion floor, so the
-    // setup screen can tell "below what the plugin works with" from "an
-    // update exists".
+    // Send version information for display because the companion cannot read the
+    // vault. Distinguish minimum and bundled versions.
     const q =
       `?pv=${encodeURIComponent(this.manifest.version)}&rv=${this.lastRunnerVersion}` +
       `&rmin=${RUNNER_MIN_VERSION}&rship=${RUNNER_SHIPPED_VERSION}` +
@@ -4059,7 +4200,7 @@ export default class NativeGitBridgePlugin extends Plugin {
       [
         "Nothing opened, which usually means the Git Bridge Companion app is not installed on this device.",
         "The companion is the only supported trigger: it holds the Android permission to run the Termux runner. Without it, requests just time out.",
-        "Copy the link below and paste it into your browser (Chrome/Firefox). That is the reliable route here: with no companion installed, Obsidian can only open its built-in browser tab, whose downloads are often discarded when the tab closes — so the APK never reaches Downloads.",
+        "Copy the link below and paste it into your browser (Chrome/Firefox). That is the reliable route here: with no companion installed, Obsidian can only open its built-in browser tab, whose downloads are often discarded when the tab closes, so the APK never reaches Downloads.",
         `Latest release (companion APK): ${COMPANION_RELEASES_URL}`,
         "After installing, grant the 'Run commands in Termux environment' permission in the companion, then try again.",
       ],
@@ -4090,14 +4231,7 @@ export default class NativeGitBridgePlugin extends Plugin {
     const result = await this.runOperation("status");
     if (!result) return;
     if (!result.ok) {
-      // A refresh pressed in a vault that simply has no repository yet is not
-      // a fault to report, it is a question to answer: the runner says
-      // REPO_MISSING, the vault agrees (no .git), and the actionable window is
-      // the repository setup with its Create / Clone buttons. Only for a
-      // USER-initiated status (the panel's refresh button, the palette
-      // command): an automatic background refresh must never pop a modal.
-      // A vault that HAS a .git the runner cannot use keeps the error window —
-      // offering to create a repository over one that exists would be worse.
+      // Offer setup for a missing repository only when its absence is certain.
       if (
         offerSetupWhenMissing &&
         result.error?.code === "REPO_MISSING" &&
@@ -4109,13 +4243,7 @@ export default class NativeGitBridgePlugin extends Plugin {
       this.renderStatusFailure(result);
       return;
     }
-    // ONE path into lastStatus. This used to parse and assign the fields here,
-    // duplicating absorbStatusData minus the merge/rebase ones — so a refresh
-    // silently dropped them. The visible symptom: a failed pull (which goes
-    // through absorbStatusData) raised the "merge in progress" banner, and the
-    // very next status refresh made it disappear again while git was still
-    // mid-merge and still refusing to pull. The same omission also cost the
-    // commit modal its prefilled MERGE_MSG after any refresh.
+    // Use the same status parser on refresh so pending merges retain MERGE_MSG.
     this.absorbStatusData(result.data ?? {});
     if (!silent) this.openStatusModal();
   }
@@ -4184,7 +4312,7 @@ export default class NativeGitBridgePlugin extends Plugin {
   ): Promise<{ moved: number; failed: string[]; absent: number }> {
     const adapter = this.app.vault.adapter;
     // The trash is at the vault root and nothing excludes it from git, so a
-    // file moved there is a file the next `git add -A` commits — including
+    // file moved there is a file the next `git add -A` commits: including
     // one this very repair took out of a sparse-PROTECTED path.
     await this.ensureTrashExcluded();
     let moved = 0;
@@ -4257,26 +4385,15 @@ export default class NativeGitBridgePlugin extends Plugin {
   }
 
   /**
-   * Carry out a sparse repair plan and say exactly what happened.
-   *
-   * The order matters. The index entries go first: `git rm --cached` needs
-   * nothing from the worktree, while trashing a file that is still in the index
-   * turns a staged addition into a staged addition of a missing file — the
-   * precise state this repair exists to clear.
-   *
-   * Every branch reports. The old code counted a trash failure as "not a
-   * failure" whenever the file turned out not to exist, so a plan that could do
-   * nothing at all announced "Moved 0 files to the trash" and left the user to
-   * re-run the same dead end.
+   * Repair the index before trashing files. Otherwise a staged addition can
+   * point to a missing file. Report failures even when nothing was moved.
    */
   private async runSparseRepair(plan: SparseRepairPlan): Promise<void> {
     const done: string[] = [];
     const problems: string[] = [];
 
-    // Conflicted protected paths go through the same action, in the same
-    // request when both kinds are present: the runner picks the call that fits
-    // each entry. This is the exit from the loop the user was in — sync
-    // blocked, repair unable to touch the one path blocking it, sync blocked.
+    // Clear protected conflicts alongside other index repairs so they cannot
+    // leave sync blocked.
     const allPaths = [...plan.unstage, ...plan.resolveToHead];
     if (allPaths.length > 0) {
       // protectedPaths is NOT optional here: the runner checks each path
@@ -4365,21 +4482,21 @@ export default class NativeGitBridgePlugin extends Plugin {
         }
         if (plan.unstage.length > 0) {
           body.push(
-            `Remove from the index only (${plan.unstage.length}) — staged additions with no file on disk:`,
+            `Remove from the index only (${plan.unstage.length}): staged additions with no file on disk:`,
             ...plan.unstage.slice(0, 8),
             plan.unstage.length > 8 ? `…and ${plan.unstage.length - 8} more` : ""
           );
         }
         if (plan.resolveToHead.length > 0) {
           body.push(
-            `Restore to the committed version (${plan.resolveToHead.length}) — conflicted inside a protected folder:`,
+            `Restore to the committed version (${plan.resolveToHead.length}): conflicted inside a protected folder:`,
             ...plan.resolveToHead.slice(0, 8),
             plan.resolveToHead.length > 8 ? `…and ${plan.resolveToHead.length - 8} more` : "",
             "These are files this device is not allowed to edit, so the committed version is the one to keep. Restoring it clears the conflict and lets the merge be finished; nothing on disk is touched."
           );
         }
         body.push(
-          "Trashed files go to .trash in the vault and can be restored from there. Index entries are removed with 'git rm --cached', which only undoes a staged addition — nothing in the last commit is touched, and no file is deleted by it."
+          "Trashed files go to .trash in the vault and can be restored from there. Index entries are removed with 'git rm --cached', which only undoes a staged addition: nothing in the last commit is touched, and no file is deleted by it."
         );
         new ConfirmModal(
           this.app,
@@ -4469,6 +4586,30 @@ export default class NativeGitBridgePlugin extends Plugin {
     }
   }
 
+  /** Confirm before revealing a hidden path. Wait for the choice to take effect. */
+  cmdSparseShowAgain(path: string): Promise<void> {
+    // Nothing is hidden any more: only the protection goes, no question in that.
+    if (this.releaseStaleSparseProtection(path)) return Promise.resolve();
+    return new Promise((resolve) => {
+      new ConfirmModal(
+        this.app,
+        {
+          title: "Show this path again?",
+          body: [
+            `'${path}' is checked out on this device again and stops being protected, so its files become ordinary files that this device commits and pushes.`,
+            "Nothing changes in the repository or on other devices. On a lightweight clone the content is downloaded first.",
+          ],
+          confirmLabel: "Show again",
+          icon: "eye",
+        },
+        async (ok) => {
+          if (ok) await this.cmdSparseExclude(path, false);
+          resolve();
+        }
+      ).open();
+    });
+  }
+
   /**
    * Only flag a mismatch when status confirms that a protected path is no longer
    * hidden.
@@ -4512,15 +4653,7 @@ export default class NativeGitBridgePlugin extends Plugin {
     if (standalone) await this.refreshAfterRuleChange(result.data);
   }
 
-  /**
-   * Bring the panel in step after an ignore-rule change (.gitignore, sparse,
-   * .git/info/exclude). A result that carried fresh status fields is absorbed
-   * for free — since runner v16 that includes exclude-add/remove; one that
-   * did not (an older runner's exclude change, and .gitignore, which the
-   * plugin writes itself) costs one status round trip. That cost is
-   * deliberate: every route that changes a rule must leave the panel
-   * agreeing with git, or the rule looks like it did nothing.
-   */
+  /** Refresh status after ignore rules change so the panel reflects Git's view. */
   private async refreshAfterRuleChange(data?: Record<string, string>): Promise<void> {
     if (data?.branchInfo) {
       this.absorbStatusData(data);
@@ -4557,6 +4690,180 @@ export default class NativeGitBridgePlugin extends Plugin {
     new Notice(explanation);
   }
 
+  // ------------------------------------------------------------ submodules
+
+  /** Set before a pull, sync or clone; the status it brings back may then say "Update submodules". */
+  private submoduleHintArmed = false;
+
+  /**
+   * Offer submodule updates only after pull or clone. Local commits can also
+   * move a submodule away from its recorded version.
+   */
+  private maybeHintSubmodules(before: SubmoduleInfo[], now: SubmoduleInfo[]): void {
+    if (!this.submoduleHintArmed) return;
+    this.submoduleHintArmed = false;
+    const was = new Map(before.map((s) => [s.path, s.state]));
+    const stale = now.filter(
+      (s) => s.state === "not-checked-out" || (s.state === "other-commit" && was.get(s.path) !== "other-commit")
+    );
+    if (stale.length === 0) return;
+    const frag = document.createDocumentFragment();
+    const msg = document.createElement("div");
+    msg.textContent =
+      stale.length === 1
+        ? `The submodule '${stale[0]!.path}' is ${describeSubmodule(stale[0]!)}. Update downloads it at the version this vault records.`
+        : `${stale.length} submodules are not downloaded or not at the version this vault records. Update brings them there.`;
+    const btn = document.createElement("button");
+    btn.textContent = "Update submodules";
+    frag.append(msg, btn);
+    const notice = new Notice(frag, 0);
+    btn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      notice.hide();
+      void this.cmdUpdateSubmodules();
+    });
+    this.log.add("info", "submodules", `Submodules to update: ${stale.map((s) => `${s.path} (${s.state})`).join(", ")}`);
+  }
+
+  /** Whether the bridge answering here can serve the submodule actions (runner v18 or the desktop). */
+  private submodulesSupported(): boolean {
+    if (this.bridgeKind === "direct") return true;
+    if (this.lastRunnerVersion > 0 && this.lastRunnerVersion < 18) {
+      new Notice("Submodules need the Termux runner from this plugin version (v18). Update the runner first (Setup guide).");
+      return false;
+    }
+    return true;
+  }
+
+  /** Download submodules, or bring them to the recorded version: all of them, or the one at `path`. */
+  async cmdUpdateSubmodules(path?: string): Promise<void> {
+    if (!this.submodulesSupported()) return;
+    const result = await this.runOperation("submodule-update", path === undefined ? {} : { path });
+    if (!result) return;
+    if (!result.ok) {
+      this.renderMutationError("Native Git: could not update the submodules", result);
+      return;
+    }
+    this.absorbStatusData(result.data ?? {});
+    const left = (this.lastStatus?.submodules ?? []).filter(needsUpdate);
+    this.notify(
+      left.length === 0
+        ? path === undefined
+          ? "Submodules are up to date."
+          : `Submodule '${path}' is up to date.`
+        : `Updated; still not at the recorded version: ${left.map((s) => s.path).join(", ")}.`
+    );
+  }
+
+  /**
+   * Add another repository as a submodule: its address, then the folder it
+   * goes in (a new or empty one). Committed with the next commit or sync,
+   * like any other change: the panel shows `.gitmodules` and the folder.
+   */
+  cmdAddSubmodule(): void {
+    if (!this.submodulesSupported()) return;
+    new CommitMessageModal(
+      this.app,
+      {
+        title: "Add a submodule: its address",
+        placeholder: "https://example.com/team/notes-shared.git",
+        submitLabel: "Next",
+        subject: "Address",
+      },
+      (raw) => {
+        if (raw === null) return;
+        const url = raw.trim();
+        if (url === "") return;
+        const base = (url.replace(/[/\\]+$/, "").split(/[/:\\]/).pop() ?? "").replace(/\.git$/, "");
+        new CommitMessageModal(
+          this.app,
+          {
+            title: "Add a submodule: the folder",
+            placeholder: "Shared/notes",
+            submitLabel: "Add submodule",
+            subject: "Folder",
+            initial: this.vaultToRepoHint(base),
+          },
+          async (folderRaw) => {
+            if (folderRaw === null) return;
+            const folder = folderRaw.trim().replace(/^\/+|\/+$/g, "");
+            if (folder === "") return;
+            const result = await this.runOperation("submodule-add", { url, path: folder });
+            if (!result) return;
+            if (!result.ok) {
+              this.renderMutationError("Native Git: could not add the submodule", result);
+              return;
+            }
+            this.absorbStatusData(result.data ?? {});
+            this.notify(`Submodule added in '${folder}'. Commit or sync to record it in this vault.`);
+          }
+        ).open();
+      }
+    ).open();
+  }
+
+  /** The folder field's first value: inside the vault's folder of a repository that is bigger than the vault. */
+  private vaultToRepoHint(name: string): string {
+    if (this.rootOffset.kind === "vault-in-repo" && this.rootOffset.offset !== "") {
+      return `${this.rootOffset.offset.replace(/\/+$/, "")}/${name}`;
+    }
+    return name;
+  }
+
+  /** Commit what changed inside one submodule and stage its new link here. */
+  cmdCommitInSubmodule(path: string): void {
+    if (!this.submodulesSupported()) return;
+    new CommitMessageModal(
+      this.app,
+      {
+        title: `Commit inside the submodule '${path}'`,
+        placeholder: "What changed",
+        submitLabel: "Commit",
+        initial: this.renderedSlotMessage("sync"),
+      },
+      async (raw) => {
+        if (raw === null) return;
+        const message = raw.trim();
+        if (message === "") return;
+        const result = await this.runOperation("submodule-commit", { path, message });
+        if (!result) return;
+        if (!result.ok) {
+          this.renderMutationError("Native Git: could not commit inside the submodule", result);
+          return;
+        }
+        this.absorbStatusData(result.data ?? {});
+        this.notify(
+          result.data?.submoduleCommitted === "true"
+            ? `Committed inside '${path}'; its new version is staged here. Commit or sync to record it, and push sends the submodule first.`
+            : `Nothing to commit inside '${path}'.`
+        );
+      }
+    ).open();
+  }
+
+  /** The submodule entries of a row's or folder's menu, above the ordinary ones. */
+  private addSubmoduleEntries(menu: Menu, path: string): boolean {
+    const sub = submoduleAt(this.lastStatus?.submodules, path);
+    if (!sub) return false;
+    menu.addItem((i) => i.setTitle(`Submodule: ${describeSubmodule(sub)}`).setIsLabel(true));
+    menu.addItem((i) =>
+      i
+        .setTitle(sub.state === "not-checked-out" ? "Download submodule" : "Update submodule to the recorded version")
+        .setIcon("download")
+        .onClick(() => void this.cmdUpdateSubmodules(sub.path))
+    );
+    if (sub.state !== "not-checked-out") {
+      menu.addItem((i) =>
+        i
+          .setTitle("Commit inside submodule…")
+          .setIcon("git-commit-horizontal")
+          .onClick(() => this.cmdCommitInSubmodule(sub.path))
+      );
+    }
+    menu.addSeparator();
+    return true;
+  }
+
   /** The untrack confirmation, shared by the notice-upgrade and the menu entry. */
   private offerUntrack(path: string, lead?: string): void {
     new ConfirmModal(
@@ -4566,7 +4873,7 @@ export default class NativeGitBridgePlugin extends Plugin {
         body: [
           ...(lead === undefined ? [] : [lead]),
           `'${path}' stays on disk; a deletion enters the index for you to commit.`,
-          "Once that commit reaches your other devices, their pull deletes their copy — or reports a conflict if it has local changes. The panel shows and resolves both.",
+          "Once that commit reaches your other devices, their pull deletes their copy, or reports a conflict if it has local changes. The panel shows and resolves both.",
           "Without an ignore rule for the path, the next sync or commit stages the file right back.",
         ],
         confirmLabel: "Stop tracking",
@@ -4613,7 +4920,12 @@ export default class NativeGitBridgePlugin extends Plugin {
     }
     this.absorbStatusData(scan.data ?? {});
     const before = parseCountObjects(scan.data?.countObjects ?? "");
-    const rescue = (scan.data?.rescueBranches ?? "")
+    this.confirmMaintenance(before, scan.data?.rescueBranches ?? "");
+  }
+
+  /** Reuse the scan totals so confirmation needs no extra round trip. */
+  private confirmMaintenance(before: ObjectStats, rescueBranches: string): void {
+    const rescue = rescueBranches
       .split("\n")
       .map((s) => s.trim())
       .filter((s) => s !== "");
@@ -4676,13 +4988,8 @@ export default class NativeGitBridgePlugin extends Plugin {
   }
 
   /**
-   * The footprint state, read on demand. The settings toggles used to be dead
-   * until some OTHER action happened to fetch a status — on a fresh launch
-   * that read as buttons that do not press. Now the toggle itself asks: one
-   * silent status round trip when nothing has been heard yet this session,
-   * and the command proceeds from what the repository actually is. Null means
-   * handled — a repo-less vault got the setup window (the same offer every
-   * operation makes), a failure got its error window — and the caller stops.
+   * Read the repository state on demand so the toggles work before the first
+   * status refresh.
    */
   private async ensureFootprintState(): Promise<{ shallow: boolean; partial: boolean } | null> {
     const known = this.footprintState();
@@ -4704,7 +5011,7 @@ export default class NativeGitBridgePlugin extends Plugin {
   /**
    * All four footprint changes share one shape: confirm with the consequences
    * stated, run the action, and let the ABSORBED status decide what the toggle
-   * shows — a change the runner refused changes nothing on screen.
+   * shows: a change the runner refused changes nothing on screen.
    */
   private footprintChange(
     title: string,
@@ -4807,7 +5114,7 @@ export default class NativeGitBridgePlugin extends Plugin {
       `Re-request the newest ${depth} commits?`,
       [
         `One bounded download: git asks the remote for the newest ${depth} commits, which is the window this device already keeps, and rewrites the shallow boundary as it lands.`,
-        "Anything missing INSIDE that window comes back. Anything older was never on this device and still will not be — which is what the setting is for.",
+        "Anything missing INSIDE that window comes back. Anything older was never on this device and still will not be, which is what the setting is for.",
         "Nothing is deleted and the history stays shortened.",
       ],
       `Re-request ${depth} commits`,
@@ -4853,7 +5160,7 @@ export default class NativeGitBridgePlugin extends Plugin {
     await this.footprintChange(
       "Disable partial clone?",
       [
-        "Everything the filter skipped is fetched from the remote first — one large download — and the repository is unmarked only once nothing is missing.",
+        "Everything the filter skipped is fetched from the remote first, one large download, and the repository is unmarked only once nothing is missing.",
       ],
       "Disable partial clone",
       "Native Git: partial clone stays",
@@ -5130,8 +5437,8 @@ export default class NativeGitBridgePlugin extends Plugin {
       past = all
         .filter((s) => s.id !== current?.id)
         .slice(0, 5)
-        // The action is the stream's own first line — the runner opens every one
-        // with "<action> started" — so nothing has to be remembered for it.
+        // The action is the stream's own first line: the runner opens every one
+        // with "<action> started", so nothing has to be remembered for it.
         .map((s) => ({ id: s.id, action: streamAction(s.text) ?? "operation", text: s.text }));
     }
     return {
@@ -5168,11 +5475,8 @@ export default class NativeGitBridgePlugin extends Plugin {
         await view.tick();
         return;
       }
-      // A leaf of the right type that still is not this view is a leftover — a
-      // workspace restored from a session where the type was not registered
-      // renders as an empty black pane with the right title. Say so in the log
-      // (the shared bundle carries it) and rebuild the leaf instead of
-      // revealing the husk again.
+      // Rebuild restored leaves that have the right type but lack a live view
+      // instance.
       this.log.add(
         "warn",
         "output-panel",
@@ -5188,13 +5492,8 @@ export default class NativeGitBridgePlugin extends Plugin {
   }
 
   /**
-   * The progress streams worth putting in a bundle: the newest few, whole.
-   *
-   * Newest first because a report is almost always about what just happened,
-   * and capped because these files exist to be watched, not archived — five of
-   * them at 8 KB each is a bundle that still opens on a phone and still fits in
-   * a message. Request ids begin with a sortable timestamp, so ordering them is
-   * a string comparison and needs no file stats.
+   * Keep the newest complete progress streams. Timestamped names sort without
+   * file metadata.
    */
   private async collectProgressStreams(
     paths: RuntimePaths,
@@ -5339,36 +5638,19 @@ export default class NativeGitBridgePlugin extends Plugin {
     new Notice(
       excluded
         ? `Saved as ${notePath}. ${LOG_NOTE_GLOB} is excluded from git on this device, so it is not a change.`
-        : `Saved as ${notePath} — git was not told to ignore it, so it shows as untracked.`
+        : `Saved as ${notePath}: git was not told to ignore it, so it shows as untracked.`
     );
     this.offerFileMenu(notePath);
   }
 
-  /**
-   * Open the note's own file menu, so Share is one tap away instead of a hunt
-   * through the pane header.
-   *
-   * EXPERIMENT, and it may not survive. Obsidian exposes no share API at all —
-   * the word does not occur in its typings — and the only automatic route would
-   * be `app.commands.executeCommandById`, which is not public, whose id is
-   * undocumented and mobile-only, and which would break silently for everyone
-   * the day it changed. This plugin already refused that class of bet once, for
-   * Version History Diff's internals (`docs/limitations.md`).
-   *
-   * What is used here is entirely public: `Workspace.trigger` and
-   * `Menu.showAtPosition`, with `file-menu`, the same documented event this
-   * plugin already handles. Whether Obsidian's own mobile Share is added
-   * THROUGH that event or hard-coded past it is the open question, and there is
-   * no public way to read a Menu's items back, so the plugin cannot tell either.
-   * If Share does not appear, this comes out.
-   */
+  /** Open the note's file menu when available so Share is easy to find. */
   private offerFileMenu(path: string): void {
     const file = this.app.vault.getAbstractFileByPath(path);
     if (!(file instanceof TFile)) return;
     const menu = new Menu();
     this.app.workspace.trigger("file-menu", menu, file, "more-options");
     // Top-centre: a menu anchored to a corner on a phone opens off the edge,
-    // and there is no element here to anchor to — the button that opened it
+    // and there is no element here to anchor to: the button that opened it
     // belongs to a window that is closing.
     const win = this.app.workspace.containerEl.win;
     menu.showAtPosition({ x: Math.round(win.innerWidth / 2), y: 96 });
@@ -5461,7 +5743,7 @@ export default class NativeGitBridgePlugin extends Plugin {
     this.sharedPrefs = { ...this.sharedPrefs, ...patch };
     await this.saveData(this.sharedPrefs);
     if (patch.showExplorerSigns !== undefined) this.explorerSigns.apply();
-    // Re-render open diff panes (from their cached diff — no Termux round
+    // Re-render open diff panes (from their cached diff: no Termux round
     // trip) so wrap/invisibles toggles apply immediately; refresh the panels
     // so a tree/list toggle applies too.
     for (const leaf of this.app.workspace.getLeavesOfType(NGB_DIFF_VIEW)) {
@@ -5503,14 +5785,13 @@ export default class NativeGitBridgePlugin extends Plugin {
           : `${folders.length} folders are repositories of their own and were left out of this one (added to .git/info/exclude).`
       );
     }
-    // The two roots, before anything else in this function: every path below
-    // is repository-relative and the conversion has to be current before one
-    // of them reaches the adapter. Absent fields answer "the roots coincide",
-    // which is what a runner too old to report them means.
-    this.rootOffset = parseRootOffset({
-      vaultInRepo: d.vaultInRepo,
-      repoInVault: d.repoInVault,
-    });
+    // Update both roots before converting repository paths to vault paths.
+    if (d.branchInfo || d.vaultInRepo !== undefined || d.repoInVault !== undefined) {
+      this.rootOffset = parseRootOffset({
+        vaultInRepo: d.vaultInRepo,
+        repoInVault: d.repoInVault,
+      });
+    }
     // Remember what the runner said, so the next load knows the layout before
     // its first round trip. The runner is the authority (it holds both
     // directories); a pairing file is only the first word, and an older
@@ -5528,10 +5809,8 @@ export default class NativeGitBridgePlugin extends Plugin {
         );
       }
     }
-    // `.gitignore` rides along with every status (v18): the file menu decides
-    // synchronously whether a path is ignored, so the cache has to be there
-    // before it is asked — and a startup round trip to warm a cache would
-    // cost the user ten seconds of Termux for nothing.
+    // Cache .gitignore from status so file menus can open without querying
+    // Termux.
     const rulesBefore = this.ruleListsStamp();
     this.absorbingStatus = true;
     try {
@@ -5567,9 +5846,16 @@ export default class NativeGitBridgePlugin extends Plugin {
       lsFilesV: d.lsFilesV,
     });
     this.absorbSparsePatterns(sparse);
+    const submodules = withEntryFlags(parseSubmoduleStatus(d.submoduleStatus), [
+      ...status.staged,
+      ...status.unstaged,
+      ...status.conflicted,
+    ]);
+    const submodulesBefore = this.lastStatus?.submodules ?? [];
     this.lastStatus = {
       status,
       sparse,
+      submodules,
       lastCommit: parseLastCommit(d.lastCommit ?? ""),
       fetchedAt: new Date().toLocaleString(),
       fetchedAtMs: Date.now(),
@@ -5582,11 +5868,18 @@ export default class NativeGitBridgePlugin extends Plugin {
       shallow: d.shallow === "true",
       partialFilter: d.partialFilter?.trim() ? d.partialFilter.trim() : undefined,
       // Tri-state on purpose: a runner older than v15 does not report the
-      // field, and "unknown" must not read as "no credentials" — that would
+      // field, and "unknown" must not read as "no credentials": that would
       // send every re-clone on an old runner to the Termux terminal.
       credsConfigured: d.credsConfigured === undefined ? undefined : d.credsConfigured === "true",
     };
     this.statusStale = false;
+    this.maybeHintSubmodules(submodulesBefore, submodules);
+    // Reload history when a merge ends so the pending merge row disappears.
+    const merging = d.mergeInProgress === "true";
+    const changed = this.mergeSeen !== null && this.mergeSeen !== merging;
+    this.mergeSeen = merging;
+    if (!merging) this.historyMerge = null;
+    if (changed && this.sharedPrefs.historyGraph) window.setTimeout(() => this.refreshHistoryViews(), 0);
     this.confirmedSignTable = confirmedSigns(status, this.rootOffset);
     this.rebuildExplorerSigns();
     this.maybeOfferPartialForSparse();
@@ -5609,12 +5902,8 @@ export default class NativeGitBridgePlugin extends Plugin {
     const prev = this.deviceSettings.derivedProtectedPaths;
     const missing = prev.filter((p) => !derived.includes(p));
     if (missing.length > 0) {
-      // Paths this device protects are no longer sparse-hidden — a re-clone,
-      // or rules changed outside the plugin. Neither silent answer is right:
-      // dropping the protection unguards what the gate exists for, keeping it
-      // SAFETY_BLOCKs sync over paths that are now plainly visible. So the
-      // protection STAYS until the user decides, and the window asks which
-      // way — hide-and-protect again, or release. Once per set per session.
+      // Ask once per mismatched set whether to restore sparse rules or release
+      // protection.
       this.offerSparseReconcile(missing, derived);
       return;
     }
@@ -5641,7 +5930,7 @@ export default class NativeGitBridgePlugin extends Plugin {
       this.app,
       "Protected paths are no longer hidden",
       [
-        `${missing.length} ${plural} this device protects ${missing.length === 1 ? "is" : "are"} no longer excluded by the repository's sparse checkout — after a re-clone, or after the rules were changed outside the plugin:`,
+        `${missing.length} ${plural} this device protects ${missing.length === 1 ? "is" : "are"} no longer excluded by the repository's sparse checkout: after a re-clone, or after the rules were changed outside the plugin:`,
         ...missing,
         "Hide & protect again puts the sparse exclusion back (this device only; the files leave the working tree, nothing leaves the repository). Release accepts the new state: the paths stay visible and lose the protection. Until you choose, the protection stays on.",
       ],
@@ -5680,7 +5969,7 @@ export default class NativeGitBridgePlugin extends Plugin {
   /**
    * The protected set actually enforced: manual paths plus (unless disabled)
    * the exclusions git itself reports. Every operation argument goes through
-   * here — never through deviceSettings.protectedPaths directly.
+   * here: never through deviceSettings.protectedPaths directly.
    */
   effectiveProtectedPaths(): string[] {
     const s = this.deviceSettings;
@@ -5692,12 +5981,8 @@ export default class NativeGitBridgePlugin extends Plugin {
   }
 
   /**
-   * The status-failed window, shared by every path that asks for one (the
-   * status command and the footprint toggles both used to build their own).
-   * The dubious-ownership offer rides here because a refused repository
-   * announces itself first through a failed status — the most common
-   * first-run failure on shared storage — and this window used to carry
-   * nothing but Copy details.
+   * Use the same recovery options for failed status requests from commands and
+   * settings.
    */
   private renderStatusFailure(result: BridgeResult): void {
     const err = result.error;
@@ -5772,31 +6057,59 @@ export default class NativeGitBridgePlugin extends Plugin {
     // Route lock errors from every action through the same check before offering
     // removal.
     const staleLock = !corrupt && looksLikeStaleLock(err?.stderr, err?.stdout);
-    // A missing identity and a refused repository announce themselves the
-    // same way — through whatever operation ran into them — and both used to
-    // reach the user as a sentence containing a command to retype in Termux.
-    // Each now carries its button. The message is included in the probe: the
-    // runner's own refusals put the reason there, not in stderr.
+    // Check the runner's message as well as stderr for missing identity and
+    // ownership errors.
     const identity =
       termux && !corrupt && !staleLock &&
       needsGitIdentity(`${err?.message ?? ""}\n${err?.stderr ?? ""}`, err?.stdout);
     const ownership =
       termux && !corrupt && !staleLock && !identity &&
       looksLikeDubiousOwnership(`${err?.message ?? ""}\n${err?.stderr ?? ""}`, err?.stdout);
-    // An expired or revoked token reaches the user through whatever operation
-    // needed the remote, and its message names the host rather than the fix.
-    // The runner cannot ask for a new one — a prompt it can never answer is
-    // exactly what GIT_TERMINAL_PROMPT=0 exists to prevent — so the window
-    // carries the terminal instead of leaving the user to find it.
+    // Offer credential setup when a remote operation reports an expired or
+    // revoked token.
     const credentials =
       termux && !corrupt && !staleLock && !identity && !ownership &&
       needsTermuxCredentials(`${err?.message ?? ""}\n${err?.stderr ?? ""}`, err?.stdout);
+    // Desktop authentication failures need a login for this remote on this
+    // computer.
+    const desktopLogin =
+      this.bridgeKind === "direct" && this.desktop !== null && !staleLock &&
+      needsTermuxCredentials(`${err?.message ?? ""}\n${err?.stderr ?? ""}`, err?.stdout);
+    let tried = "";
+    let route: LoginRoute | null = null;
+    if (desktopLogin) {
+      tried = loginPlacesTried(this.desktop!.known()?.loginTried ?? []);
+      this.lastLoginHost = hostFromCredentialError(`${err?.stderr ?? ""}\n${err?.message ?? ""}`);
+      route = loginRoute(
+        this.desktop!.platform,
+        this.desktop!.known()?.repoDir ?? "",
+        hostFromCredentialError(`${err?.stderr ?? ""}\n${err?.message ?? ""}`),
+        this.desktop!.lastCandidates,
+        this.desktop!.known()?.git?.path ?? ""
+      );
+      // The next network command asks the computer again: a login saved
+      // after this window is then found without a restart.
+      this.desktop!.forgetLogin();
+    }
+    // Only where the history is shortened: there "unrelated" means the cut
+    // hid the shared commit, and the repair deepens until it is back. On a
+    // full history the two really are unrelated, and that is the user's call.
+    const shallowCut =
+      !corrupt && !staleLock && !identity && !ownership && !credentials &&
+      this.footprintState()?.shallow === true &&
+      looksLikeUnrelatedHistories(err?.stderr, err?.stdout);
     const lines = [err?.message ?? "Unknown error.", ...reason];
+    if (shallowCut) {
+      lines.push(
+        "",
+        "This device keeps a shortened history, and the cut fell above the last commit this branch shares with the remote's, so git sees two unrelated histories. Nothing is lost on either side. The repair fetches older commits until the two meet again; then pull works as before."
+      );
+    }
     if (corrupt) {
       lines.push(
         "",
         "This is not about the operation you ran: the repository's object database is damaged. " +
-          "An empty object file is what git leaves when it was stopped mid-write — Android does " +
+          "An empty object file is what git leaves when it was stopped mid-write: Android does " +
           "that to Termux in the background, and a cancelled operation can do it too.",
         "The repair removes only files that are EMPTY, which cannot contain anything, and then " +
           "fetches to bring the real objects back from the remote. Nothing that holds data is touched."
@@ -5813,7 +6126,7 @@ export default class NativeGitBridgePlugin extends Plugin {
     if (identity) {
       lines.push(
         "",
-        "git has no name and email to sign this repository's commits with — a re-clone brings a " +
+        "git has no name and email to sign this repository's commits with: a re-clone brings a " +
           "fresh .git, and the local identity dies with the old one. The button copies the command " +
           "that sets a LOCAL identity at the Termux terminal; what you type there never reaches the plugin."
       );
@@ -5821,7 +6134,7 @@ export default class NativeGitBridgePlugin extends Plugin {
     if (ownership) {
       lines.push(
         "",
-        "git refuses to touch this repository because its files belong to another uid — the normal " +
+        "git refuses to touch this repository because its files belong to another uid: the normal " +
           "state of Android shared storage. The one-line fix tells git to trust exactly this " +
           "directory; the button copies it and opens Termux."
       );
@@ -5829,11 +6142,20 @@ export default class NativeGitBridgePlugin extends Plugin {
     if (credentials) {
       lines.push(
         "",
-        "The remote refused the credentials this repository has saved — what a token that expired " +
+        "The remote refused the credentials this repository has saved: what a token that expired " +
           "or was revoked looks like from here. Nothing but a terminal can fix it: the runner is " +
           "never allowed to prompt, because a prompt nobody can answer is an operation that hangs. " +
           "The button copies the command that asks again in Termux and opens it; what you type " +
           "there is saved there and never reaches the plugin."
+      );
+    }
+    if (desktopLogin) {
+      lines.push(
+        "",
+        "No login for this remote was found on this computer" + (tried !== "" ? ` (looked in: ${tried}).` : "."),
+        "A Git client's own sign-in (Sourcetree, Fork, GitHub Desktop) stays inside that client; other programs cannot use it.",
+        "Press Sign in: choose the account, then sign in through the browser (OAuth) or with an access token. " +
+          `The login is kept in ${this.desktop!.loginStore.label}, and git takes it from there.`
       );
     }
     new ResultModal(this.app, title, lines, {
@@ -5843,8 +6165,231 @@ export default class NativeGitBridgePlugin extends Plugin {
       // One cause, one button. The flags above are already mutually
       // exclusive, so the first match is the only match; a chain of five
       // ternaries was where that stopped being readable.
-      actions: this.mutationErrorAction({ corrupt, staleLock, identity, ownership, credentials }),
+      actions: desktopLogin && route !== null
+        ? this.desktopLoginActions(route)
+        : this.mutationErrorAction({ corrupt: corrupt || shallowCut, staleLock, identity, ownership, credentials }),
     }).open();
+  }
+
+  /** A desktop that found no login: sign in from the plugin, or fetch again after signing in elsewhere. */
+  private desktopLoginActions(_route?: LoginRoute): ResultModalAction[] {
+    return [
+      { label: "Sign in…", cta: true, onClick: () => void this.cmdSignIn() },
+      { label: "Fetch again", onClick: () => void this.fetchAgainChecked() },
+    ];
+  }
+
+  /** The host of the remote that last refused for want of a login. */
+  private lastLoginHost = "";
+
+  /**
+   * Remember the selected login for this repository so future requests use the
+   * same account.
+   */
+  async cmdSignIn(): Promise<void> {
+    const d = this.bridgeKind === "direct" ? this.desktop : null;
+    if (d === null) {
+      new Notice("Signing in from the plugin works on a computer. On Android the login is the one saved in Termux.");
+      return;
+    }
+    const remote = await d.remoteAccount();
+    if (remote === null) {
+      new Notice("This remote is not an https address (or there is none): with ssh, the key decides the account.");
+      return;
+    }
+    // A Mac whose git has no way to the keychain (Sourcetree's own git, no
+    // Apple tools) cannot keep a login: offer Apple's installer first.
+    if (d.platform !== "darwin" && (await d.keychainHelper()) === null) {
+      new ResultModal(this.app, "Native Git: one step before signing in", [missingStoreAdvice(d.platform)], {
+        actions:
+          d.platform === "win32"
+            ? [{ label: "Open git-scm.com", cta: true, onClick: () => void window.open("https://git-scm.com/download/win") }]
+            : undefined,
+      }).open();
+      return;
+    }
+    if (d.platform === "darwin" && (await d.keychainHelper()) === null) {
+      new ResultModal(this.app, "Native Git: one step before signing in", [
+        "The git this plugin uses on this Mac cannot reach the keychain, so a login could not be kept.",
+        "Apple's command line developer tools bring a git that can. Press Install: macOS opens its own installer (a few minutes), then press Sign in again.",
+      ], {
+        actions: [
+          {
+            label: "Install…",
+            cta: true,
+            onClick: () =>
+              void d.installAppleTools().then((ok) => {
+                d.forget();
+                new Notice(ok ? "Follow Apple's installer, then press Sign in again." : "macOS did not open its installer.");
+              }),
+          },
+        ],
+      }).open();
+      return;
+    }
+    const found = await d.accounts(remote.host);
+    const provider = oauthProviderFor(remote.host);
+    const done = (login: string, store: string): void => {
+      new Notice(`Signed in to ${remote.host} as ${login}. The login is kept in ${store}.`);
+      void this.cmdFetch();
+    };
+    new SignInModal(this.app, {
+      host: remote.host,
+      choices: accountChoices(remote.user, remote.owner, found),
+      oauthLabel: oauthReady(provider) ? provider.label : "",
+      oauthNote:
+        provider !== null && provider.app.clientId === "" || (provider?.id === "github" && provider.app.clientSecret === "")
+          ? `The browser sign-in to ${provider?.label ?? remote.host} is not set up in this build of the plugin yet. Use an access token below.`
+          : undefined,
+      tokenName: tokenNameFor(remote.host),
+      tokenPage: tokenPageFor(remote.host),
+      storeLabel: d.loginStore.label,
+      openUrl: (url) => window.open(url),
+      onToken: async (account, token) => {
+        const r = await d.saveLogin(remote.host, account, token);
+        if (r.ok) done(account, r.store);
+        return r.ok ? "" : r.error;
+      },
+      onOAuth: async (account) => {
+        if (!oauthReady(provider)) return "The browser sign-in is not available for this host.";
+        const state = randomToken(16);
+        const loop = await openLoopback(state, undefined, undefined, loopbackPortFor(provider));
+        if (loop === null) return "The plugin could not open a local address for the browser to return to (is another sign-in still waiting?).";
+        const { verifier, challenge } = await pkcePair();
+        window.open(authorizeUrl(provider, loop.redirectUri, state, challenge, account));
+        const back = await loop.result;
+        if ("error" in back) {
+          return back.error === "access_denied"
+            ? "Access was not allowed on the host's page."
+            : back.error === "timeout"
+              ? "The browser did not come back in ten minutes."
+              : `The host answered: ${back.error}.`;
+        }
+        const http: Http = async (req) => {
+          const r = await requestUrl({ url: req.url, method: req.method, headers: req.headers, body: req.body, throw: false });
+          return { status: r.status, text: r.text };
+        };
+        let token: string;
+        try {
+          token = await exchangeCode(provider, http, back.code, loop.redirectUri, verifier);
+        } catch (e) {
+          return `The host did not give a token: ${(e as Error).message}`;
+        }
+        // The account is whoever allowed access in the browser.
+        const login = (await fetchLogin(provider, http, token)) || account;
+        const r = await d.saveLogin(remote.host, login, token);
+        if (!r.ok) return r.error;
+        if (login.toLowerCase() !== account.toLowerCase()) {
+          new Notice(`The browser was signed in as ${login}, not ${account}: this repository now uses ${login}.`, 10000);
+        }
+        done(login, r.store);
+        return "";
+      },
+    }).open();
+  }
+
+  /**
+   * Which account the remote uses, chosen from those this computer is signed
+   * in with, or a new one to sign in as. Desktop only: on Android the login
+   * lives in Termux, where the plugin does not look.
+   */
+  async cmdChooseAccount(): Promise<void> {
+    const d = this.bridgeKind === "direct" ? this.desktop : null;
+    if (d === null) {
+      new Notice("Choosing the account works on a computer. On Android the login is the one saved in Termux.");
+      return;
+    }
+    const remote = await d.remoteAccount();
+    if (remote === null) {
+      new Notice("This remote is not an https address (or there is none): with ssh, the key decides the account.");
+      return;
+    }
+    const accounts = await d.accounts(remote.host);
+    new AccountModal(this.app, {
+      host: remote.host,
+      current: remote.user,
+      accounts,
+      onPick: (user, known) => void this.useAccount(remote.host, user, known, accounts),
+    }).open();
+  }
+
+  private async useAccount(host: string, user: string, known: FoundAccount | undefined, all: FoundAccount[]): Promise<void> {
+    const d = this.desktop!;
+    const set = await d.setAccount(host, user);
+    if (!set.ok) {
+      new Notice("git could not write the account into this repository's settings.");
+      await set.undo();
+      return;
+    }
+    // GitHub CLI hands out only its active account's login. Switching it is
+    // a change for the whole computer, so it is asked, never assumed.
+    const ghHas = all.some((a) => a.source === "gh" && a.user.toLowerCase() === user.toLowerCase());
+    const ghActive = all.find((a) => a.source === "gh" && a.active === true);
+    if (ghHas && ghActive !== undefined && ghActive.user.toLowerCase() !== user.toLowerCase()) {
+      const yes = await new Promise<boolean>((resolve) =>
+        new ConfirmModal(
+          this.app,
+          {
+            title: "Switch GitHub CLI's account?",
+            body: [
+              `GitHub CLI gives its login only for its active account, now ${ghActive.user}.`,
+              `To use ${user} here, it has to become the active account. Other programs that use GitHub CLI (and gh in Terminal) will then use ${user} too.`,
+            ],
+            confirmLabel: `Switch to ${user}`,
+          },
+          resolve
+        ).open()
+      );
+      if (yes && !(await d.ghSwitch(host, user))) new Notice("GitHub CLI did not switch the account.");
+    }
+    const found = await d.checkLogin();
+    if (found !== null) {
+      new Notice(`${host} accepts ${user} (login from ${found}).`);
+      void this.cmdFetch();
+      return;
+    }
+    if (known !== undefined) {
+      // An account the computer knows, refused by the remote: put the old choice back.
+      await set.undo();
+      new ResultModal(this.app, "Native Git: account not accepted", [
+        `${host} did not accept the login saved for ${user} (${accountSourceLabel(known.source)}). The previous account is back.`,
+        "The login may have expired, or this account has no access to the repository.",
+      ], { isError: true }).open();
+      return;
+    }
+    // A new name: keep it, and sign in as it.
+    new ResultModal(this.app, `Native Git: sign in as ${user}`, [
+      `This computer has no login for ${user} at ${host} yet. The repository now asks for ${user}.`,
+      "Press Sign in: through the browser (OAuth) or with an access token.",
+    ], { actions: this.desktopLoginActions() }).open();
+  }
+
+  /**
+   * "Fetch again" after a sign-in: when GitHub CLI's active account is not
+   * the one this repository asks for (the browser was signed in to another
+   * one), say so and offer the ways out instead of failing the same way.
+   */
+  private async fetchAgainChecked(): Promise<void> {
+    const d = this.bridgeKind === "direct" ? this.desktop : null;
+    const remote = d !== null ? await d.remoteAccount() : null;
+    if (d === null || remote === null || remote.user === "") return void this.cmdFetch();
+    const all = await d.accounts(remote.host);
+    const active = all.find((a) => a.source === "gh" && a.active === true);
+    const wanted = remote.user;
+    if (active === undefined || active.user.toLowerCase() === wanted.toLowerCase()) return void this.cmdFetch();
+    if ((await d.checkLogin()) !== null) return void this.cmdFetch();
+    const ghHasWanted = all.some((a) => a.source === "gh" && a.user.toLowerCase() === wanted.toLowerCase());
+    const actions: ResultModalAction[] = [
+      { label: `Use ${active.user} here`, cta: true, onClick: () => void this.useAccount(remote.host, active.user, active, all) },
+    ];
+    if (ghHasWanted) {
+      actions.push({ label: `Switch GitHub CLI to ${wanted}`, onClick: () => void this.useAccount(remote.host, wanted, all.find((a) => a.user.toLowerCase() === wanted.toLowerCase()), all) });
+    }
+    actions.push({ label: "Choose the account…", onClick: () => void this.cmdChooseAccount() });
+    new ResultModal(this.app, "Native Git: another account signed in", [
+      `GitHub CLI is signed in as ${active.user}, and this repository uses ${wanted}.`,
+      `Use ${active.user} for this repository, or sign in as ${wanted}` + (ghHasWanted ? " (GitHub CLI already knows it)." : " (in the browser, switch to that account first)."),
+    ], { isError: true, actions }).open();
   }
 
   /** The single button a recognised failure carries, or none. */
@@ -5910,7 +6455,7 @@ export default class NativeGitBridgePlugin extends Plugin {
       liveProcesses: procs,
     });
     if (plan.kind === "no-lock") {
-      new Notice("No lock file is there — it may have been released already.");
+      new Notice("No lock file is there: it may have been released already.");
       return;
     }
     const desktop = this.bridgeKind === "direct";
@@ -5923,7 +6468,7 @@ export default class NativeGitBridgePlugin extends Plugin {
       new Notice(
         result.data?.lockRemoved === "true"
           ? "Lock removed. Nothing was stopped. Run the operation again."
-          : "No lock file was there — it may have been released already. Run the operation again."
+          : "No lock file was there: it may have been released already. Run the operation again."
       );
     };
     if (plan.kind === "corpse") {
@@ -5954,7 +6499,7 @@ export default class NativeGitBridgePlugin extends Plugin {
         this.app,
         "A git command seems to be running",
         [
-          `The lock was written ${d.lockAgeSeconds ?? "?"} seconds ago and a live git process exists — that reads as a command still working, not a leftover. Waiting is the safe choice: interrupting a write is how object files end up empty.`,
+          `The lock was written ${d.lockAgeSeconds ?? "?"} seconds ago and a live git process exists: that reads as a command still working, not a leftover. Waiting is the safe choice: interrupting a write is how object files end up empty.`,
           `Running now:\n${procs.join("\n")}`,
         ],
         {
@@ -6005,7 +6550,7 @@ export default class NativeGitBridgePlugin extends Plugin {
 
   /**
    * The kill half, always behind this confirmation: it stops
-   * every Termux process — an open terminal session included — and the
+   * every Termux process, an open terminal session included, and the
    * window has to say so, every time.
    */
   private confirmStaleLockKill(procs: string[], age = ""): void {
@@ -6015,7 +6560,7 @@ export default class NativeGitBridgePlugin extends Plugin {
         title: "Delete the stale git lock?",
         body: [
           ".git/index.lock guards the repository while one git process writes. A process Android killed leaves it behind, and every operation then fails with 'another git process seems to be running'.",
-          "To make the removal safe, EVERY Termux process is stopped first — including a terminal session, if one is open — and the runner arrives in a fresh Termux started by the trigger. Only then is the lock file deleted.",
+          "To make the removal safe, EVERY Termux process is stopped first, including a terminal session, if one is open, and the runner arrives in a fresh Termux started by the trigger. Only then is the lock file deleted.",
           ...(age === "" ? [] : [`The lock was written ${age}.`]),
           procs.length > 0
             ? `What is running in Termux and stops now (process, then how long it has run): ${procs.join(", ")}. A session that has sat there for hours is a forgotten one; one started a minute ago is somebody at work.`
@@ -6037,7 +6582,7 @@ export default class NativeGitBridgePlugin extends Plugin {
         new Notice(
           result.data?.lockRemoved === "true"
             ? `Stale lock removed${killed > 0 ? ` (${killed} process${killed === 1 ? "" : "es"} stopped)` : ""}. Run the operation again.`
-            : "No lock file was there — it may have been released already. Run the operation again."
+            : "No lock file was there: it may have been released already. Run the operation again."
         );
       }
     ).open();
@@ -6056,7 +6601,7 @@ export default class NativeGitBridgePlugin extends Plugin {
   }): void {
     if (opts.command === null) {
       new Notice(
-        "Set the repository path in settings first — the command addresses the vault by its absolute path in Termux."
+        "Set the repository path in settings first: the command addresses the vault by its absolute path in Termux."
       );
       return;
     }
@@ -6089,7 +6634,7 @@ export default class NativeGitBridgePlugin extends Plugin {
       command: identitySetupCommand(this.deviceSettings.repoPathHint),
       title: "Set the git identity in Termux",
       body: [
-        "1. The command is copied. In Termux: paste, Enter, then type the name and the email git should sign this repository's commits with. git answers with the two keys it now has — the values stay in Termux.",
+        "1. The command is copied. In Termux: paste, Enter, then type the name and the email git should sign this repository's commits with. git answers with the two keys it now has: the values stay in Termux.",
         "2. Come back and run the operation again. The identity is LOCAL to this repository, so a global one is no longer needed for it.",
       ],
     });
@@ -6097,39 +6642,31 @@ export default class NativeGitBridgePlugin extends Plugin {
 
   /**
    * The `safe.directory` fix as a button. A repository git refuses cannot be
-   * repaired through an ordinary action — the runner rejects the profile
-   * before the dispatcher — so the clipboard command avoids adding a dispatch state before validation.
+   * repaired through an ordinary action: the runner rejects the profile
+   * before the dispatcher, so the clipboard command avoids adding a dispatch state before validation.
    */
   cmdFixSafeDirectory(): void {
     this.openTermuxCommandModal({
       command: safeDirectoryCommand(this.deviceSettings.repoPathHint),
       title: "Allow git to use this repository",
       body: [
-        "1. The command is copied. In Termux: paste, Enter. It tells git to trust exactly this directory — the files on shared storage belong to another uid, which is why git refuses them.",
+        "1. The command is copied. In Termux: paste, Enter. It tells git to trust exactly this directory: the files on shared storage belong to another uid, which is why git refuses them.",
         "2. Come back and run the operation again.",
       ],
     });
   }
 
   /**
-   * Remove the global credential helper, in Termux and by hand.
-   *
-   * The local reset beside it is the fix for THIS repository and touches
-   * nothing outside the vault; this one reaches every repository on the
-   * device, which is the point of it and also the reason it is not a one-tap
-   * action. The user runs it themselves, at a terminal, and the listing that
-   * follows shows what is left — key names only, never a value. Offered only
-   * while this repository has a helper of its own: stripping the global one
-   * from a repository with nothing else to authenticate with is the same
-   * mistake the identity's ordering rule exists to prevent.
+   * Removing a global helper affects other repositories. Keep that decision in
+   * Termux and offer a local reset separately.
    */
   cmdDropGlobalCredHelper(): void {
     this.openTermuxCommandModal({
       command: dropGlobalCredHelperCommand(),
       title: "Remove the global credential helper",
       body: [
-        "1. The command is copied. In Termux: paste, Enter. One line, no output — it removes credential.helper from the GLOBAL git configuration and reads no value.",
-        "2. Come back and press Check again: the helper is gone from the scope list. This affects every repository on the device, not only this vault — ones with a helper of their own keep working; any that relied on the global one asks for credentials again next time it reaches its remote.",
+        "1. The command is copied. In Termux: paste, Enter. One line, no output: it removes credential.helper from the GLOBAL git configuration and reads no value.",
+        "2. Come back and press Check again: the helper is gone from the scope list. This affects every repository on the device, not only this vault: ones with a helper of their own keep working; any that relied on the global one asks for credentials again next time it reaches its remote.",
       ],
     });
   }
@@ -6147,7 +6684,7 @@ export default class NativeGitBridgePlugin extends Plugin {
       }),
       title: "Enter the credentials in Termux",
       body: [
-        "1. The command is copied. In Termux: paste, Enter, then answer git's prompts — username and token for https, or the host-key question for ssh. The fetch that follows is the check: it either completes or says what is still wrong.",
+        "1. The command is copied. In Termux: paste, Enter, then answer git's prompts: username and token for https, or the host-key question for ssh. The fetch that follows is the check: it either completes or says what is still wrong.",
         "2. Come back and run the operation again. What you typed is saved for this repository, in Termux, and the plugin needs no prompt.",
       ],
     });
@@ -6193,7 +6730,7 @@ export default class NativeGitBridgePlugin extends Plugin {
       scopes.includes("local") ? "ok" : scopes.length === 0 ? "bad" : "warn";
     const lines: ResultLine[] = [
       {
-        note: hasAny ? "git can commit here." : "git has NO identity — the next commit or sync fails.",
+        note: hasAny ? "git can commit here." : "git has NO identity: the next commit or sync fails.",
         tone: hasAny ? "ok" : "bad",
       },
       {
@@ -6211,12 +6748,12 @@ export default class NativeGitBridgePlugin extends Plugin {
         value: helperScopes.join(", ") || "not set",
         tone: globalHelper ? "warn" : helperScopes.length === 0 ? "bad" : "ok",
       },
-      "Scopes only — no value is ever read.",
+      "Scopes only: no value is ever read.",
     ];
     if (!hasLocal) {
       lines.push({
         note: hasGlobal
-          ? "No LOCAL identity: commits use the global one, and will again after every re-clone. Set a local one first — only then is removing the global one safe."
+          ? "No LOCAL identity: commits use the global one, and will again after every re-clone. Set a local one first: only then is removing the global one safe."
           : "No LOCAL identity. Set one below; the values are typed in Termux and stay there.",
         tone: hasGlobal ? "warn" : "bad",
       });
@@ -6233,7 +6770,7 @@ export default class NativeGitBridgePlugin extends Plugin {
       });
       if (localHelper) {
         lines.push({
-          note: "This repository has its own, so the global one can go — that ends it for every other repository too.",
+          note: "This repository has its own, so the global one can go: that ends it for every other repository too.",
           tone: "warn",
         });
       }
@@ -6289,7 +6826,7 @@ export default class NativeGitBridgePlugin extends Plugin {
         title: "Remove the global git identity?",
         body: [
           "Removes user.name and user.email from Termux's global git configuration. The values are not read or shown anywhere.",
-          "This repository keeps its own local identity. Any OTHER repository on this device without a local identity will refuse to commit until it gets one — that is the point: no more commits signed by accident.",
+          "This repository keeps its own local identity. Any OTHER repository on this device without a local identity will refuse to commit until it gets one: that is the point: no more commits signed by accident.",
         ],
         confirmLabel: "Remove global identity",
         danger: true,
@@ -6410,24 +6947,28 @@ export default class NativeGitBridgePlugin extends Plugin {
    * Clear a denial only after a successful push. Transport errors do not change
    * the permission verdict.
    */
-  private notePushOutcome(result: BridgeResult, automatic: boolean, quiet = false): void {
+  /** True when it opened a window of its own about the failure, so the caller shows no second one. */
+  private notePushOutcome(result: BridgeResult, automatic: boolean, quiet = false): boolean {
     if (result.ok) {
       if (this.lastRemoteUrl !== "") this.store.setValue(PUSH_OK_KEY, this.lastRemoteUrl);
       if (this.pushDeniedRemote() !== "") {
         this.store.setValue(PUSH_DENIED_KEY, "");
         this.log.add("info", "push", "A push succeeded; the record of the refused push is cleared.");
       }
-      return;
+      this.sizeRefusalNoticed = false;
+      return false;
     }
     const err = result.error;
-    if (!looksLikePushDenied(err?.stderr, `${err?.stdout ?? ""}\n${err?.message ?? ""}`)) return;
+    if (!looksLikePushDenied(err?.stderr, `${err?.stdout ?? ""}\n${err?.message ?? ""}`)) {
+      return this.noteSizeRefusal(result, automatic, quiet);
+    }
     const known = this.pushDeniedRemote() !== "";
     const remote = this.lastRemoteUrl || "the remote";
     this.store.setValue(PUSH_DENIED_KEY, remote);
     this.store.setValue(PUSH_OK_KEY, "");
     this.log.add("warn", "push", `The remote refused the push: this account has no right to write to ${remote}.`);
     // quiet: the caller shows its own window about the same fact.
-    if (quiet || (known && automatic)) return;
+    if (quiet || (known && automatic)) return false;
     // When the failure brought a status with it, count from that one; the
     // error window that follows would absorb it anyway, a moment too late.
     if (result.data?.branchInfo) this.absorbStatusData(result.data);
@@ -6466,6 +7007,73 @@ export default class NativeGitBridgePlugin extends Plugin {
         ],
       }
     ).open();
+    return false;
+  }
+
+  /** One notice per run of automatic pushes refused for size; a push that succeeds clears it. */
+  private sizeRefusalNoticed = false;
+
+  /**
+   * Keep local files and back up the commits before undoing a push rejected for
+   * size.
+   */
+  private noteSizeRefusal(result: BridgeResult, automatic: boolean, quiet: boolean): boolean {
+    const err = result.error;
+    const kind = pushRefusedForSize(err?.stderr, `${err?.stdout ?? ""}\n${err?.message ?? ""}`);
+    if (kind === null) return false;
+    this.log.add(
+      "warn",
+      "push",
+      kind === "certain"
+        ? "The remote refused the push for its size."
+        : "The push broke off while it was being sent; with a large push that is usually the host's size limit."
+    );
+    if (quiet) return false;
+    if (automatic) {
+      if (!this.sizeRefusalNoticed) {
+        this.sizeRefusalNoticed = true;
+        this.notify("Native Git: the push did not go through, probably for its size. Press Push to see the choices.");
+      }
+      return false;
+    }
+    if (result.data?.branchInfo) this.absorbStatusData(result.data);
+    const ahead = this.lastStatus?.status.ahead ?? 0;
+    const undo =
+      ahead > 0
+        ? [
+            {
+              label: `Undo the ${ahead === 1 ? "commit" : `${ahead} commits`} that cannot be pushed`,
+              onClick: () => void this.cmdUndoUnpushedCommits(ahead),
+            },
+          ]
+        : [];
+    const takeApart =
+      "Undoing them keeps every file as it is and turns what they contained back into uncommitted changes, so the large file can be left out or the work committed in smaller parts.";
+    if (kind === "certain") {
+      new ResultModal(
+        this.app,
+        "The push is too large for the remote",
+        [
+          "The remote said that a file or the push as a whole is over its limit. Trying again will end the same way: the commit that holds it has to change first.",
+          `${ahead === 1 ? "The commit" : "The commits"} made here ${ahead === 1 ? "stays" : "stay"} on this device until then. ${takeApart}`,
+        ],
+        { isError: true, actions: undo }
+      ).open();
+      return true;
+    }
+    new ResultModal(
+      this.app,
+      "The push broke off partway",
+      [
+        "The connection was closed before the remote had everything. A weak link does that, and so does a host that drops a push of a few gigabytes.",
+        `Try once more first. If it breaks off again, the push is too large for the remote. ${takeApart}`,
+      ],
+      {
+        isError: true,
+        actions: [{ label: "Push again", cta: true, onClick: () => void this.cmdPush() }, ...undo],
+      }
+    ).open();
+    return true;
   }
 
   /**
@@ -6527,27 +7135,43 @@ export default class NativeGitBridgePlugin extends Plugin {
     if (!result.ok) return this.renderMutationError("Native Git: pull failed", result);
     this.absorbStatusData(result.data ?? {});
     if (!silent) {
-      this.reportSuccess("Native Git: pull", ["Pull completed."], result.data?.pullOutput);
+      if (result.data?.unpublished === "true") {
+        this.reportSuccess("Native Git: pull", ["This branch is not on the remote yet, so there was nothing to pull. A push publishes it."]);
+      } else this.reportSuccess("Native Git: pull", ["Pull completed."], result.data?.pullOutput);
     }
   }
 
   /**
-   * The last moment a too-long filename can still be fixed is before it is
-   * committed: it commits and pushes cleanly from here, and then every OTHER
-   * clone fails to check it out — "Filename too long" on Windows' 260-character
-   * paths, the 255-byte segment limit everywhere else. Resolves true when the
-   * operation may proceed. The rename goes through Obsidian's own rename so
-   * links keep working; folders it will not rename automatically, it names.
+   * Check names before committing because another device may fail to check them
+   * out. Rename through Obsidian to update links.
    */
-  private guardPathLimits(): Promise<boolean> {
-    // Obsidian's own file index, not the last git status: the status is as old
-    // as its last refresh, and the note the user created five seconds before
-    // pressing Sync — the exact case this guard exists for — is not in it. The
-    // index is in memory, current, and covers tracked long names too, which
-    // are just as broken for every other clone.
+  /**
+   * Skip paths known to be excluded. If Git cannot verify a path, keep the
+   * warning.
+   */
+  private async committableIssues(issues: PathLimitIssue[]): Promise<PathLimitIssue[]> {
+    if (issues.length === 0) return issues;
+    const protectedPaths = this.effectiveProtectedPaths();
+    const inRepo = new Map<string, PathLimitIssue>();
+    for (const issue of issues) {
+      const repoPath = this.repoPathOf(issue.path);
+      if (repoPath === null) continue;
+      if (protectedPaths.some((p) => repoPath === p || repoPath.startsWith(`${p}/`))) continue;
+      inRepo.set(repoPath, issue);
+    }
+    if (inRepo.size === 0 || !this.bridgeReady()) return [...inRepo.values()];
+    const result = await this.runOperation("check-ignore", { paths: [...inRepo.keys()] });
+    if (!result?.ok) return [...inRepo.values()];
+    for (const ignored of (result.data?.ignoredPaths ?? "").split("\n")) inRepo.delete(ignored);
+    return [...inRepo.values()];
+  }
+
+  private async guardPathLimits(): Promise<boolean> {
+    // Use Obsidian's live file list because a new note may not appear in the
+    // last Git status.
     const candidates = this.app.vault.getFiles().map((f) => f.path);
-    const issues = checkPathLimits(candidates);
-    if (issues.length === 0) return Promise.resolve(true);
+    const issues = await this.committableIssues(checkPathLimits(candidates));
+    if (issues.length === 0) return true;
     return new Promise((resolve) => {
       // The buttons close the window, and closing fires onDismiss too; this
       // keeps the decline path from outracing a decision already made.
@@ -6558,7 +7182,7 @@ export default class NativeGitBridgePlugin extends Plugin {
         ...shown.map(
           (i) =>
             `• ${i.path}` +
-            (i.needsFolderRename ? " — a FOLDER name is the problem; rename it in Obsidian first" : "")
+            (i.needsFolderRename ? ": a FOLDER name is the problem; rename it in Obsidian first" : "")
         ),
         ...(issues.length > shown.length ? [`…and ${issues.length - shown.length} more.`] : []),
       ];
@@ -6619,11 +7243,8 @@ export default class NativeGitBridgePlugin extends Plugin {
     // Committing a resolved merge: prefill git's own prepared message
     // ("Merge branch … # Conflicts: …") so the history reads like any merge.
     const mergeMsg = this.lastStatus?.mergeInProgress ? this.lastStatus.mergeMsg : undefined;
-    // Two pickers: this device's recents and the SHARED template list, both
-    // as raw text — {{date}} stays visible in the window and is substituted
-    // at commit time (performCommit), in typed messages and picks alike.
-    // Neither picker is offered mid-merge: git's prepared message is the one
-    // that belongs there.
+    // Show raw templates alongside device-local recents. Use Git's prepared
+    // message during a merge.
     new CommitMessageModal(
       this.app,
       {
@@ -6643,18 +7264,20 @@ export default class NativeGitBridgePlugin extends Plugin {
   }
 
   /**
-   * The commit itself, split from the modal so the substitution rule is
-   * testable: the RAW message (variables visible) goes into the recents, the
-   * RENDERED one goes to git — what lands in history is the value, never the
-   * braces. The merge prefill is git's own, one-off: not remembered.
+   * Save the raw template in recents and send the expanded text to Git. Keep
+   * merge prefills out of recents.
    */
   async performCommit(message: string, mergeMsg?: string): Promise<void> {
     if (!this.deviceSettings.allowCommit) return this.refuseSwitchedOff("commit", false);
     if (message !== mergeMsg) this.rememberCommitMessage(message);
-    const result = await this.runOperation("commit", {
-      protectedPaths: this.effectiveProtectedPaths(),
-      message: renderCommitTemplate(message, this.sharedPrefs.commitDateFormat),
-    });
+    const result = await this.runAskingAboutSize(
+      "commit",
+      {
+        protectedPaths: this.effectiveProtectedPaths(),
+        message: renderCommitTemplate(message, this.sharedPrefs.commitDateFormat),
+      },
+      false
+    );
     if (!result) return;
     if (!result.ok) return this.renderMutationError("Native Git: commit failed", result);
     this.absorbStatusData(result.data ?? {});
@@ -6670,6 +7293,51 @@ export default class NativeGitBridgePlugin extends Plugin {
     );
   }
 
+  /** Whether the last automatic sync was held back for size; one notice until a sync commits again. */
+  private largeAutoNoticed = false;
+
+  /**
+   * Retry LARGE_COMMIT only after approval. Return null when the caller has
+   * nothing left to report.
+   */
+  private async runAskingAboutSize(
+    action: "commit" | "sync",
+    args: Record<string, unknown>,
+    silent: boolean
+  ): Promise<BridgeResult | null> {
+    const limits = this.deviceSettings;
+    const first = await this.runOperation(action, { ...args, ...largeCommitArgs(limits, false) });
+    if (!first || first.ok || first.error?.code !== "LARGE_COMMIT") {
+      if (first?.ok) this.largeAutoNoticed = false;
+      return first;
+    }
+    if (first.data?.branchInfo) this.absorbStatusData(first.data);
+    const report = readLargeCommit(first.data);
+    this.log.add("warn", action, `Not committed, over the size limit: ${largeCommitSummary(report)}.`);
+    if (silent) {
+      if (!this.largeAutoNoticed) {
+        this.largeAutoNoticed = true;
+        this.notify(
+          `Native Git: the automatic sync did not commit (${largeCommitSummary(report)}). Press Commit or Sync to decide.`
+        );
+      }
+      return null;
+    }
+    const goAhead = await new Promise<boolean>((resolve) => {
+      new ConfirmModal(
+        this.app,
+        {
+          title: "This commit is large",
+          body: largeCommitBody(report, limits),
+          confirmLabel: "Commit anyway",
+        },
+        (confirmed) => resolve(confirmed)
+      ).open();
+    });
+    if (!goAhead) return null;
+    return this.runOperation(action, { ...args, ...largeCommitArgs(limits, true) });
+  }
+
   async cmdPush(): Promise<void> {
     if (!this.deviceSettings.allowPush) return this.refuseSwitchedOff("push", false);
     if (this.refuseWithoutRemote("push", false, () => void this.cmdPush())) return;
@@ -6677,8 +7345,16 @@ export default class NativeGitBridgePlugin extends Plugin {
       protectedPaths: this.effectiveProtectedPaths(),
     });
     if (!result) return;
-    this.notePushOutcome(result, false);
-    if (!result.ok) return this.renderMutationError("Native Git: push failed", result);
+    const explained = this.notePushOutcome(result, false);
+    if (!result.ok) {
+      // The window about the size already says what happened and offers the
+      // way out; git's raw text in a second window on top of it hid that.
+      if (explained) {
+        this.absorbStatusData(result.data ?? {});
+        return;
+      }
+      return this.renderMutationError("Native Git: push failed", result);
+    }
     this.absorbStatusData(result.data ?? {});
     this.reportSuccess("Native Git: push", ["Push completed."], result.data?.pushOutput);
   }
@@ -6752,17 +7428,29 @@ export default class NativeGitBridgePlugin extends Plugin {
     if (plan.kind === "steps") {
       return this.runSyncSteps(plan.steps, message ?? mergeMsg ?? this.renderedSlotMessage("sync"), silent, editsAtStart, localOnly);
     }
-    const result = await this.runOperation("sync", {
-      protectedPaths: this.effectiveProtectedPaths(),
-      message: message ?? mergeMsg ?? this.renderedSlotMessage("sync"),
-    });
+    const result = await this.runAskingAboutSize(
+      "sync",
+      {
+        protectedPaths: this.effectiveProtectedPaths(),
+        message: message ?? mergeMsg ?? this.renderedSlotMessage("sync"),
+        // An automatic sync never publishes a branch made on this device.
+        ...(silent ? { keepUnpublished: true } : {}),
+      },
+      silent
+    );
     if (!result) return;
     // A sync that got as far as pushing says how the push went.
-    if (result.ok ? result.data?.pushed === "true" : true) this.notePushOutcome(result, silent);
+    const explained =
+      (result.ok ? result.data?.pushed === "true" : true) && this.notePushOutcome(result, silent);
+    if (!result.ok && explained) {
+      // The size window already explains the failure and offers the way out.
+      this.absorbStatusData(result.data ?? {});
+      return;
+    }
     if (!result.ok) {
       // "Sync failed" must not be read as "nothing happened". Since runner v13
-      // sync may commit BEFORE the merge — only when the merge would otherwise
-      // be refused — and that commit stands whatever the merge then does.
+      // sync may commit BEFORE the merge: only when the merge would otherwise
+      // be refused, and that commit stands whatever the merge then does.
       if ((result.data?.steps ?? "").includes("committed-before-merge")) {
         this.log.add(
           "info",
@@ -6782,7 +7470,13 @@ export default class NativeGitBridgePlugin extends Plugin {
       `Steps: ${(result.data?.steps ?? "").split(",").join(" → ")}`,
       `Committed: ${result.data?.committed ?? "false"} · Pushed: ${result.data?.pushed ?? "false"}`,
     ];
-    this.log.add("info", "sync", "Sync completed successfully.");
+    this.log.add(
+      "info",
+      "sync",
+      result.data?.unpublished === "true"
+        ? "Sync completed. This branch is not on the remote; an automatic sync does not publish it. Press Sync to publish."
+        : "Sync completed successfully."
+    );
     if (silent) this.notify("Native Git: sync completed.");
     else this.reportSuccess("Native Git: sync completed", lines, result.data?.pullOutput);
   }
@@ -6802,13 +7496,15 @@ export default class NativeGitBridgePlugin extends Plugin {
     for (const step of steps) {
       const args: Record<string, unknown> = { protectedPaths: this.effectiveProtectedPaths() };
       if (step === "commit") args["message"] = message;
-      const result = await this.runOperation(step, args);
+      if (step === "push" && silent) args["keepUnpublished"] = true;
+      const result =
+        step === "commit" ? await this.runAskingAboutSize("commit", args, silent) : await this.runOperation(step, args);
       if (!result) return;
       if (step === "push") this.notePushOutcome(result, silent);
       if (!result.ok) return this.renderMutationError(`Native Git: sync stopped at ${step}`, result);
       this.absorbStatusData(result.data ?? {});
       if (step === "pull") done.push("pulled");
-      else if (step === "push") done.push("pushed");
+      else if (step === "push") done.push(result.data?.unpublished === "true" ? "branch kept on this device" : "pushed");
       else done.push(result.data?.committed === "true" ? "committed" : "nothing to commit");
     }
     // Only a sync that sent the work out has dealt with the edits made before it.
@@ -6826,13 +7522,8 @@ export default class NativeGitBridgePlugin extends Plugin {
   }
 
   /**
-   * Clear away object files that are empty, then refetch.
-   *
-   * Confirmed rather than silent, because it touches `.git` — but the thing it
-   * removes is by construction empty, so there is nothing to set aside and
-   * nothing to lose. Anything corrupt that is NOT empty is reported and left
-   * alone: it may still hold recoverable data, and that is a decision for a
-   * person at a terminal.
+   * Confirm removal of empty loose objects. Preserve nonempty corrupt files for
+   * manual recovery.
    */
   /**
    * One implementation of "put this block back", for both surfaces that offer
@@ -6861,7 +7552,7 @@ export default class NativeGitBridgePlugin extends Plugin {
       {
         title: "Repair the repository?",
         body: [
-          "One repair walks every known problem in order: a leftover lock, the git identity and credential scopes, the sparse definition, then the object database — short steps, so a repair Android interrupts loses one step and not the whole run.",
+          "One repair walks every known problem in order: a leftover lock, the git identity and credential scopes, the sparse definition, a shortened history that lost the link between this branch and the remote's, then the object database, short steps, so a repair Android interrupts loses one step and not the whole run.",
           "Safe fixes happen by themselves and are narrated in the output panel; anything irreversible, expensive or needing Termux is asked about or listed at the end with its exact fix.",
           "Nothing that holds data is deleted. Objects that are damaged but not empty are reported instead, because they may still be recoverable.",
           "Your files, your commits and your remote are untouched by the repair itself; if a step needs anything more it asks before doing it.",
@@ -6875,12 +7566,8 @@ export default class NativeGitBridgePlugin extends Plugin {
   }
 
   /**
-   * Steps 1–5 and 7 of the unified repair (v16): triage once, fix what is
-   * safe to fix, and carry everything that needs the user into the final
-   * window as a note plus a button. Returns null when the repair must stop —
-   * a refused repository (nothing else can run), a running git command (the
-   * choice is to wait), or a failed step. The object-database steps follow in
-   * the caller; they have their own decision table.
+   * Run the shared checks once. Leave decisions that depend on the combined
+   * findings to the caller.
    */
   private async runRepairPreSteps(): Promise<{
     summary: string[];
@@ -6900,7 +7587,7 @@ export default class NativeGitBridgePlugin extends Plugin {
           this.app,
           "Repository blocked: ownership",
           [
-            "git refuses this repository because its files belong to another uid — the normal state of Android shared storage — and every other repair step is blocked behind it.",
+            "git refuses this repository because its files belong to another uid, the normal state of Android shared storage, and every other repair step is blocked behind it.",
             "The one-line fix tells git to trust exactly this directory. Run it in Termux, then start the repair again.",
           ],
           {
@@ -6955,6 +7642,8 @@ export default class NativeGitBridgePlugin extends Plugin {
         // somebody's hand-made definition and the repair must not touch it.
         foreign: sparsePatterns.some((p) => (!p.startsWith("!") && p !== "/*") || p === "!/*"),
       },
+      // Absent from a runner older than this field: no step, as before.
+      historyCut: d.historyCut === "true",
       rescueBranches: list(d.rescueBranches),
       previousGitDirs: list(d.previousGitDirs),
     };
@@ -6969,7 +7658,7 @@ export default class NativeGitBridgePlugin extends Plugin {
           if (r !== null) this.renderMutationError("Native Git: unlock failed", r);
           return null;
         }
-        summary.push("Removed a leftover index.lock — nothing was holding it, nothing was stopped.");
+        summary.push("Removed a leftover index.lock: nothing was holding it, nothing was stopped.");
         continue;
       }
       if (item.step === "lock" && item.act === "wait-running") {
@@ -6977,7 +7666,7 @@ export default class NativeGitBridgePlugin extends Plugin {
           this.app,
           "A git command seems to be running",
           [
-            `The lock was written ${d.lockAgeSeconds ?? "?"} seconds ago and a live git process exists — that reads as a command still working. The repair stops here: waiting is the safe choice, and interrupting a write is how object files end up empty.`,
+            `The lock was written ${d.lockAgeSeconds ?? "?"} seconds ago and a live git process exists: that reads as a command still working. The repair stops here: waiting is the safe choice, and interrupting a write is how object files end up empty.`,
             `Running now:\n${procs.join("\n")}`,
             "Run the repair again once it finishes.",
           ],
@@ -7000,7 +7689,7 @@ export default class NativeGitBridgePlugin extends Plugin {
         summary.push(
           facts.identity.any
             ? "This repository has no LOCAL git identity: commits fall back to the global one, silently, and again after every re-clone."
-            : "git has NO identity to commit with — the next commit or sync will fail."
+            : "git has NO identity to commit with: the next commit or sync will fail."
         );
         actions.push({
           label: "Set the git identity…",
@@ -7033,7 +7722,7 @@ export default class NativeGitBridgePlugin extends Plugin {
       }
       if (item.step === "cred-helper" && item.act === "offer-drop-global") {
         summary.push(
-          "This repository has a credential helper of its own, so the global one is only shadowing it — here and in every other repository on this device that has none."
+          "This repository has a credential helper of its own, so the global one is only shadowing it: here and in every other repository on this device that has none."
         );
         actions.push({
           label: "Remove the global credential helper…",
@@ -7069,9 +7758,55 @@ export default class NativeGitBridgePlugin extends Plugin {
         );
         continue;
       }
+      if (item.step === "history" && item.act === "deepen") {
+        // Safe to do unasked: only older commits arrive, nothing local is
+        // touched. The full download is the expensive exit and keeps its
+        // own confirmation behind a button.
+        const r = await this.repairStep("repair-deepen", {}, "repair 3/7: shortened history");
+        if (r === null) return null;
+        const cutLine =
+          "The shortened history had cut this branch off from the remote's: the cut hid the last commit the two share, so git saw two unrelated histories, pull refused to merge them and the ahead count was this device's whole history.";
+        if (!r.ok) {
+          const err = r.error;
+          const credentials = needsTermuxCredentials(`${err?.message ?? ""}\n${err?.stderr ?? ""}`, err?.stdout);
+          summary.push(
+            `${cutLine} Fetching the older commits failed, so it is not fixed yet: ${[
+              err?.message ?? "",
+              ...summarizeGitError(err?.stderr, err?.stdout, 2),
+            ]
+              .filter((l) => l !== "")
+              .join(" ")}`
+          );
+          if (credentials && this.bridgeKind === "companion") {
+            actions.push({
+              label: "Enter the credentials in Termux…",
+              keepOpen: true,
+              onClick: () => this.cmdEnterCredentials(),
+            });
+          }
+          continue;
+        }
+        const rd = r.data ?? {};
+        const by = Number(rd.deepenedBy ?? "0");
+        if (rd.historyCut === "false") {
+          summary.push(
+            `${cutLine} Fetched ${by} older commit${by === 1 ? "" : "s"} until the two met again; your files were not touched. The next sync pulls normally. The history on this device is now longer than its setting; once the pull is done, the setting can shorten it again.`
+          );
+        } else {
+          summary.push(
+            `${cutLine} ${by} older commits did not reach the shared commit, so this branch is further behind than the repair fetches on its own. Downloading the full history joins the two; it is one large download, asked about first.`
+          );
+          actions.push({
+            label: "Download the full history…",
+            keepOpen: true,
+            onClick: () => void this.cmdUnshallow(),
+          });
+        }
+        continue;
+      }
       if (item.step === "leftovers" && item.act === "rescue-branches") {
         summary.push(
-          `Repair backup branch${facts.rescueBranches.length === 1 ? "" : "es"} still there: ${facts.rescueBranches.join(", ")} — holding disk until deleted.`
+          `Repair backup branch${facts.rescueBranches.length === 1 ? "" : "es"} still there: ${facts.rescueBranches.join(", ")}: holding disk until deleted.`
         );
         actions.push({
           label: "Delete repair backup branch…",
@@ -7133,6 +7868,10 @@ export default class NativeGitBridgePlugin extends Plugin {
       `${stepLabel} finished ok=${result.ok}.`,
       [
         d.removedCount !== undefined ? `removed: ${d.removedCount}` : "",
+        countLines(d.removedRefetched) > 0 ? `downloaded again: ${countLines(d.removedRefetched)}` : "",
+        countLines(d.removedPending) > 0
+          ? `waiting for the network:\n${(d.removedPending ?? "").trim()}`
+          : "",
         d.commitGraphDropped === "true" ? "commit-graph cache: dropped (stale)" : "",
         (d.recoveredBy ?? "") !== "" ? `recovered by: ${d.recoveredBy}` : "",
         d.recoveredCount !== undefined ? `recovered: ${d.recoveredCount}` : "",
@@ -7166,7 +7905,7 @@ export default class NativeGitBridgePlugin extends Plugin {
     try {
       // Steps 1–5 and 7 need the v16 triage; an older runner keeps the
       // object-database repair it always had, and nothing new is demanded
-      // of it. Zero means never heard — proceed and let the round trip say.
+      // of it. Zero means never heard: proceed and let the round trip say.
       let summary: string[] = [];
       let finalActions: { label: string; cta?: boolean; keepOpen?: boolean; onClick: () => void }[] = [];
       if (this.lastRunnerVersion >= 16) {
@@ -7196,7 +7935,7 @@ export default class NativeGitBridgePlugin extends Plugin {
         shallow: this.footprintState()?.shallow === true,
       };
       // The stale commit-graph (v18) rides on the same line: it is the other
-      // thing the scan removes, and for the same reason — a file that holds
+      // thing the scan removes, and for the same reason: a file that holds
       // no data of its own.
       const graphLine =
         sd.commitGraphDropped === "true"
@@ -7205,7 +7944,9 @@ export default class NativeGitBridgePlugin extends Plugin {
       const removedLine =
         (removed === 0
           ? "No empty object files were found; nothing needed removing."
-          : `Removed ${removed} empty object file${removed === 1 ? "" : "s"}.`) + graphLine;
+          : `Removed ${removed} empty object file${removed === 1 ? "" : "s"}.`) +
+        repairRefetchLine(countLines(sd.removedRefetched), countLines(sd.removedPending)) +
+        graphLine;
 
       let stage: RepairStage = "scan";
       let findings = {
@@ -7231,10 +7972,7 @@ export default class NativeGitBridgePlugin extends Plugin {
             fsckMissing: (fd.fsckMissing ?? "").trim(),
             fsckRemaining: (fd.fsckRemaining ?? "").trim(),
           };
-          // The runner (v16, truthful since the device day this lied on) sends
-          // recoveredBy only when the asked-for objects actually materialised;
-          // an older runner sends "targeted" unconditionally and is taken at
-          // its word — the field is informative, not load-bearing.
+          // Treat recoveredBy as optional evidence. Older runners may omit it.
           recoveredBy = (fd.recoveredBy ?? "").trim();
           stage = "fetch-missing";
           continue;
@@ -7249,7 +7987,7 @@ export default class NativeGitBridgePlugin extends Plugin {
                 ...(summary.length > 0 ? [...summary, ""] : []),
                 removedLine,
                 (recoveredBy === ""
-                  ? "The targeted fetch recovered nothing — this remote does not hand out single objects."
+                  ? "The targeted fetch recovered nothing: this remote does not hand out single objects."
                   : "The targeted fetch did not bring everything back.") +
                   " The remaining step downloads the whole history again; run the repair again when you are ready for that.",
                 summarizeFsckMissing(findings.fsckMissing),
@@ -7295,27 +8033,12 @@ export default class NativeGitBridgePlugin extends Plugin {
         ];
         if (decision.kind === "clean") {
           lines.push("", "The object store is complete: git can read everything it references.");
-          // Step 7/7 (footprint), only when the walk ends whole, and only when
-          // the lightweight toggle says the store is SUPPOSED to be small: a
-          // repair refetch stuffs the packs with every blob the filter had
-          // shed, while the toggle (which mirrors the repository's config,
-          // untouched by a refetch) still reads lightweight. Measure what the
-          // filter allows shedding and offer exactly that, one tap, real
-          // number. Toggles off mean the full history is the
-          // configured state — nothing to check and nothing to ask. The shallow toggle needs no check of
-          // its own: it mirrors `.git/shallow`, so either the cut survived
-          // (nothing exceeded) or the toggle itself now shows the loss. Never
-          // offered on an incomplete store: pruning while objects are missing
-          // can destroy the loose files a recovery would want. The 100 MB
-          // floor is the lazy-fetch allowance — a healthy lightweight store
-          // legitimately holds the blobs recent pulls brought in.
+          // Offer cleanup only for a complete, filtered store. Missing objects
+          // may still need recovery. Allow 100 MB for recent lazy fetches.
           const fp7 = this.footprintState();
           const v14 = this.lastRunnerVersion >= 14 || this.lastRunnerVersion === 0;
-          // The scan's `countObjects` (v18) already rode along on repair-scan
-          // and only stats the object directory, so the loose / garbage / pack
-          // reasons cost nothing. `blobDiskKb` walks every object, so it is
-          // still worth a round trip — and only where a filter makes it mean
-          // something.
+          // Reuse countObjects from repair-scan. Only a filtered store needs the
+          // extra measurement.
           let stats = parseCountObjects(sd.countObjects ?? "");
           let blobKb = 0;
           if (fp7?.partial === true && v14) {
@@ -7339,7 +8062,7 @@ export default class NativeGitBridgePlugin extends Plugin {
               "",
               `The object store is ${formatSize(totalKb(stats))} and ${exact ? "holds" : "carries"} ${formatSize(offer.reclaimKb)} of ${offer.reason}${
                 recoveredBy === "refetch" || recoveredBy === "recovery copy"
-                  ? " — a refetch downloads the whole history again and leaves the previous copy behind"
+                  ? ": a refetch downloads the whole history again and leaves the previous copy behind"
                   : ""
               }.${exact ? " The cleanup takes it back." : " How much the cleanup actually frees is measured while it runs; this is the upper bound."}`
             );
@@ -7347,7 +8070,10 @@ export default class NativeGitBridgePlugin extends Plugin {
               ...finalActions,
               {
                 label: `Free up to ${formatSize(offer.reclaimKb)}…`,
-                onClick: () => void this.runMaintenanceSteps(stats),
+                // Through the confirmation, like the command: the numbers,
+                // the rescue branches, and the warning a shortened history
+                // gets. The label's ellipsis promises it.
+                onClick: () => this.confirmMaintenance(stats, sd.rescueBranches ?? ""),
               },
             ];
           }
@@ -7360,7 +8086,7 @@ export default class NativeGitBridgePlugin extends Plugin {
         if (decision.kind === "damaged") {
           lines.push(
             "",
-            "Nothing is missing any more. What git still reports is damaged content in objects that are NOT empty, and those are left alone on purpose: they may hold recoverable data, and recovering them means working in Termux — `git cat-file`, or restoring that object from another clone.",
+            "Nothing is missing any more. What git still reports is damaged content in objects that are NOT empty, and those are left alone on purpose: they may hold recoverable data, and recovering them means working in Termux, `git cat-file`, or restoring that object from another clone.",
             findings.fsckRemaining
           );
           new ResultModal(this.app, "Damaged objects left alone", lines, {
@@ -7371,10 +8097,8 @@ export default class NativeGitBridgePlugin extends Plugin {
           return;
         }
         if (decision.kind === "offer-reset") {
-          // The bundle's own case: the missing objects were never on the remote —
-          // they belong to unpushed commits or to the index — so no download can
-          // help, and a re-clone would discard the local commits. Never advise
-          // cloning while local-only work exists.
+          // A remote cannot restore unpublished objects. Protect local history
+          // before proposing a fresh clone.
           lines.push(
             "",
             `The remote does not have these objects, and this branch carries local-only state (${
@@ -7405,9 +8129,9 @@ export default class NativeGitBridgePlugin extends Plugin {
           const depth = this.deviceSettings.shallowDepth;
           lines.push(
             "",
-            "Nothing you do needs these objects. Commit, push, pull, sync, the diffs and the history inside the window all walk refs and the index, and they are all working — the check that names these walks further than any operation does, which on a shortened history means it can reach objects this device was never meant to hold.",
+            "Nothing you do needs these objects. Commit, push, pull, sync, the diffs and the history inside the window all walk refs and the index, and they are all working: the check that names these walks further than any operation does, which on a shortened history means it can reach objects this device was never meant to hold.",
             "Why the refetch changed nothing: it asks the remote for the depth this repository is set to, so older objects were never requested. That says nothing about whether the remote still has them.",
-            `The bounded fix is to re-request the newest ${depth} commits — one download of the window you already keep, which also rewrites the shallow boundary. Anything missing inside the window comes back; anything older stays absent, which is what the setting is for.`,
+            `The bounded fix is to re-request the newest ${depth} commits: one download of the window you already keep, which also rewrites the shallow boundary. Anything missing inside the window comes back; anything older stays absent, which is what the setting is for.`,
             "Leaving it exactly as it is remains a legitimate answer while everything works.",
             summarizeFsckMissing(findings.fsckMissing)
           );
@@ -7432,7 +8156,7 @@ export default class NativeGitBridgePlugin extends Plugin {
         // missing-remote
         lines.push(
           "",
-          "The remote does not have these objects either, so nothing can bring them back: the history that referenced them is gone on both sides. Cloning the vault again is the way out — your notes on disk are not affected by it.",
+          "The remote does not have these objects either, so nothing can bring them back: the history that referenced them is gone on both sides. Cloning the vault again is the way out: your notes on disk are not affected by it.",
           summarizeFsckMissing(findings.fsckMissing)
         );
         new ResultModal(this.app, "Repository still incomplete", lines, {
@@ -7475,7 +8199,7 @@ export default class NativeGitBridgePlugin extends Plugin {
       this.app,
       "A repair backup branch is still here",
       [
-        `${refs.length === 1 ? `The branch '${refs[0]}' keeps` : `${refs.length} ngb-rescue branches keep`} the history a rebuild abandoned. Once you have checked nothing is lost, delete ${refs.length === 1 ? "it" : "them"} — until then the repair check keeps naming the old objects.`,
+        `${refs.length === 1 ? `The branch '${refs[0]}' keeps` : `${refs.length} ngb-rescue branches keep`} the history a rebuild abandoned. Once you have checked nothing is lost, delete ${refs.length === 1 ? "it" : "them"}: until then the repair check keeps naming the old objects.`,
       ],
       {
         actions: refs.slice(0, 3).map((r) => ({
@@ -7492,7 +8216,7 @@ export default class NativeGitBridgePlugin extends Plugin {
       {
         title: "Delete the backup branch?",
         body: [
-          `'${ref}' points at the history that was abandoned by the rebuild. Deleting it makes those commits unreachable — check first that everything you need is in your files or already synced.`,
+          `'${ref}' points at the history that was abandoned by the rebuild. Deleting it makes those commits unreachable: check first that everything you need is in your files or already synced.`,
           "Your files and the rebuilt branch are not touched by this.",
         ],
         confirmLabel: "Delete",
@@ -7544,7 +8268,7 @@ export default class NativeGitBridgePlugin extends Plugin {
       {
         title: "Rebuild on the remote state?",
         body: [
-          `This moves the branch to what the remote has and rebuilds the index from it. Every file on disk stays exactly as it is — nothing is deleted or reverted — and everything the ${
+          `This moves the branch to what the remote has and rebuilds the index from it. Every file on disk stays exactly as it is, nothing is deleted or reverted, and everything the ${
             ahead > 0 ? `${ahead} local commit${ahead === 1 ? "" : "s"}` : "local history"
           } contained shows up as uncommitted changes, for the next sync to commit once.`,
           "The old history stays reachable under a backup branch, so nothing becomes unrecoverable. The local commit messages are what is lost: the separate commits become one.",
@@ -7574,7 +8298,7 @@ export default class NativeGitBridgePlugin extends Plugin {
           "Branch rebuilt on the remote state",
           [
             "Your files are untouched; what the local commits contained is now uncommitted changes. Run Sync to commit and push it as one commit.",
-            `The old history is kept under the branch '${backup}'. Once you have checked nothing is lost, delete it with the button below — the repair check keeps naming its objects until it is gone.`,
+            `The old history is kept under the branch '${backup}'. Once you have checked nothing is lost, delete it with the button below: the repair check keeps naming its objects until it is gone.`,
           ],
           {
             actions:
@@ -7616,18 +8340,8 @@ export default class NativeGitBridgePlugin extends Plugin {
   }
 
   /**
-   * `git merge --abort` is `git reset --merge`: it has to put the working tree
-   * back, and it cannot do that while the sparse state is out of step with the
-   * index — entries under an excluded path with no file on disk. It then fails
-   * with a bare "git merge --abort failed", which names neither the cause nor
-   * the way out, and the repository is left mid-merge with every pull refusing.
-   *
-   * Observed on the device: two aborts failed, `sparse-checkout reapply`
-   * succeeded, and the next abort went through on the first try.
-   *
-   * The reapply is OFFERED, never run for the user. It rewrites which files are
-   * materialised in the working tree, and this plugin does not repair
-   * destructively on its own.
+   * Aborting a merge also restores files. Leave destructive recovery to the user
+   * if Git cannot restore them safely.
    */
   private reportAbortMergeFailure(result: BridgeResult): void {
     const plan = abortMergeFailure(result);
@@ -7758,7 +8472,7 @@ export default class NativeGitBridgePlugin extends Plugin {
         title: "Restore file version?",
         body: [
           `File: ${e.pathAtCommit}`,
-          `Version: ${e.hash.slice(0, 8)} (${e.date.slice(0, 16).replace("T", " ")}) — ${e.subject}`,
+          `Version: ${e.hash.slice(0, 8)} (${e.date.slice(0, 16).replace("T", " ")}): ${e.subject}`,
           renamed
             ? `Note: the file had a different name at that commit. The historical content will be written into the CURRENT file (${currentPath}); nothing is created at the old path.`
             : "The current working-tree content of this file will be overwritten. The version stays in Git history, but uncommitted edits to this file are lost.",
@@ -7854,14 +8568,188 @@ export default class NativeGitBridgePlugin extends Plugin {
     return parseFileLog(result.data?.log ?? "", path);
   }
 
+  /**
+   * The graph and the two scope switches need parents, ref names and a wider
+   * set of branches, so any of them asks for the extended log. With all three
+   * off the request is the one it always was.
+   */
   private async loadRepoLogPage(skip: number, limit: number): Promise<RepoLogEntry[] | null> {
-    const result = await this.runOperation("repo-log", { skip, limit });
+    const p = this.sharedPrefs;
+    const extended = p.historyGraph || p.historyAllBranches || p.historyRemotes;
+    const result = await this.runOperation(
+      "repo-log",
+      extended
+        ? { skip, limit, extended: true, scope: p.historyAllBranches ? "all" : "current", remotes: p.historyRemotes }
+        : { skip, limit }
+    );
     if (!result) return null;
     if (!result.ok) {
       this.renderMutationError("Native Git: history failed", result);
       return null;
     }
-    return parseRepoLog(result.data?.log ?? "");
+    if (skip === 0) {
+      const mergeHead = (result.data?.mergeHead ?? "").trim();
+      const head = (result.data?.head ?? "").trim();
+      const counted = Number.parseInt(result.data?.mergeConflicts ?? "", 10);
+      this.historyMerge =
+        mergeHead !== "" && head !== ""
+          ? { head, mergeHead, conflicts: Number.isFinite(counted) ? counted : null }
+          : null;
+    }
+    // An older runner ignores the request for more and answers in the plain
+    // format; its word, not ours, says which one this is.
+    return parseRepoLog(result.data?.log ?? "", result.data?.extended === "1");
+  }
+
+  /** The two ends of a merge in progress, from the last first page of the extended log. */
+  private historyMerge: { head: string; mergeHead: string; conflicts: number | null } | null = null;
+  /** What the last status said about a merge in progress; null before the first one. */
+  private mergeSeen: boolean | null = null;
+
+  private refreshHistoryViews(): void {
+    for (const leaf of this.app.workspace.getLeavesOfType(NGB_HISTORY_VIEW)) {
+      if (leaf.view instanceof HistoryView) void leaf.view.refresh();
+    }
+  }
+
+  // ---------------------------------------------------------------- branches
+
+  /** The branches window: switch, create, delete. All of it local. */
+  cmdBranches(): void {
+    new BranchesModal(this.app, {
+      load: async () => {
+        const result = await this.runOperation("branch-list", {});
+        if (!result) return null;
+        if (!result.ok) {
+          this.renderMutationError("Native Git: could not read the branches", result);
+          return null;
+        }
+        return parseBranchList(result.data?.branchList ?? "");
+      },
+      create: (name) => this.branchChange("branch-create", { name, switch: true }, `Created '${name}' and switched to it.`),
+      switchTo: (name, track) =>
+        this.branchChange("branch-switch", track ? { name, track } : { name }, `Switched to '${name}'.`),
+      remove: (name) => this.branchDelete(name),
+      merge: (name, track) => this.branchMerge(name, track),
+      publish: async () => {
+        await this.cmdPush();
+        const result = await this.runOperation("branch-list", {});
+        return result?.ok ? parseBranchList(result.data?.branchList ?? "") : null;
+      },
+    }).open();
+  }
+
+  /** One branch change: run it, take in the status that came back, reload the history. */
+  /**
+   * Merging asks first: it adds commits to the current branch, and a conflict
+   * leaves a merge open that the user then has to finish or abort.
+   */
+  private async branchMerge(name: string, track?: string): Promise<BranchList | null> {
+    const yes = await new Promise<boolean>((resolve) => {
+      new ConfirmModal(
+        this.app,
+        {
+          title: "Merge this branch?",
+          body: [
+            `The commits of '${track ?? name}' are added to the branch you are on, on this device. Nothing is pushed.`,
+            "If both branches changed the same lines, the merge stops and you resolve the conflicts before it is finished.",
+          ],
+          confirmLabel: "Merge",
+          icon: "git-merge",
+        },
+        resolve
+      ).open();
+    });
+    if (!yes) return null;
+    return this.branchChange(
+      "branch-merge",
+      { name, protectedPaths: this.effectiveProtectedPaths(), ...(track ? { track } : {}) },
+      `Merged '${track ?? name}' into the current branch.`,
+      "Native Git: the merge stopped"
+    );
+  }
+
+  private async branchChange(
+    action: "branch-create" | "branch-switch" | "branch-delete" | "branch-merge",
+    args: Record<string, unknown>,
+    done: string,
+    failTitle = "Native Git: the branch change failed"
+  ): Promise<BranchList | null> {
+    const result = await this.runOperation(action, args);
+    if (!result) return null;
+    this.absorbStatusData(result.data ?? {});
+    if (!result.ok) {
+      this.renderMutationError(failTitle, result);
+      // A merge that stopped at a conflict is now in progress: the history draws it.
+      if (action === "branch-merge") {
+        for (const leaf of this.app.workspace.getLeavesOfType(NGB_HISTORY_VIEW)) {
+          if (leaf.view instanceof HistoryView) void leaf.view.refresh();
+        }
+      }
+      return null;
+    }
+    this.log.add("info", action, done);
+    this.notify(`Native Git: ${done}`);
+    for (const leaf of this.app.workspace.getLeavesOfType(NGB_HISTORY_VIEW)) {
+      if (leaf.view instanceof HistoryView) void leaf.view.refresh();
+    }
+    return parseBranchList(result.data?.branchList ?? "");
+  }
+
+  /**
+   * Deleting asks first, and asks a second time when git says the branch has
+   * commits that are on no other branch: that is the one case where the
+   * commits themselves go.
+   */
+  private branchDelete(name: string): Promise<BranchList | null> {
+    const ask = (title: string, body: string[], label: string): Promise<boolean> =>
+      new Promise((resolve) => {
+        new ConfirmModal(this.app, { title, body, confirmLabel: label, icon: "trash-2", danger: true }, resolve).open();
+      });
+    return (async () => {
+      const yes = await ask(
+        "Delete this branch?",
+        [
+          `The branch '${name}' is deleted on this device.`,
+          "The remote keeps its copy, if it has one. Your files do not change.",
+        ],
+        "Delete the branch"
+      );
+      if (!yes) return null;
+      const result = await this.runOperation("branch-delete", { name });
+      if (!result) return null;
+      if (!result.ok && result.error?.code === "BRANCH_NOT_MERGED") {
+        const force = await ask(
+          "This branch has commits of its own",
+          [
+            `'${name}' has commits that are on no other branch. Deleting it loses them.`,
+            "Merge the branch or push it first if you may need them.",
+          ],
+          "Delete it and lose them"
+        );
+        if (!force) return null;
+        return this.branchChange("branch-delete", { name, force: true }, `Deleted '${name}'.`);
+      }
+      this.absorbStatusData(result.data ?? {});
+      if (!result.ok) {
+        this.renderMutationError("Native Git: the branch change failed", result);
+        return null;
+      }
+      this.log.add("info", "branch-delete", `Deleted '${name}'.`);
+      this.notify(`Native Git: Deleted '${name}'.`);
+      for (const leaf of this.app.workspace.getLeavesOfType(NGB_HISTORY_VIEW)) {
+        if (leaf.view instanceof HistoryView) void leaf.view.refresh();
+      }
+      return parseBranchList(result.data?.branchList ?? "");
+    })();
+  }
+
+  /** A history switch changes what the log holds, so the panel reloads. */
+  private async setHistoryPref(patch: Partial<SharedUiPrefs>): Promise<void> {
+    await this.setSharedPref(patch);
+    for (const leaf of this.app.workspace.getLeavesOfType(NGB_HISTORY_VIEW)) {
+      if (leaf.view instanceof HistoryView) void leaf.view.refresh();
+    }
   }
 
   /** The diff a commit introduced for one file, in an Obsidian pane. */
@@ -7876,10 +8764,8 @@ export default class NativeGitBridgePlugin extends Plugin {
   }
 
   /**
-   * Tap on a changed file in the status panel. A STAGED row shows what would
-   * be committed (HEAD → index); an unstaged row shows what is NOT staged yet
-   * (index → worktree) — so a file staged and then edited again shows two
-   * genuinely different diffs.
+   * A path can have both staged and unstaged changes. Choose the diff from the
+   * row's group.
    */
   private async openStatusDiff(path: string, group: Group): Promise<void> {
     if (group === "staged") {
@@ -7904,18 +8790,8 @@ export default class NativeGitBridgePlugin extends Plugin {
   // --------------------------------------------- the adapter boundary
 
   /*
-   * Everything below converts between git's paths and Obsidian's, and it is
-   * the ONLY place in the plugin that does. Paths out of git are
-   * repository-relative; Obsidian's adapter is vault-relative by definition.
-   * While the two roots coincide the conversion is the identity function and
-   * these wrappers cost nothing, which is exactly why the assumption survived
-   * this long: with two roots, every one of these calls would address a
-   * different real file and report success.
-   *
-   * A path with no counterpart answers `null` rather than being guessed at.
-   * That case is real and not an error: with the vault inside the repository,
-   * repository files above it are listed, diffed and staged perfectly well
-   * through the runner — Obsidian simply has no name for them.
+   * Convert paths at the vault boundary. Only the runner can address repository
+   * files outside the vault.
    */
 
   /** Obsidian's name for a repository path, or null when it is outside the vault. */
@@ -7968,10 +8844,8 @@ export default class NativeGitBridgePlugin extends Plugin {
   }
 
   /**
-   * Move a repository file to Obsidian's trash. The trash is always `.trash`
-   * at the VAULT root, so a file outside the vault cannot go there at all —
-   * and `trashExcludePattern` is what keeps whatever does land there from
-   * being committed straight back by `git add -A`.
+   * Exclude .trash relative to the vault before moving a file there, or git add
+   * -A can stage it again.
    */
   private async trashRepoPath(repoPath: string): Promise<void> {
     const p = this.vaultPathOf(repoPath);
@@ -8055,7 +8929,7 @@ export default class NativeGitBridgePlugin extends Plugin {
         if (!result) return;
         if (!result.ok) return this.renderMutationError("Native Git: resolve failed", result);
         this.absorbStatusData(result.data ?? {});
-        // A resolution pane still open for this file is now stale — close it.
+        // A resolution pane still open for this file is now stale: close it.
         for (const leaf of this.app.workspace.getLeavesOfType(NGB_CONFLICT_VIEW)) {
           const view = leaf.view;
           if (view instanceof ConflictView && view.filePath === path) leaf.detach();
@@ -8195,6 +9069,7 @@ export default class NativeGitBridgePlugin extends Plugin {
       rowsPerGroup: this.deviceSettings.rowsPerGroup,
       lastSyncAt: this.store.getValue(LAST_SYNC_KEY) ?? undefined,
       fetchedAt: this.lastStatus?.fetchedAt,
+      submodules: this.lastStatus?.submodules,
       bridge: this.bridgeLabel(false),
       repoMissing: this.noRepository,
       noRemote: this.noRemote(),
@@ -8202,13 +9077,8 @@ export default class NativeGitBridgePlugin extends Plugin {
     for (const leaf of leaves) {
       const view = leaf.view;
       if (view instanceof StatusView) {
-        // `statusStale` is the same honesty as the branch below, for the other
-        // way of not knowing: an operation FAILED, or timed out, or was
-        // cancelled, and brought no fresh status back. The repository moved
-        // under the panel and nobody has looked since. Rendering the last
-        // summary then states a repository that may no longer exist — after a
-        // failed sync it announced a clean tree over files that had just
-        // stopped it.
+        // A failed operation may still change files. Mark the old status stale
+        // until the next successful refresh.
         if (this.lastStatus)
           view.setData({
             ...summaryToViewData(this.lastStatus.status, extra, state),
@@ -8237,10 +9107,8 @@ export default class NativeGitBridgePlugin extends Plugin {
 
   /** Local bridge diagnosis that works even when nothing comes back from Termux. */
   /**
-   * The setup guide: three parts in order, each with a one-tap action. Shown
-   * whenever an operation is attempted before the bridge is usable — on a
-   * fresh install that is the FIRST thing the user sees, so it must name the
-   * companion app and Termux, not just the missing token.
+   * Show the full setup sequence when pairing is incomplete so missing
+   * prerequisites are visible.
    */
   openSetupGuide(reason: string): void {
     const s = this.deviceSettings;
@@ -8252,9 +9120,9 @@ export default class NativeGitBridgePlugin extends Plugin {
       reason,
       "",
       "Three parts are needed, in this order:",
-      "1. Termux (runs the real git) — the F-Droid build.",
+      "1. Termux (runs the real git): the F-Droid build.",
       "2. Git Bridge Companion app (the only way Obsidian can trigger Termux).",
-      "3. One command pasted into Termux — it installs the runner and pairs this plugin automatically (no token typing).",
+      "3. One command pasted into Termux: it installs the runner and pairs this plugin automatically (no token typing).",
       "",
       `Termux: ${TERMUX_SITE_URL} (direct: ${TERMUX_FDROID_URL})`,
       `Companion APK: ${COMPANION_RELEASES_URL}`,
@@ -8321,7 +9189,7 @@ export default class NativeGitBridgePlugin extends Plugin {
     }
     if (!s.enabledOnThisDevice || !s.termuxIntegrationEnabled) {
       actions.unshift({
-        label: "Enable on this device",
+        label: s.enabledOnThisDevice ? "Enable Termux integration" : "Enable on this device",
         keepOpen: true,
         onClick: () => {
           void this.updateDeviceSettings({ enabledOnThisDevice: true, termuxIntegrationEnabled: true }).then(() =>
@@ -8355,14 +9223,9 @@ export default class NativeGitBridgePlugin extends Plugin {
   }
 
   /**
-   * Each part carries a floor and a shipped version, and the advice has four
-   * states: below the floor — refuse and name
-   * the part actually at fault; between the floor and the current version —
-   * an update is available and everything keeps working; matched — silence;
-   * NEWER than this build knows — not an error but a CHOICE, with both exits
-   * named (update the plugin, or reinstall the other half pinned to this
-   * plugin's version). `kind` is what lets a surface pick buttons without
-   * parsing the text.
+   * Block versions below the minimum. Suggest updates for older compatible
+   * versions and offer both upgrade paths for newer ones. Use kind to select
+   * buttons.
    */
   versionAdvice(): Array<{
     text: string;
@@ -8381,37 +9244,35 @@ export default class NativeGitBridgePlugin extends Plugin {
         out.push({
           part: "companion",
           kind: "below-floor",
-          text: `The companion app (${companion}) is older than this plugin can work with (needs at least ${COMPANION_MIN_VERSION}). Install the newest APK from the latest release — it updates over the current one.`,
+          text: `The companion app (${companion}) is older than this plugin can work with (needs at least ${COMPANION_MIN_VERSION}). Install the newest APK from the latest release: it updates over the current one.`,
         });
       } else if (compareVersions(plugin, companion) > 0) {
         out.push({
           part: "companion",
           kind: "update-available",
-          text: `A newer companion app (${plugin}) ships with this plugin; the installed one (${companion}) keeps working. Update the APK when convenient — or stay on it by installing the matching plugin (the button explains how).`,
+          text: `A newer companion app (${plugin}) ships with this plugin; the installed one (${companion}) keeps working. Update the APK when convenient, or stay on it by installing the matching plugin (the button explains how).`,
         });
       } else if (compareVersions(plugin, companion) < 0) {
         out.push({
           part: "plugin",
           kind: "newer-half",
-          text: `The companion app (${companion}) is NEWER than this plugin (${plugin}). Either update the plugin from the latest release, or install the companion APK matching ${plugin} from that release's page — every release keeps its own APK.`,
+          text: `The companion app (${companion}) is NEWER than this plugin (${plugin}). Either update the plugin from the latest release, or install the companion APK matching ${plugin} from that release's page: every release keeps its own APK.`,
         });
       }
     }
-    // Anything in [RUNNER_MIN_VERSION, RUNNER_SHIPPED_VERSION] is a correct
-    // installation. Comparing against the floor instead branded every
-    // up-to-date runner "newer than expected" — 0.6.3 shipped runner v13 with
-    // a floor of 12, so every correctly installed device saw a red warning.
+    // Only versions below RUNNER_MIN_VERSION are incompatible. A newer bundled
+    // runner warrants an update hint.
     if (this.lastRunnerVersion > 0 && this.lastRunnerVersion < RUNNER_MIN_VERSION) {
       out.push({
         part: "runner",
         kind: "below-floor",
-        text: `The Termux runner (v${this.lastRunnerVersion}) is older than this plugin needs (v${RUNNER_MIN_VERSION}). Re-run the install command in Termux — updating the plugin never updates the runner.`,
+        text: `The Termux runner (v${this.lastRunnerVersion}) is older than this plugin needs (v${RUNNER_MIN_VERSION}). Re-run the install command in Termux: updating the plugin never updates the runner.`,
       });
     } else if (this.lastRunnerVersion > RUNNER_SHIPPED_VERSION) {
       out.push({
         part: "runner",
         kind: "newer-half",
-        text: `The Termux runner (v${this.lastRunnerVersion}) is NEWER than this plugin knows (it ships v${RUNNER_SHIPPED_VERSION}). Either update the plugin from the latest release, or reinstall the runner pinned to this plugin — the install command in settings does exactly that.`,
+        text: `The Termux runner (v${this.lastRunnerVersion}) is NEWER than this plugin knows (it ships v${RUNNER_SHIPPED_VERSION}). Either update the plugin from the latest release, or reinstall the runner pinned to this plugin: the install command in settings does exactly that.`,
       });
     }
     return out;
@@ -8428,10 +9289,10 @@ export default class NativeGitBridgePlugin extends Plugin {
       this.app,
       "Match this companion by hand",
       [
-        `1. Open the release page for ${cv} in a real browser (Chrome/Firefox) — the button copies the link.`,
+        `1. Open the release page for ${cv} in a real browser (Chrome/Firefox): the button copies the link.`,
         "2. From its assets, download main.js, manifest.json and styles.css into .obsidian/plugins/native-git-bridge/ (replacing the three files).",
         "3. Reload the plugin (Settings -> Community plugins: toggle it off and on).",
-        "4. Re-run the install command from THAT plugin's settings — it is pinned to the same release, so the runner ends up matching too.",
+        "4. Re-run the install command from THAT plugin's settings: it is pinned to the same release, so the runner ends up matching too.",
         "Profiles, tokens and the runtime folder need no changes: the wire protocol and the profile format are the same across these releases.",
       ],
       {
@@ -8453,7 +9314,7 @@ export default class NativeGitBridgePlugin extends Plugin {
   /**
    * Whether the stay-on-this-companion route may be offered: the downgrade
    * claim (profiles, tokens, runtime all readable by the older release) holds
-   * from 0.6.0 onward — profiles and the claim/pairing flow arrived there.
+   * from 0.6.0 onward: profiles and the claim/pairing flow arrived there.
    */
   stayOnCompanionAvailable(): boolean {
     return this.lastCompanionVersion !== "" && compareVersions(this.lastCompanionVersion, "0.6.0") >= 0;
@@ -8525,7 +9386,7 @@ export default class NativeGitBridgePlugin extends Plugin {
   copyLocalCommandAndOpenTermux(): void {
     const cmd = this.installCommandLocal();
     if (cmd === null) {
-      new Notice("Set the repository path in settings first — Termux needs the vault's absolute path.");
+      new Notice("Set the repository path in settings first: Termux needs the vault's absolute path.");
       return;
     }
     void navigator.clipboard.writeText(cmd);
@@ -8554,10 +9415,8 @@ export default class NativeGitBridgePlugin extends Plugin {
     if (outdated) {
       lines.push("", "The Termux runner is OUTDATED. Fix: the button below copies the install command and opens Termux - paste and run it there.");
     }
-    // The facts behind the verdict — folder, profile, queue, pairing — are
-    // evidence, not instructions. They belong under the fold: when something is
-    // wrong they are the next thing to read, and when nothing is wrong they are
-    // six lines of noise between the answer and the way out of the window.
+    // Keep diagnostics separate from the proposed action so the next step stays
+    // visible.
     const facts = [
       `Runtime folder (as the plugin sees it): ${paths.root}`,
       `Profile for this vault: ${report.profileId || "none yet"}${
@@ -8600,7 +9459,7 @@ export default class NativeGitBridgePlugin extends Plugin {
       }
       if (this.lastAckTermuxInstalled === false) {
         // The companion reported Termux missing. Let it open F-Droid (or the
-        // page in the real browser) — an in-app Custom Tab download tends to
+        // page in the real browser): an in-app Custom Tab download tends to
         // vanish. The plain link stays as a copyable fallback below.
         actions.push({
           label: "Get Termux",
@@ -8610,7 +9469,7 @@ export default class NativeGitBridgePlugin extends Plugin {
         lines.push(
           "",
           `Termux is NOT installed on this device. Official site: ${TERMUX_SITE_URL}`,
-          `Direct F-Droid page: ${TERMUX_FDROID_URL} — do not use the Play Store build, it is deprecated.`
+          `Direct F-Droid page: ${TERMUX_FDROID_URL}. Do not use the Play Store build, it is deprecated.`
         );
       }
       if (this.lastCompanionAckMs === 0) {
@@ -8666,7 +9525,7 @@ export default class NativeGitBridgePlugin extends Plugin {
     if (!result) return;
     if (!result.ok) return this.renderMutationError("Native Git: unstage all failed", result);
     this.absorbStatusData(result.data ?? {});
-    this.notifyStaging("Unstaged all changes.");
+    this.notifyStaging("Unstaged all changes." + hiddenPutBackLine(result.data?.protectedUnstagedTotal));
   }
 
   async cmdStageFile(path: string, mode: "all" | "update" = "all"): Promise<void> {
@@ -8681,12 +9540,8 @@ export default class NativeGitBridgePlugin extends Plugin {
   }
 
   /**
-   * Tree-layout folder actions, scoped to the GROUP the folder row lives in:
-   * stage in "Changes" stages tracked changes only (`git add -u`), stage in
-   * "Untracked" stages the new files (`git add`), unstage touches only what
-   * was staged (`git restore --staged`), discard in "Untracked" moves the new
-   * files to Obsidian's trash (reversible), elsewhere it is the confirmed
-   * git discard. One request per folder — never one per file.
+   * Limit folder actions to the selected status group and send a single request
+   * per folder.
    */
   folderAction(group: Group, folderPath: string, kind: "stage" | "unstage" | "discard"): void {
     if (kind === "stage") {
@@ -8958,6 +9813,8 @@ export default class NativeGitBridgePlugin extends Plugin {
     if (!result) return;
     if (!result.ok) return this.renderMutationError("Native Git: unstage failed", result);
     this.absorbStatusData(result.data ?? {});
+    const putBack = hiddenPutBackLine(result.data?.protectedUnstagedTotal);
+    if (putBack !== "") new Notice(putBack.trim());
   }
 
   /**
@@ -9040,7 +9897,7 @@ export default class NativeGitBridgePlugin extends Plugin {
         body: [
           `File: ${path}`,
           "Tracked files are reset to the last commit; untracked files are deleted.",
-          "This cannot be undone — the changes are not in Git history.",
+          "This cannot be undone: the changes are not in Git history.",
         ],
         confirmLabel: "Discard changes",
         danger: true,
@@ -9084,7 +9941,7 @@ export default class NativeGitBridgePlugin extends Plugin {
 
     if (this.bridgeKind === "none")
       report.problems.push(
-        "No way to reach git from here: the bridge exists on Android (companion app + Termux) and on macOS and Windows (git started directly), so all operations are disabled on this device."
+        "No way to reach git from here: the bridge exists on Android (companion app + Termux) and on macOS, Windows and Linux (git started directly), so all operations are disabled on this device."
       );
     if (this.bridgeKind === "direct" && this.desktop !== null) {
       const facts = await this.desktop.discover();
@@ -9185,11 +10042,8 @@ export function compareVersions(a: string, b: string): number {
 }
 
 /**
- * The action a progress stream belongs to, taken from the stream itself.
- *
- * Every one opens with `<action> started`, written by the runner, so the output
- * panel can label an earlier operation without the plugin having to remember
- * anything about requests that finished hours ago — or in another session.
+ * Read the action from the stream header so logs from earlier sessions remain
+ * identifiable.
  */
 export function streamAction(text: string): string | null {
   const first = text.split("\n", 1)[0]?.trim() ?? "";

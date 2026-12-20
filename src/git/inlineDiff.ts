@@ -35,15 +35,8 @@ export type InlineDiffUnit = "word" | "char";
 export const INLINE_DIFF_TOKEN_LIMIT = 400;
 
 /**
- * Character mode is a REFINEMENT of the word pass, not a second algorithm.
- *
- * A single character-level LCS over a whole line would cost O(n·m) in
- * characters, so the 400-element ceiling above would fall at 400 characters —
- * shorter than an ordinary paragraph in a note, and every paragraph would come
- * back as "wholly changed". Running the word pass first and then re-diffing
- * only the stretches it already marked as changed keeps the cost at the word
- * pass's, and those stretches are short: this limit is per stretch, not per
- * line, and a pair longer than it is simply left at word granularity.
+ * Run character LCS only inside changed word spans. Apply the size cap to each
+ * pair of spans and keep larger pairs at word granularity.
  */
 export const INLINE_DIFF_CHAR_LIMIT = 300;
 

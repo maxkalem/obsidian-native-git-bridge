@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
+  countLines,
+  hiddenPutBackLine,
+  repairRefetchLine,
   decideRepair,
   decideStaleLock,
   missingOids,
@@ -34,7 +37,7 @@ const ctx = (over: Partial<RepairContext> = {}): RepairContext => ({
 describe("missingOids", () => {
   it("extracts unique full ids and nothing shorter", () => {
     const ids = missingOids(BUNDLE_MISSING);
-    // The referencing tree is named too — both are ids fsck printed in full.
+    // The referencing tree is named too: both are ids fsck printed in full.
     expect(ids).toContain(TREE);
     expect(ids).toContain("be11d9a27078d8e6c143ed68e238f8d1c7a8b5a6");
     expect(new Set(ids).size).toBe(ids.length);
@@ -65,7 +68,7 @@ describe("decideRepair", () => {
   it("is clean only when nothing is missing AND nothing is damaged", () => {
     expect(decideRepair("scan", { fsckMissing: "", fsckRemaining: "" }, ctx()).kind).toBe("clean");
     // Damaged-but-present objects are left alone by design and must be named,
-    // not declared repaired — that lie shipped once already.
+    // not declared repaired: that lie shipped once already.
     expect(
       decideRepair("scan", { fsckMissing: "", fsckRemaining: "error: garbage in blob abc" }, ctx())
         .kind
@@ -149,12 +152,7 @@ describe("decideRepair", () => {
   });
 });
 
-/**
- * The stale-lock plan. v15 killed blind — every uid process, no questions —
- * and had never said it closes Termux sessions. A live git plus a fresh lock is a RUNNING command (wait), a lock
- * with no process behind it is a corpse from Android stopping Termux (simply
- * removed), and anything alive means the kill needs a yes.
- */
+/** Confirm before stopping live processes during stale lock recovery. */
 describe("decideStaleLock", () => {
   const facts = (over: Partial<LockFacts> = {}): LockFacts => ({
     lockExists: true,
@@ -164,7 +162,7 @@ describe("decideStaleLock", () => {
     ...over,
   });
 
-  it("no lock, no plan — and above all no kill", () => {
+  it("no lock, no plan, and above all no kill", () => {
     expect(decideStaleLock(facts({ lockExists: false, liveGit: true })).kind).toBe("no-lock");
   });
 
@@ -210,9 +208,28 @@ describe("planRepair", () => {
     globalCredHelper: false,
     localCredHelper: true,
     sparse: { enabled: true, cone: false, hasBase: true, hasEmptyingDefault: false, foreign: false },
+    historyCut: false,
     rescueBranches: [],
     previousGitDirs: [],
     ...over,
+  });
+
+  // A shallow boundary can hide the common ancestor when the local branch is far behind
+  // upstream.
+  it("deepens a history the shallow cut separated from its upstream, after the blockers and before the leftovers", () => {
+    expect(planRepair(base({ historyCut: true }))).toEqual([{ step: "history", act: "deepen" }]);
+    const plan = planRepair(
+      base({
+        historyCut: true,
+        identity: { local: false, global: false, any: false },
+        rescueBranches: ["ngb-rescue-20261219T000000Z"],
+      })
+    );
+    expect(plan).toEqual([
+      { step: "identity", act: "offer-set" },
+      { step: "history", act: "deepen" },
+      { step: "leftovers", act: "rescue-branches" },
+    ]);
   });
 
   it("plans nothing for a healthy repository", () => {
@@ -347,5 +364,22 @@ describe("summarizeFsckMissing", () => {
   it("drops blank lines and survives empty input", () => {
     expect(summarizeFsckMissing("")).toBe("");
     expect(summarizeFsckMissing("\n\n a \n")).toBe("a");
+  });
+});
+
+describe("hiddenPutBackLine and repairRefetchLine", () => {
+  it("names the hidden files put back, or says nothing", () => {
+    expect(hiddenPutBackLine(undefined)).toBe("");
+    expect(hiddenPutBackLine("0")).toBe("");
+    expect(hiddenPutBackLine("1")).toBe(" 1 hidden file was put back as in the last commit (nothing on disk changed).");
+    expect(hiddenPutBackLine("3913")).toContain("3913 hidden files were put back");
+  });
+
+  it("says which removed objects came back and which wait for the network", () => {
+    expect(repairRefetchLine(0, 0)).toBe("");
+    expect(repairRefetchLine(2, 0)).toBe(" Downloaded 2 of them again from the remote.");
+    expect(repairRefetchLine(0, 1)).toContain("One could not be downloaded again because the remote cannot be reached");
+    expect(countLines("a\n\nb\n")).toBe(2);
+    expect(countLines(undefined)).toBe(0);
   });
 });

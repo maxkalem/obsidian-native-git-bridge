@@ -123,11 +123,8 @@ function noun(scope: MenuScope): string {
 }
 
 export function buildMenuEntries(scope: MenuScope, f: GitMenuFlags): MenuEntry[] {
-  // A file at one commit answers a different question from a working-tree
-  // row, so it gets its own entry set and none of the config family. The
-  // entries mirror what the file-history panel's rows offer (view, restore —
-  // same icons), so the two surfaces give the same answers; per-block restore
-  // stays with the file-history panel, which already holds the commit's diff.
+  // Use commit-specific actions here. The file history pane already shows the
+  // selected diff.
   if (scope.kind === "file-at-commit") {
     const out: MenuEntry[] = [
       { action: "open-diff-at-commit", title: "Open this commit's diff", icon: "file-diff" },
@@ -136,13 +133,8 @@ export function buildMenuEntries(scope: MenuScope, f: GitMenuFlags): MenuEntry[]
     // nothing to restore from, and no history under the path it no longer has.
     if (scope.code !== "D") {
       out.push({ action: "show-at-commit", title: "Show the file as of this commit", icon: "eye" });
-      // Two restores, because "restore from this commit" never said WHICH
-      // state: the file as this commit left it, and the
-      // file as it was before the commit touched it. The BEFORE state exists
-      // only when the commit modified an existing path — a file the commit
-      // ADDED (or renamed into place) has nothing under this path at hash^.
-      // Short titles (they truncated on the phone); the confirmation window
-      // spells the exact state out before anything is written.
+      // Distinguish the file before and after this commit in both the menu and
+      // the confirmation.
       out.push({
         action: "restore-after-commit",
         title: "Restore file to state after this commit",
@@ -258,10 +250,7 @@ export function buildMenuEntries(scope: MenuScope, f: GitMenuFlags): MenuEntry[]
       out.push({ action: "exclude-add", title: `Git: Add to .git exclude${where}${n}`, icon: "eye-off" });
     }
   }
-  // 10. Stop tracking, single tracked files only. It belongs beside the config
-  // entries because it is their missing half: an ignore rule cannot hide a
-  // tracked file, and this is what makes the rule able to. Same eye-off family
-  // as the rules — all of them mean "make git stop seeing this".
+  // Offer Stop tracking beside ignore rules for single tracked files.
   if (f.untrack && single && (scope.group === "staged" || scope.group === "unstaged")) {
     out.push({ action: "untrack", title: "Git: Stop tracking (keep the file)", icon: "eye-off", danger: true });
   }

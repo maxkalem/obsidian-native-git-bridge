@@ -4,6 +4,7 @@ import {
   allowedForAutomatic,
   looksLikePushDenied,
   planSync,
+  pushRefusedForSize,
   singleRequestFor,
 } from "../src/ops/remotePermissions";
 
@@ -96,5 +97,37 @@ describe("a server that takes no pushes at all", () => {
   it("does not read an unreachable server or a rejected non-fast-forward as one", () => {
     expect(looksLikePushDenied("fatal: unable to access 'https://example.com/r.git/': Could not resolve host: example.com")).toBe(false);
     expect(looksLikePushDenied("! [rejected] main -> main (fetch first)")).toBe(false);
+  });
+});
+
+describe("a push the remote refused for its size", () => {
+  it("is certain when the remote says so", () => {
+    expect(
+      pushRefusedForSize(
+        "remote: error: GH001: Large files detected. You may want to try Git Large File Storage\nremote: error: File big.bin is 150.00 MB; this exceeds GitHub's file size limit of 100.00 MB"
+      )
+    ).toBe("certain");
+    expect(pushRefusedForSize("remote: fatal: pack exceeds maximum allowed size (2.00 GiB)")).toBe("certain");
+    expect(pushRefusedForSize("error: RPC failed; HTTP 413 curl 22 The requested URL returned error: 413")).toBe("certain");
+  });
+
+  it("is likely when the connection broke while the pack was sent", () => {
+    expect(
+      pushRefusedForSize(
+        "error: RPC failed; HTTP 500 curl 22 The requested URL returned error: 500\nsend-pack: unexpected disconnect while reading sideband packet\nfatal: the remote end hung up unexpectedly"
+      )
+    ).toBe("likely");
+    expect(pushRefusedForSize("Writing objects: 40% (4/10)\nfatal: the remote end hung up unexpectedly")).toBe("likely");
+  });
+
+  it("is neither for the ordinary refusals, a lost login or a push this plugin stopped", () => {
+    expect(pushRefusedForSize("! [rejected] main -> main (fetch first)")).toBeNull();
+    expect(pushRefusedForSize("remote: Permission to a/b.git denied to c.")).toBeNull();
+    expect(pushRefusedForSize("fatal: Authentication failed for 'https://example.invalid/a.git'")).toBeNull();
+    expect(pushRefusedForSize("fatal: the remote end hung up unexpectedly")).toBeNull();
+    expect(
+      pushRefusedForSize("send-pack: unexpected disconnect\n(stopped: nothing arrived from the remote for 120s)")
+    ).toBeNull();
+    expect(pushRefusedForSize("", "")).toBeNull();
   });
 });

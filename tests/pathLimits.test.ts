@@ -7,20 +7,17 @@ import {
 } from "../src/git/pathLimits";
 
 /**
- * A note committed here and unreadable everywhere else. The fixture below is
- * a Cyrillic-and-symbols name long
- * enough that another machine's checkout dies with "Filename too long" —
- * Cyrillic is two UTF-8 bytes per character, so the 255-byte segment limit
- * arrives at half the length a Latin name would need.
+ * Use Cyrillic to expose the difference between filename bytes and character
+ * count.
  */
 
 const CYR = "кириличнаназвадужедовга"; // 23 chars, 46 bytes
-const LONG_CYR_NAME = `${CYR}${CYR}${CYR}${CYR}${CYR} — ♡◇•¥ 39374288.md`; // >230 bytes
+const LONG_CYR_NAME = `${CYR}${CYR}${CYR}${CYR}${CYR}: ♡◇•¥ 39374288.md`; // >230 bytes
 
 describe("checkPathLimits", () => {
   it("passes ordinary paths, including non-ASCII ones", () => {
     expect(
-      checkPathLimits(["Notes/a.md", "Приватне/Проєкти/нотатка — довга, але в межах.md"])
+      checkPathLimits(["Notes/a.md", "Приватне/Проєкти/нотатка: довга, але в межах.md"])
     ).toEqual([]);
   });
 

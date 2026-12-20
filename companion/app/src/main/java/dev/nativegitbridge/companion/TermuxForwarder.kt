@@ -16,11 +16,8 @@ object TermuxForwarder {
         NO_PERMISSION(R.string.err_permission),
         NO_TERMUX(R.string.err_termux_missing),
         /**
-         * Termux is installed and the permission is granted, but its service
-         * could not be started — typically because Termux was swiped away or
-         * force-stopped (Android 8+ blocks starting a background service of a
-         * stopped app). Reporting this as "no permission" was actively
-         * misleading, so it is its own result: the fix is to open Termux once.
+         * Android can block the service even with RUN_COMMAND granted. Opening
+         * Termux once can clear that condition.
          */
         TERMUX_NOT_RUNNING(R.string.err_termux_not_running),
     }

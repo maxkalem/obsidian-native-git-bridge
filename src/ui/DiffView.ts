@@ -1,6 +1,7 @@
 import { ItemView, Platform, setIcon, WorkspaceLeaf } from "obsidian";
 import { DIFF_COLOR_VARS } from "./colors";
 import { renderHunkRange, renderUnifiedDiff } from "./diffDom";
+import { sideBySideFits } from "../git/sideBySide";
 import type { InlineDiffUnit } from "../git/inlineDiff";
 import { describeDiffBudget, type DiffBudgetNotice } from "../git/diffBudget";
 import { hunkActionsFor, supportsLineSelection, type HunkActionPlan } from "../git/hunkActions";
@@ -54,6 +55,11 @@ export interface DiffViewActions {
   confirmLargerDiff(notice: DiffBudgetNotice): Promise<number | null>;
   /** Shared preference: wrap long lines instead of scrolling horizontally. */
   wrapLines(): boolean;
+  /**
+   * Shared preference: two columns, old left and new right. Applied only
+   * while the pane is wide enough; a narrow pane keeps the unified layout.
+   */
+  sideBySide(): boolean;
   /** Shared preference: render whitespace glyphs (· → ␍). */
   showInvisibles(): boolean;
   /** Shared preference: compare changed lines by word or by character. */
@@ -71,14 +77,8 @@ export interface DiffViewActions {
   /** Progress line of the operation in flight ("" when idle), for the wait indicator. */
   progressText(): string;
   /**
-   * Show the file itself rather than a comparison of it. `commitish` is
-   * `"WORKTREE"` for the file on disk, or a commit for the version at that
-   * commit.
-   *
-   * The pane needs it because "no differences" is a perfectly ordinary answer —
-   * a file staged and then reverted, or a commit that only renamed something —
-   * and until now that answer was a dead end: the pane said there was nothing
-   * to compare and offered no way to look at what it had been comparing.
+   * WORKTREE opens the file on disk. Other revisions show the complete file at
+   * that commit.
    */
   openFileAt(path: string, commitish: string): void;
   /**
@@ -148,14 +148,8 @@ export function markInvisibles(root: HTMLElement, selector = ".d2h-code-line-ctn
 }
 
 /**
- * Width the sticky number gutter needs for the longest line number pair plus
- * the relocated +/- prefix, in `ch` (the font is monospace, so `ch` is exact).
- *
- * Wrapping switches the table to `table-layout: fixed`, which needs an explicit
- * width on the first column — and a guessed one is what put the prefix in the
- * wrong place: with three-digit line numbers the gutter's content was wider
- * than the guess and spilled PAST the cell border, so `+`/`-` appeared to sit
- * inside the code. Measuring the numbers keeps the prefix where it belongs.
+ * Account for both line numbers and the change marker when sizing the sticky
+ * gutter in ch units.
  */
 export function gutterWidthCh(root: ParentNode): number {
   let digits = 1;
@@ -173,14 +167,8 @@ export function gutterWidthCh(root: ParentNode): number {
 }
 
 /**
- * Apply the measured gutter width to the pane (used by the wrapped layout).
- *
- * The digit-count formula, deliberately: a scrollWidth-based measurement was
- * tried and reverted the same day — it read the CELL, whose width already
- * included the previous value, so every re-render could only grow it. The
- * real cause of the half-pane gutter was never the number here at all: fixed
- * table layout ignored the td width and split the columns 50/50, which the
- * <colgroup> in diffDom now prevents.
+ * Set the measured width on the pane. Wrapped rows also need explicit column
+ * widths in diffDom.
  */
 export function sizeGutter(box: HTMLElement): void {
   const host = box.closest<HTMLElement>(".ngb-diff-view") ?? box;
@@ -268,7 +256,7 @@ export class DiffView extends ItemView {
   private overrideKb: number | null = null;
   /** Line-picking mode: off by default, reset whenever the diff is reloaded. */
   private picking = false;
-  /** Picked lines, as "<hunkIndex>:<lineIndex>" — the coordinate buildHunkPatch takes. */
+  /** Picked lines, as "<hunkIndex>:<lineIndex>": the coordinate buildHunkPatch takes. */
   private picked = new Set<string>();
   /**
    * The same hunks parsed the other way, for restoring a block from a commit.
@@ -342,7 +330,7 @@ export class DiffView extends ItemView {
     if (res.diff.trim() === "") {
       box.createEl("p", { cls: "ngb-ok", text: "No differences." });
       // Which side to show: the working tree if this comparison ends there,
-      // otherwise the newer of the two commits — the version the reader came
+      // otherwise the newer of the two commits: the version the reader came
       // here to look at, not the one it was measured against.
       const st = this.state;
       if (st) {
@@ -357,7 +345,9 @@ export class DiffView extends ItemView {
     }
     this.restorableHunks = parseHunks(res.diff);
     const plans = hunkActionsFor(this.state?.from ?? "", this.state?.to ?? "");
+    this.drawnSideBySide = this.sideBySideNow();
     renderUnifiedDiff(box, res.diff, {
+      sideBySide: this.drawnSideBySide,
       unit: this.actions.inlineUnit(),
       hunkBar: (bar, hunk, i) => this.renderHunkBar(bar, hunk, i, plans),
       lineCheckbox: this.picking
@@ -378,6 +368,7 @@ export class DiffView extends ItemView {
     sizeGutter(box);
     this.renderBudgetNotice(box, res);
     this.applyDisplayPrefs();
+    this.recheckLayoutSoon();
   }
 
   /**
@@ -419,10 +410,8 @@ export class DiffView extends ItemView {
     // act that DOES make sense there is the one the file-history panel already
     // offers on the same blocks: put this block back the way it was.
     const st = this.state;
-    // `restoreHunk` needs the hunk's raw before/after text, which the rendered
-    // form does not carry — the same reason the file-history panel parses the
-    // diff a second time with `parseHunks`. Indexed by position, which is what
-    // both parsers agree on.
+    // Keep the raw hunk for restore because rendered text omits patch details.
+    // Match the two representations by hunk order.
     const restorable = this.restorableHunks[hunkIndex];
     if (plans.length === 0 && st && restorable && st.to !== "WORKTREE" && st.to !== "INDEX") {
       const b = bar.createEl("button", { cls: "ngb-hunk-btn" });
@@ -539,10 +528,39 @@ export class DiffView extends ItemView {
    * silently lost the glyphs whenever a later render, a re-attach or a
    * layout change replaced or re-measured that DOM.
    */
+  /** The layout the body was last drawn in; a resize across the limit redraws it. */
+  private drawnSideBySide = false;
+  private layoutRecheck: number | null = null;
+
+  /**
+   * A pane that is opening has no width yet when its diff arrives, so the
+   * first drawing is always one column, and Obsidian sends no resize for a
+   * tab that simply becomes visible. Look again once the pane is laid out.
+   */
+  private recheckLayoutSoon(): void {
+    if (!this.actions.sideBySide() || this.drawnSideBySide) return;
+    if (this.layoutRecheck !== null) window.clearTimeout(this.layoutRecheck);
+    this.layoutRecheck = window.setTimeout(() => {
+      this.layoutRecheck = null;
+      this.applyDisplayPrefs();
+    }, 150);
+  }
+
+  private sideBySideNow(): boolean {
+    return sideBySideFits(this.actions.sideBySide(), this.contentEl.clientWidth);
+  }
+
   private applyDisplayPrefs(): void {
     this.contentEl.toggleClass("ngb-diff-wrap", this.actions.wrapLines());
     const box = this.contentEl.querySelector<HTMLElement>(".ngb-diff-pane-body");
     if (!box) return;
+    // The pane was dragged across the width where two columns stop or start
+    // fitting. Only when a diff is on screen: an empty or failed pane has no
+    // layout to change.
+    if (box.querySelector(".d2h-diff-table") !== null && this.sideBySideNow() !== this.drawnSideBySide) {
+      this.renderBody(box, this.lastResult);
+      return;
+    }
     const wanted = this.actions.showInvisibles();
     const present = box.querySelector(".ngb-ws-glyph") !== null;
     if (wanted && !present) markInvisibles(box);

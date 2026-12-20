@@ -243,6 +243,31 @@ describe("predictions from vault events", () => {
     expect(t.folders.has("Scratch")).toBe(false);
   });
 
+  it("a folder's dot rests on a guess only when nothing confirmed lies below it", () => {
+    // A deletion Obsidian reported draws the same grey dot as a confirmed
+    // one: decided by the user, so it is not counted among the guesses.
+    const p: Predictions = new Map();
+    predictFromEvent(p, confirmed({}), { kind: "delete", path: "Notes/tracked.md" }, 1);
+    const t = computeExplorerSigns(status({}), ROOTS_COINCIDE, p);
+    expect(t.folders.get("Notes")).toBe("deleted");
+    expect(t.predictedFolders.has("Notes")).toBe(false);
+    // A confirmed edit beside a guessed one: the folder keeps the fact.
+    const one = { unstaged: [{ path: "Fact/One.md", index: ".", worktree: "M" }] };
+    const r: Predictions = new Map();
+    predictFromEvent(r, confirmed(one), { kind: "modify", path: "Fact/Two.md" }, 1);
+    const u = computeExplorerSigns(status(one), ROOTS_COINCIDE, r);
+    expect(u.files.get("Fact/One.md")).toBe("modified");
+    expect(u.predicted.get("Fact/Two.md")).toBe("modified");
+    expect(u.folders.get("Fact")).toBe("modified");
+    expect(u.predictedFolders.has("Fact")).toBe(false);
+    // A confirmed edit beside a guessed deletion: mixed, and still a fact.
+    const s: Predictions = new Map();
+    predictFromEvent(s, confirmed(one), { kind: "delete", path: "Fact/Two.md" }, 1);
+    const v = computeExplorerSigns(status(one), ROOTS_COINCIDE, s);
+    expect(v.folders.get("Fact")).toBe("mixed");
+    expect(v.predictedFolders.has("Fact")).toBe(false);
+  });
+
   it("a rename is a deletion of the old name and a new file under the new one", () => {
     const p: Predictions = new Map();
     predictFromEvent(p, confirmed({}), { kind: "rename", path: "B/new.md", oldPath: "A/old.md" }, 1);

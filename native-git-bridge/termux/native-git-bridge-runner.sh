@@ -27,18 +27,12 @@ PROFILES_DIR="$NGB_CONFIG_DIR/profiles"
 LOCK_DIR="$NGB_CONFIG_DIR/.runner.lock"
 NGB_LOG_MAX_BYTES="${NGB_LOG_MAX_BYTES:-262144}"
 # Forced `--progress` writes one carriage-return chunk per percent, so the
-# progress stream of a large fetch grows fast. It is a live view, not a record —
+# progress stream of a large fetch grows fast. It is a live view, not a record:
 # the newest half is all anyone reads.
 NGB_PROG_MAX_BYTES="${NGB_PROG_MAX_BYTES:-65536}"
 
-# Invocation mode (v15). `runner.sh interactive` is pasted into a Termux
-# terminal BY THE USER — the plugin copies the command to the clipboard — when
-# an operation needs credentials git can only ask for at a terminal: a clone
-# of a private https remote in a vault that has no per-repository credential
-# file yet. The run itself is unchanged (same queue, same results, same lock);
-# the difference is that git may prompt, and what the user types is saved per
-# repository by the credential helper the clone configures
-# (see persist_clone_credentials).
+# Interactive runs use the same queue and lock. Git may prompt in Termux and
+# save credentials for this repository.
 NGB_INTERACTIVE=0
 [ "${1:-}" = "interactive" ] && NGB_INTERACTIVE=1
 
@@ -56,7 +50,7 @@ else
 fi
 
 # Interactive-terminal colors (v17): a finished request paints its verdict
-# green or red. Only when stderr — where the narration goes — is a real
+# green or red. Only when stderr, where the narration goes, is a real
 # terminal: the progress files and any piped run stay plain text.
 if [ "$NGB_INTERACTIVE" = 1 ] && [ -t 2 ] && [ -z "${NO_COLOR:-}" ]; then
   NGB_CI_GREEN="$(printf '\033[32m')"
@@ -111,14 +105,8 @@ log_every_profile() {
   LOG_FILE="$saved"
 }
 
-# Any userinfo in a URL, not only `user:password`. A personal access token is
-# normally carried as the USERNAME with no password at all
-# (https://ghp_…@github.com/…), and the pattern that required a colon walked
-# straight past it — the plugin's redact() had the same hole and fixed it the
-# same way. `git@` is the one exception kept: the universal SSH user is not a
-# secret, and blanking it makes every ssh remote in a log identical. The bare
-# token prefixes cover a token printed OUTSIDE a URL (an Authorization header
-# echoed by a failing helper); they are the ones the hosts actually issue.
+# An HTTPS token can occupy the username alone. Redact all userinfo and known
+# token formats in helper errors.
 redact_url() {
   sed -E \
     -e 's#([A-Za-z][A-Za-z0-9+.-]*://)git@#\1@NGB_KEEP_GIT@#g' \
@@ -130,11 +118,8 @@ redact_url() {
 
 # ---- validation helpers ------------------------------------------------------
 
-# The validators below are bash pattern tests, not `grep` pipelines: every
-# request and every profile read runs several of them, and on the phone each
-# pipeline was a process spawn — a status round trip spent about a fifth of
-# its processes here. `LC_ALL=C` is set locally where a byte-wise answer is
-# the point (a control byte inside a multi-byte sequence must still be seen).
+# Bash patterns avoid a process per field. Match bytes in the C locale so
+# malformed input cannot hide control bytes.
 valid_id() { [[ "$1" =~ ^r-[0-9A-Za-z.TZ:-]{1,64}$ ]]; }
 
 # True when $1 holds a control character, judged byte by byte.
@@ -151,19 +136,9 @@ valid_profile_id() { [[ "$1" =~ ^p-[0-9a-f]{8,32}$ ]]; }
 # (KEY="value" lines) parsable and unambiguous.
 valid_token() { [[ "$1" =~ ^[A-Za-z0-9._-]{8,128}$ ]]; }
 
-# A remote URL is user input, so it is validated on both sides and never
-# interpolated into a shell string (git is called with argv arrays).
-#
-# Refused on purpose:
-#   - anything starting with "-", which git would read as an option;
-#   - credentials in the URL: `user:pass` in every scheme, and for https ANY
-#     userinfo at all — a personal access token is routinely pasted as the
-#     USERNAME with no password (`https://ghp_…@github.com/…`), and the
-#     colon-requiring pattern walked straight past it, so a token landed in
-#     .git/config through the clone prompt on a real device. Credentials are
-#     entered once in Termux and saved there; `ssh://git@host` keeps its
-#     userinfo (the universal ssh user is not a secret; ssh uses a key).
-#   - plain http, control characters, whitespace, anything non-ASCII.
+# Pass validated URLs as separate arguments. Reject option prefixes, HTTP,
+# whitespace, controls and non-ASCII bytes. Forbid passwords everywhere and all
+# HTTPS userinfo. SSH may include a username.
 NGB_MAX_URL_LEN="${NGB_MAX_URL_LEN:-512}"
 valid_remote_url() {
   local u="$1"
@@ -208,13 +183,8 @@ valid_abs_path() {
   return 0
 }
 
-# The one thing a claim may say about WHERE the repository is (ADR-003): a
-# relative offset below the vault, `project` or `Work/project`. Relative by
-# construction — no leading slash, no `..`, no empty or `.` segment — so it
-# cannot name a directory the user did not open as a vault; the caller still
-# resolves it and checks the result stays under the vault, because a segment
-# can be a symlink. Stricter than valid_rel_path on purpose: it becomes a
-# profile's repository directory, where a quote would break the file.
+# Claims can name only a relative path below the vault. Reject characters that
+# could break the profile format.
 valid_repo_offset() {
   local o="$1"
   [ -n "$o" ] || return 1
@@ -234,7 +204,7 @@ valid_rel_path() {
   [ -n "$p" ] || return 1
   case "$p" in
     # A leading ':' is git pathspec magic (":/", ":(exclude)…", ":!…"). It
-    # would change what a path argument MEANS to git — ":/" as a stage-file
+    # would change what a path argument MEANS to git: ":/" as a stage-file
     # path would stage the whole repo, bypassing the protected-path excludes.
     /*|*\\*|~*|:*) return 1 ;;
     ..|../*|*/..|*/../*) return 1 ;;
@@ -271,12 +241,7 @@ json_tmpdir() {
 
 json_cleanup() { [ -n "$JSON_TMPDIR" ] && rm -rf "$JSON_TMPDIR"; JSON_TMPDIR=""; }
 
-# Byte length of $1 into BYTE_LEN, without a process. `${#s}` counts
-# CHARACTERS under a UTF-8 locale and bytes under C; bash re-reads the locale
-# when LC_ALL is assigned, and `local` puts it back on return. This replaced a
-# `wc -c` per field: a status result has over twenty fields, and on the phone
-# every one of those was a process — the spawns are where a status round trip
-# spends its seconds, not git's own work.
+# Count bytes in the C locale without spawning a process for each field.
 BYTE_LEN=0
 byte_len() {
   local LC_ALL=C
@@ -443,11 +408,8 @@ profile_file_for_repo() { # $1 absolute repo dir -> prints conf path, empty if n
   return 1
 }
 
-# The same lookup by VAULT rather than by repository. Needed because the two
-# stopped being the same directory (ADR-003): a claim asks on behalf of a
-# VAULT, and asking "is there already a profile whose repository is this
-# directory" answers no for a vault whose repository is elsewhere — which
-# would pair the same vault twice, each half answering the other's queue.
+# Check vault identity separately. Two profiles for the same vault would consume
+# each other's requests.
 profile_file_for_vault() { # $1 absolute vault dir -> prints conf path, empty if none
   local f real target
   target="$(canon_dir "$1")"
@@ -472,9 +434,10 @@ pin_git_to_repo() {
   local parent="${NGB_REPO_DIR%/*}"
   export GIT_CEILING_DIRECTORIES="${parent:-/}"
   export GIT_DISCOVERY_ACROSS_FILESYSTEM=0
-  # Limit safe.directory to the paired path for this run, including repositories
-  # created after pairing (Git 2.31+).
-  export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="$NGB_REPO_DIR"
+  # Scope safe.directory to this run. Git 2.31+ accepts the paired path. Git
+  # 2.46+ also recognizes the trailing /* for submodule work trees.
+  export GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="$NGB_REPO_DIR" \
+    GIT_CONFIG_KEY_1=safe.directory GIT_CONFIG_VALUE_1="$NGB_REPO_DIR/*"
 }
 
 # A profile is in one of three states:
@@ -487,10 +450,15 @@ pin_git_to_repo() {
 # same protocol as everything else.
 PROFILE_STATE="unusable"
 PROFILE_UNHEALTHY_REASON=""
+# The code an unusable profile answers with: REPO_MISSING for every reason
+# about the repository, GIT_UNUSABLE when git itself does not start, which
+# says nothing about the repository at all.
+PROFILE_UNHEALTHY_CODE="REPO_MISSING"
 CANON_REPO=""; CANON_REPO_FOR=""
 repo_is_usable() {
   PROFILE_STATE="unusable"
   PROFILE_UNHEALTHY_REASON=""
+  PROFILE_UNHEALTHY_CODE="REPO_MISSING"
   if [ ! -d "$NGB_REPO_DIR" ]; then
     PROFILE_UNHEALTHY_REASON="The repository directory no longer exists ($NGB_REPO_DIR)."
     return 1
@@ -518,11 +486,14 @@ repo_is_usable() {
   fi
   if [ -z "$top" ] || { [ "$top" != "$CANON_REPO" ] && \
        [ "$(realpath "$top" 2>/dev/null || printf '%s' "$top")" != "$CANON_REPO" ]; }; then
-    # No repository of its own. Either it never had one (bootstrap) or it lost
-    # it while sitting inside another repository — and the ceiling above makes
-    # both look the same, which is what keeps a nested pair apart: git here can
-    # never resolve to the repository above.
+    # Never let a missing repository fall back to an enclosing work tree.
     case "$err" in
+      # A broken Git installation can look like an empty folder. Check that Git
+      # starts before offering init or clone.
+      *"CANNOT LINK EXECUTABLE"*|*"cannot locate symbol"*)
+        PROFILE_UNHEALTHY_CODE="GIT_UNUSABLE"
+        PROFILE_UNHEALTHY_REASON="git does not start in Termux: a library it needs is missing, because Termux upgraded git without the packages it depends on. The repository and the notes are not affected. Run the install command from this plugin's settings again (it upgrades the Termux packages), or run 'pkg upgrade' in Termux."
+        return 1 ;;
       *"dubious ownership"*)
         PROFILE_UNHEALTHY_REASON="Git refuses the repository (dubious ownership). In Termux run: git config --global --add safe.directory \"$NGB_REPO_DIR\""
         return 1 ;;
@@ -551,17 +522,15 @@ activate_profile() { # $1 conf file -> 0 usable, 1 skip (PROFILE_UNHEALTHY_REASO
   NGB_VAULT_DIR=""
   REQ_DIR=""; PROC_DIR=""; RES_DIR=""; CAN_DIR=""; DONE_DIR=""; PROG_DIR=""
   LOG_FILE="$NGB_CONFIG_DIR/runner.log"
+  PROFILE_UNHEALTHY_CODE="REPO_MISSING"
   read_profile_file "$1" || { PROFILE_UNHEALTHY_REASON="Unusable profile file."; return 1; }
   PROFILE_FILE="$1"
   PROFILE_ID="$P_ID"
   NGB_REPO_DIR="$P_REPO"
   NGB_TOKEN="$P_TOKEN"
   NGB_RUNTIME_DIR="$P_RUNTIME"
-  # The vault root, derived rather than stored: the runtime directory is always
-  # inside the vault by construction, so the profile format needs
-  # no new key for ADR-003 — the two directories it already holds determine
-  # both roots between them. Empty when the runtime path is not of the
-  # expected shape, and every reader treats empty as "the roots coincide".
+  # Derive the vault from its runtime path. An empty result means the two roots
+  # coincide.
   NGB_VAULT_DIR="$(vault_dir_of_runtime_dir "$NGB_RUNTIME_DIR")"
   # Lazily: the first status of this activation computes it (two realpath
   # processes); an activation that only cleans up never pays for it.
@@ -597,35 +566,7 @@ write_profile_marker() {
   printf '%s\n' "$want" > "$f.tmp" 2>/dev/null && mv "$f.tmp" "$f" 2>/dev/null || true
 }
 
-# ---- nested vaults -------------------------------------------------------------
-# A vault opened inside another vault's repository (Main/ and
-# Main/Projects/ABCproject/) is TWO repositories. Without help the outer one
-# reports the inner working tree as an untracked directory and would happily
-# record it as a gitlink.
-#
-# The inner repository is excluded from the outer one through the outer repo's
-# .git/info/exclude, matching how the runtime directory is handled: device-local
-# (this device has both vaults, other devices may not), never synced, and it
-# never touches a tracked file. .gitignore was rejected because it is synced and
-# would hide the folder for every collaborator; a submodule was rejected because
-# it rewrites the outer repository's history and the project supports none.
-#
-# Two shapes of nesting, told apart by what the OUTER repository already
-# tracks under the inner one (ADR-003, nested repositories):
-#
-# - The outer tracks nothing there: the inner vault is separate content, and
-#   the whole inner directory is excluded, as before — without that, the
-#   outer's `git add -A` records the inner working tree as a gitlink.
-# - The outer already tracks files there: a project folder of a large vault
-#   that grew a repository of its own. The outer keeps tracking that content
-#   (git treats a directory with tracked files as a plain directory, nested
-#   .git or not — verified: new files under it are added as files, never as a
-#   gitlink), so excluding the whole folder would silently stop the outer
-#   from syncing the user's notes. What the outer must never record is the
-#   inner's machinery: its `.git` (git skips that by itself; the line states
-#   the intent) and the inner VAULT's configuration directory, where this
-#   plugin's runtime queue lives — without that line the outer commits the
-#   inner vault's request files.
+# Exclude a nested vault's runtime files from the outer repository too.
 ensure_nested_exclusion() { # $1 outer repo dir, $2 inner repo dir, $3 inner vault's config dir (optional)
   local rel xf line lines="" tracked
   rel="${2#"$1"/}"
@@ -773,11 +714,8 @@ relocate_profiles() { # $1..$n = marker files
     old_vault="$(vault_dir_of_runtime_dir "${P_RUNTIME:-}")"
     [ -n "$old_vault" ] || old_vault="$P_REPO"
     [ "$(canon_dir "$vault")" = "$(canon_dir "$old_vault")" ] && continue
-    # The offset the profile was set up with, preserved across the move: a
-    # vault that moved says nothing about where an ANCESTOR repository went,
-    # so a profile whose repository was OUTSIDE its vault is never relocated
-    # automatically — it is re-created by the installer, which is the only
-    # route that can reach an ancestor at all.
+    # Keep the original offset on a move. Only the installer can pair a
+    # repository above the vault.
     new_repo="$vault"
     case "$(canon_dir "$P_REPO")" in
       "$(canon_dir "$old_vault")") : ;;
@@ -865,12 +803,8 @@ adopt_claims() { # $1..$n = marker files
         continue
       fi
     fi
-    # Normally a claim is only honoured for a directory that is already a git
-    # work tree. A vault that asks to be BOOTSTRAPPED has none yet by
-    # definition, so it may pair without one — the claim file's own location
-    # proves it is an Obsidian vault (it lies in this plugin's runtime folder),
-    # and until a repository exists the profile can answer nothing but the two
-    # actions that create one.
+    # A bootstrap profile accepts only creation and clone requests until the
+    # work tree exists.
     if ! dir_is_own_worktree "$repo"; then
       if [ "$(jq -r '.bootstrap // false' "$cf" 2>/dev/null || echo false)" != "true" ]; then
         log "CLAIM $repo is not a git repository of its own; not pairing it"
@@ -906,6 +840,16 @@ adopt_claims() { # $1..$n = marker files
   done
 }
 
+# Local commands in partial clones can trigger a fetch. Explain network failures
+# while keeping the GIT_FAILED code.
+explain_promisor_failure() { # $1 error json -> error json
+  local e="$1" msg
+  [ -n "$e" ] && [ "$e" != "null" ] || { printf '%s' "$e"; return 0; }
+  printf '%s' "$e" | jq -e '(.stderr // "") | test("from promisor remote")' >/dev/null 2>&1 || { printf '%s' "$e"; return 0; }
+  msg="This needs the network: this copy of the repository downloads part of its history only when it is needed, and the remote cannot be reached now. Nothing was changed. Try again when the device is online."
+  printf '%s' "$e" | jq -c --arg m "$msg" '.message = ($m + " (" + (.message // "") + ")")' 2>/dev/null || printf '%s' "$e"
+}
+
 err_json() {
   # $1 code, $2 message, $3 stdout, $4 stderr  (payloads may be large)
   obj_from_fields code "$1" message "$2" stdout "${3:-}" stderr "${4:-}"
@@ -914,23 +858,7 @@ err_json() {
 # ---- git capture -------------------------------------------------------------
 
 GIT_OUT=""; GIT_ERR=""; GIT_EC=0
-# ---- the progress stream -----------------------------------------------------
-#
-# A long operation used to be completely silent. `run_git` sent stdout and
-# stderr to `mktemp` files and read them AFTER git exited, and those names are
-# known only inside this script — so while a 15-minute object repair ran, the
-# plugin had nothing to show but its own count of elapsed seconds. Whether git
-# was three percent in or wedged looked identical.
-#
-# stderr now goes to one append-only file per request, which the plugin tails
-# from the same 400 ms poll that watches for the result. git is the only writer
-# and it appends, so there is no race and no second copy to keep in step: what
-# GIT_ERR needs is the slice this command added, taken by byte offset.
-#
-# It stays a courtesy, in both directions. An older runner writes no file and
-# the plugin simply shows what it always showed; a newer runner writing for an
-# older plugin leaves files nobody reads, and the 24 h sweep takes them. That is
-# why this needs no protocol version.
+# Older plugins ignore progress files. The 24-hour sweep removes unread streams.
 NGB_PROG_FILE=""
 
 progress_begin() { # $1 = request id
@@ -948,11 +876,8 @@ progress_begin() { # $1 = request id
 progress_note() {
   [ -n "$NGB_PROG_FILE" ] || return 0
   printf '%s\n' "$*" >> "$NGB_PROG_FILE" 2>/dev/null || true
-  # A person at an interactive terminal gets the same narration the panel
-  # gets; without it the step announcements exist only in a file they are
-  # not looking at. The terminal copy (never the file) paints a finished
-  # request's verdict — the ok=true/ok=false TOKEN only, green or red: a
-  # full line of colour obscures the message.
+  # Mirror panel progress in interactive mode. Use color sparingly so the
+  # message stays legible.
   if [ "$NGB_INTERACTIVE" = 1 ]; then
     local msg="$*"
     case "$msg" in
@@ -994,37 +919,10 @@ progress_redact() {
 }
 
 run_git() {
-  # Runs git with argv array; captures stdout/stderr; never through a shell string.
-  #
-  # `-c core.quotePath=false` on every call, and it is load-bearing rather than
-  # cosmetic. By default git QUOTES any path with a byte outside ASCII and
-  # escapes it in octal, so a note called `Native Git Bridge — spec.md` comes
-  # back as `"Native Git Bridge \342\200\224 spec.md"` — quotes included.
-  #
-  # The plugin reads those lists and sends the paths BACK as arguments (the
-  # sparse repair does exactly that), where nothing matches the real file. The
-  # repair then took its own idempotent branch — "already gone from the index,
-  # nothing to report" — and answered ok=true having done nothing at all, so the
-  # user pressed sync, repaired, pressed sync, repaired, with a vault full of
-  # em dashes.
-  #
-  # Every path this runner prints is now the real bytes. The `-z` output used in
-  # a few places was already immune; this makes the rest agree with it.
-  #
-  # `-c core.pager=cat` guards the INTERACTIVE runs (v15+): git pages only on a
-  # tty, so an ordinary run was always immune, but a real device carries
-  # core.pager pointing at a program that does not exist, and an interactive
-  # queue run has the tty that would engage it. `cat` rather than unsetting:
-  # a command-line -c overrides every scope, deterministically.
-  #
-  # Process count matters here more than anywhere else: this runs for every
-  # git call, and a status round trip on the phone spends its seconds in
-  # process spawns rather than in git. So the capture files live in the
-  # per-request temp directory under this shell's own pid (a process
-  # substitution has a pid of its own, so two runs can never share a file),
-  # stdout is read with `$(<…)` rather than `cat`, and the stderr redaction and
-  # the progress file's in-place redaction run only when git actually wrote
-  # something to stderr — for a status that is nothing.
+  # Pass arguments directly. With core.quotePath=false, non-ASCII paths can go
+  # back to Git unchanged. Force cat as the pager on interactive terminals.
+  # Use per-process capture files and avoid spawning helpers when stderr is
+  # empty.
   local out_f err_f before after
   # In THIS shell, not in a $(…): the directory is created on first use and
   # the variable has to survive into the caller, or every call would mint one.
@@ -1111,13 +1009,8 @@ action_ping() {
   DATA=$(obj_from_fields pong "pong" runnerVersion "$RUNNER_VERSION" profileId "$PROFILE_ID")
 }
 
-# Files hidden inside fully untracked directories: git status collapses such a
-# directory to a single "dir/" entry, so the plugin could not show (or act on)
-# the notes inside a freshly created folder. Enumerate them here, in the same
-# result — a second Termux round trip per folder would be far too expensive.
-# Everything runs -z (NUL-separated, never quoted, immune to core.quotePath),
-# then joins with newlines: vault file names cannot contain newlines (both the
-# plugin's path validation and this runner reject control characters).
+# Expand collapsed untracked directories so individual files can be staged.
+# Reject control characters as the plugin does.
 collect_untracked_children() {
   UNTRACKED_CHILDREN=""
   local dirs=() d
@@ -1128,18 +1021,29 @@ collect_untracked_children() {
   UNTRACKED_CHILDREN="$(git ls-files --others --exclude-standard -z -- "${dirs[@]}" 2>/dev/null | tr '\0' '\n')"
 }
 
-# Every field below rides on every status AND on every mutating action's
-# result, so this runs on every round trip. It is written for the number of
-# processes it starts, not for the number of lines it takes: on the phone a
-# status cost 10–15 s where a diff-file cost 3–5 s over the same transport,
-# and the difference was about twenty extra spawns here — `git rev-parse`
-# once per path, `git config --get` once per key, an `awk` per scope field, a
-# `wc` per JSON field. The same commands run in milliseconds on a laptop,
-# which is why it was never noticed there. Every collapse below keeps the
-# reported fields byte-for-byte; the e2e suite counts the git processes a
-# status takes and fails if the number creeps back up.
+# Avoid subprocesses on the status path. Timing is optional on Bash versions
+# before 5.
+NOW_MS=""
+now_ms() {
+  local t="${EPOCHREALTIME:-}"
+  if [ -z "$t" ]; then NOW_MS=""; return 0; fi
+  t="${t/[.,]/}"
+  NOW_MS="${t:0:${#t}-3}"
+}
+
+# Log one timing summary per status for device diagnostics.
+log_status_timing() {
+  # $1..$6: the marks, in order. Any empty mark means this bash cannot time.
+  local m
+  for m in "$@"; do [ -n "$m" ] || return 0; done
+  log "TIMING status=$(( $2 - $1 ))ms paths-config-sparse=$(( $3 - $2 ))ms ls-files-v=$(( $4 - $3 ))ms log-remote-scopes=$(( $5 - $4 ))ms untracked=$(( $6 - $5 ))ms total=$(( $6 - $1 ))ms"
+}
+
 collect_status_fields() {
+  local tm0 tm1 tm2 tm3 tm4 tm5
+  now_ms; tm0="$NOW_MS"
   run_git status --porcelain=v2 --branch || true; local branch_info="$GIT_OUT"
+  now_ms; tm1="$NOW_MS"
   local sparse_enabled="" sparse_cone="" sparse_list skip_count last_commit remote_url
   # Six paths inside .git, one process: `--git-path` may be repeated and
   # prints one line per path, in order. Answering them one at a time was six.
@@ -1185,11 +1089,13 @@ collect_status_fields() {
     esac
   done < <(git config --get-regexp '^(core\.sparsecheckout|core\.sparsecheckoutcone|remote\.origin\.partialclonefilter)$' 2>/dev/null || true)
   sparse_list="$(git sparse-checkout list 2>/dev/null || true)"
+  now_ms; tm2="$NOW_MS"
   # Only the COUNT is needed by the plugin; the full list can be megabytes.
   # Not skipped when sparse is off: a real device has run with sparse OFF and
   # thousands of skip-worktree bits still set, and the panel's "Hidden files"
   # row is how that state is seen at all.
   skip_count="$(git ls-files -v 2>/dev/null | grep -c '^S ' || true)"
+  now_ms; tm3="$NOW_MS"
   last_commit="$(git log -1 --format='%H%x09%cI%x09%s' 2>/dev/null || true)"
   # `remote get-url`, not the `remote.origin.url` key: get-url applies
   # insteadOf rewrites, and that is the URL git actually talks to.
@@ -1197,11 +1103,8 @@ collect_status_fields() {
   # Repository footprint (v14): the settings UI shows the repository's ACTUAL
   # state, so both facts ride along with every status.
   [ -n "$gp_shallow" ] && [ -f "$gp_shallow" ] && is_shallow=true
-  # Which scopes hold an identity and a credential helper — presence and scope
-  # ONLY, never a value.
-  # One process answers every scope. `--show-scope` needs git 2.26+; on an
-  # older git the probe below asks scope by scope instead, and if even that
-  # yields nothing the fields are empty, which the plugin reads as unknown.
+  # Read scopes and key names only. Helper values can contain credentials. Empty
+  # fields mean unknown.
   local scoped_keys="" sc key
   scoped_keys="$(git config --list --show-scope --name-only 2>/dev/null |
     grep -E '(user\.(name|email)|credential\.helper)$' || true)"
@@ -1215,10 +1118,8 @@ collect_status_fields() {
       done
     done
   fi
-  # Split the scope list in bash rather than with an awk per field. The same
-  # pass answers whether a GLOBAL credential helper exists, which used to be
-  # its own `git config --global --get` — and that one READ the value, where
-  # this only sees the key.
+  # Parse all scopes in Bash to avoid one process per field and keep helper
+  # values out of the result.
   local user_name_scopes="" user_email_scopes="" cred_helper_scopes="" global_helper=false
   while IFS=$'\t' read -r sc key; do
     case "$key" in
@@ -1232,19 +1133,15 @@ collect_status_fields() {
   user_name_scopes="${user_name_scopes%$'\n'}"
   user_email_scopes="${user_email_scopes%$'\n'}"
   cred_helper_scopes="${cred_helper_scopes%$'\n'}"
-  # Whether TERMUX-SIDE credentials exist that a re-clone could authenticate
-  # with: the profile's own credential file with something in it, or a global
-  # helper in Termux's own gitconfig (inherited by any future clone). The
-  # vault repository's LOCAL helper deliberately does not count — it lives in
-  # the vault's .git/config, dies with the old .git on a re-clone, and
-  # credentials are never reused from inside the vault. The plugin
-  # uses this to decide whether a re-clone can authenticate non-interactively
-  # or must be handed to a Termux terminal (v15 interactive mode). Only the
-  # FACT travels, never a helper's value: a helper line can embed a secret.
+  # Report only whether Termux can authenticate a fresh clone. Never send helper
+  # values.
   local creds_configured=false
   [ -s "$NGB_CONFIG_DIR/creds/$PROFILE_ID" ] && creds_configured=true
   [ "$global_helper" = true ] && creds_configured=true
+  now_ms; tm4="$NOW_MS"
   collect_untracked_children
+  now_ms; tm5="$NOW_MS"
+  log_status_timing "$tm0" "$tm1" "$tm2" "$tm3" "$tm4" "$tm5"
   # The two roots (v18). At most one is non-empty; both empty is "they
   # coincide", which is what every plugin below this version assumes and what
   # every installation before ADR-003 actually is. Computed once per profile
@@ -1254,8 +1151,15 @@ collect_status_fields() {
   # Return the small .gitignore file with status to avoid a second round trip.
   local exclude_list=""
   [ -r "$gp_exclude" ] && exclude_list="$(<"$gp_exclude")"
+  # The first character of each submodule status line encodes its state. Skip
+  # Git entirely when there are no submodules.
+  local submodule_status=""
+  if [ -f "$NGB_REPO_DIR/.gitmodules" ]; then
+    submodule_status="$(git -c core.quotePath=false submodule status 2>/dev/null || true)"
+  fi
   DATA=$(obj_from_fields \
     branchInfo "$branch_info" \
+    submoduleStatus "$submodule_status" \
     vaultInRepo "$vault_in_repo" \
     repoInVault "$repo_in_vault" \
     gitignoreList "$(cat "$NGB_REPO_DIR/.gitignore" 2>/dev/null || true)" \
@@ -1365,15 +1269,16 @@ NGB_NET_TIMEOUT="${NGB_NET_TIMEOUT:-120}"
 # instead of executed (covers a manual recovery run of the runner).
 NGB_EXPIRY_GRACE="${NGB_EXPIRY_GRACE:-600}"
 
+# Seconds between two looks at the progress stream by the watcher below.
+NGB_WATCH_TICK="${NGB_WATCH_TICK:-5}"
+
 run_git_net() {
-  # Network git commands wrapped in a hard timeout so a dead link cannot hang the runner.
-  local out_f err_f before
+  # With a progress file, time out an idle connection. Older plugins use the
+  # fixed timeout.
+  local out_f err_f before stopped=""
   out_f="$(mktemp)"
-  # git shows a progress meter only when stderr is a terminal, and here it never
-  # is — so the one operation the user most wants to watch is the one that says
-  # nothing unless asked. `--progress` is inserted after the subcommand rather
-  # than appended, because a trailing option after a positional is not accepted
-  # everywhere, and only for the four that take it (`ls-remote` does not).
+  # Git suppresses progress on redirected stderr. Force it only on commands that
+  # accept --progress.
   if [ -n "$NGB_PROG_FILE" ]; then
     # The subcommand is not always $1: `-C <dir>` and `-c <key=value>` come
     # before it, and a call that carries them would silently lose its meter.
@@ -1394,19 +1299,53 @@ run_git_net() {
   fi
   if [ -n "$NGB_PROG_FILE" ]; then
     before="$(progress_bytes)"
-    # An interactive run has a person at the terminal, and a clone that is
-    # silent there looks stuck. Mirror what git appends to the progress stream back onto
-    # stderr as it happens — carriage returns included, so the meter renders
-    # exactly as a hand-typed clone would. The file stays the single writer's
-    # output and the single source the plugin reads; the mirror is only a
-    # reader, given one settle second and killed once git returns.
+    # Mirror progress to the terminal until Git exits. Give the reader one
+    # second to catch up.
     local mirror_pid=""
     if [ "$NGB_INTERACTIVE" = 1 ]; then
       tail -c +$((before + 1)) -f "$NGB_PROG_FILE" >&2 2>/dev/null &
       mirror_pid=$!
     fi
-    timeout -k 5 "$NGB_NET_TIMEOUT" git -c core.pager=cat "$@" > "$out_f" 2>> "$NGB_PROG_FILE"
+    local cap="${NGB_CLONE_TIMEOUT:-3600}" stop_f="$out_f.stop" git_pid watch_pid
+    [ "$NGB_NET_TIMEOUT" -gt "$cap" ] && cap="$NGB_NET_TIMEOUT"
+    # Signal timeout so TERM reaches the entire Git process group. Force packs
+    # for small transfers so progress remains visible.
+    local -a meter=(-c fetch.unpackLimit=1)
+    case " $* " in *" --refetch "*) meter=() ;; esac
+    timeout -k 5 "$cap" git -c core.pager=cat ${meter[@]+"${meter[@]}"} "$@" > "$out_f" 2>> "$NGB_PROG_FILE" &
+    git_pid=$!
+    # The watcher holds none of the runner's descriptors: whoever reads the
+    # runner's output must not wait for a `sleep` that outlives the runner.
+    (
+      idle=0
+      last="$(progress_bytes)"
+      while sleep "$NGB_WATCH_TICK"; do
+        kill -0 "$git_pid" 2>/dev/null || exit 0
+        now="$(progress_bytes)"
+        if [ "$now" != "$last" ]; then
+          last="$now"; idle=0
+        else
+          idle=$((idle + NGB_WATCH_TICK))
+        fi
+        if [ "$idle" -ge "$NGB_NET_TIMEOUT" ]; then
+          echo idle > "$stop_f"
+          kill -TERM "$git_pid" 2>/dev/null
+          exit 0
+        fi
+      done
+    ) < /dev/null > /dev/null 2>&1 &
+    watch_pid=$!
+    wait "$git_pid"
     GIT_EC=$?
+    kill "$watch_pid" 2>/dev/null
+    wait "$watch_pid" 2>/dev/null || true
+    if [ -s "$stop_f" ]; then
+      GIT_EC=124
+      stopped="(stopped: nothing arrived from the remote for ${NGB_NET_TIMEOUT}s)"
+    elif [ $GIT_EC -eq 124 ]; then
+      stopped="(timed out after ${cap}s)"
+    fi
+    rm -f "$stop_f"
     if [ -n "$mirror_pid" ]; then
       sleep 1
       kill "$mirror_pid" 2>/dev/null
@@ -1426,7 +1365,7 @@ run_git_net() {
   GIT_OUT="$(cat "$out_f")"
   rm -f "$out_f"
   [ $GIT_EC -eq 124 ] && GIT_ERR="$GIT_ERR
-(timed out after ${NGB_NET_TIMEOUT}s)"
+${stopped:-(timed out after ${NGB_NET_TIMEOUT}s)}"
   # 137 = SIGKILL, and git never kills itself: this is Android reclaiming
   # memory or stopping a background app's processes (the "phantom process"
   # limit of Android 12+; ChromeOS runs Android in a VM where memory is
@@ -1489,6 +1428,48 @@ safety_gate() {
   return 0
 }
 
+# Missing or zero byte limits disable the check. Return LARGE_COMMIT with
+# details so the plugin can retry with allowLarge after confirmation.
+large_gate() { # $1 = request file
+  local req_file="$1" file_limit total_limit
+  [ "$(jq -r '.args.allowLarge // false' "$req_file")" = "true" ] && return 0
+  file_limit=$(jq -r '.args.largeFileBytes // 0' "$req_file")
+  total_limit=$(jq -r '.args.largeTotalBytes // 0' "$req_file")
+  case "$file_limit" in '' | *[!0-9]*) file_limit=0 ;; esac
+  case "$total_limit" in '' | *[!0-9]*) total_limit=0 ;; esac
+  [ "$file_limit" -eq 0 ] && [ "$total_limit" -eq 0 ] && return 0
+  # A merge being concluded stages the other side's files: the remote has
+  # them already, so their size says nothing about the push.
+  merge_in_progress && return 0
+  [ -n "$JSON_TMPDIR" ] || json_tmpdir >/dev/null
+  local list="$JSON_TMPDIR/staged-raw.z"
+  git diff --cached --raw -z --no-renames --no-abbrev --diff-filter=AM > "$list" 2>/dev/null || return 0
+  local -a shas=() paths=()
+  local meta path mode sha _a _b _c
+  while IFS= read -r -d '' meta && IFS= read -r -d '' path; do
+    # ":<old mode> <new mode> <old id> <new id> <letter>"
+    read -r _a mode _b sha _c <<< "$meta"
+    [ "$mode" = "160000" ] && continue # a submodule pointer, not content
+    shas+=("$sha"); paths+=("$path")
+  done < "$list"
+  [ "${#shas[@]}" -eq 0 ] && return 0
+  local total=0 largest=0 largest_path="" size i=0
+  while IFS= read -r size; do
+    case "$size" in '' | *[!0-9]*) size=0 ;; esac
+    total=$((total + size))
+    if [ "$size" -gt "$largest" ]; then largest="$size"; largest_path="${paths[$i]}"; fi
+    i=$((i + 1))
+  done < <(printf '%s\n' "${shas[@]}" | git cat-file --batch-check='%(objectsize)' 2>/dev/null)
+  local over=false
+  [ "$file_limit" -gt 0 ] && [ "$largest" -gt "$file_limit" ] && over=true
+  [ "$total_limit" -gt 0 ] && [ "$total" -gt "$total_limit" ] && over=true
+  [ "$over" = true ] || return 0
+  DATA=$(obj_from_fields largestPath "$largest_path" largestBytes "$largest" stagedBytes "$total" stagedFiles "${#shas[@]}")
+  ERROR=$(err_json "LARGE_COMMIT" \
+    "What is staged is larger than this device commits without asking. Nothing was committed; the files stay staged." "" "")
+  return 1
+}
+
 # Stage everything EXCEPT protected paths (pathspec excludes: protected paths
 # can never be staged by the bridge, so they can never be committed as deletions).
 stage_all_except_protected() {
@@ -1497,24 +1478,60 @@ stage_all_except_protected() {
   for p in "${PPATHS[@]}"; do
     specs+=(":(exclude)$p")
   done
-  run_git add -A -- "${specs[@]}"
+  run_git add -A -- "${specs[@]}" || add_listed "${specs[@]}" || return 1
+  keep_nested_repos_out
 }
 
-# Would `git pull` refuse because of what is in the working tree right now?
-#
-# git will not merge over a path it has to change while that path is dirty, and
-# it will not create a file that already exists untracked. Both refusals are
-# absolute — no option talks git out of them — and both are decided by the same
-# thing: whether a path the merge touches is also a path WE have touched.
-#
-# So ask git for both sets and intersect them. `HEAD...@{upstream}` (three dots)
-# is the merge base against the remote, which is exactly the list of paths the
-# merge would bring in. Ours is everything differing from HEAD (staged or not)
-# plus everything untracked.
-#
-# Prints the first colliding path and returns 0; returns 1 when the pull is
-# clear. NUL-separated throughout: a path may contain anything but NUL, and
-# `--name-only` without `-z` quotes the awkward ones instead of listing them.
+# Exclude nested repositories. Otherwise git add records a gitlink without the
+# files or a submodule URL.
+NESTED_LEFT_OUT=""
+keep_nested_repos_out() {
+  local raw declared nested="" hdr path xf
+  raw=$(git -c core.quotePath=false diff --cached --raw -z --no-renames --diff-filter=A 2>/dev/null | tr '\0' '\n') || return 0
+  [ -n "$raw" ] || return 0
+  declared=$(git config -f .gitmodules --get-regexp '^submodule\..*\.path$' 2>/dev/null | sed 's/^[^ ]* //')
+  while IFS= read -r hdr && IFS= read -r path; do
+    case "$hdr" in
+      :*" 160000 "*) ;;
+      *) continue ;;
+    esac
+    valid_rel_path "$path" || continue
+    printf '%s\n' "$declared" | grep -qxF -- "$path" && continue
+    nested="$nested$path"$'\n'
+  done <<< "$raw"
+  [ -n "$nested" ] || return 0
+  local list=()
+  while IFS= read -r path; do [ -n "$path" ] && list+=("$path"); done <<< "$nested"
+  # The plumbing, not `git rm --cached`: that one refuses an entry that
+  # differs from both the folder and the last commit, which a link always does.
+  if ! run_git update-index --force-remove -- "${list[@]}"; then
+    ERROR=$(err_json GIT_FAILED "Could not take a nested repository back out of the index." "$GIT_OUT" "$GIT_ERR")
+    return 1
+  fi
+  xf="$(exclude_file_path)"
+  mkdir -p "$(dirname "$xf")"
+  ensure_trailing_newline "$xf"
+  for path in "${list[@]}"; do
+    grep -qxF "/$path/" "$xf" 2>/dev/null || printf '/%s/\n' "$path" >> "$xf"
+    NESTED_LEFT_OUT="${NESTED_LEFT_OUT:+$NESTED_LEFT_OUT$'\n'}$path"
+  done
+  log "NESTED left out of the index and excluded: ${list[*]}"
+  return 0
+}
+
+# An ignored exclusion can make git add fail. Retry with literal names and
+# propagate any remaining error.
+add_listed() { # "$@": the pathspecs of the add that failed
+  [ -n "$JSON_TMPDIR" ] || json_tmpdir >/dev/null
+  local list="$JSON_TMPDIR/add-list.z"
+  git -c core.quotePath=false ls-files --others --exclude-standard --modified --deleted -z \
+    -- "$@" > "$list" 2>/dev/null || return 1
+  [ -s "$list" ] || return 0
+  run_git --literal-pathspecs add -A --pathspec-from-file="$list" --pathspec-file-nul
+}
+
+# Check for overlap with incoming paths before pulling. Use NUL delimiters to
+# preserve unusual file names.
 pull_would_be_blocked_by() {
   local p
   declare -A incoming=()
@@ -1556,6 +1573,28 @@ action_fetch() {
   DATA=$(merge_data "$DATA" "$(obj_from_fields fetchOutput "$fetch_out")")
 }
 
+# A new branch can lack an upstream until its first push. Return success once
+# tracking is configured.
+has_upstream() { git rev-parse --verify --quiet '@{upstream}' >/dev/null 2>&1; }
+adopt_upstream_if_published() {
+  local branch
+  has_upstream && return 0
+  branch="$(git symbolic-ref --short -q HEAD || true)"
+  [ -n "$branch" ] || return 1
+  git show-ref --verify -q "refs/remotes/origin/$branch" || return 1
+  git branch --set-upstream-to="origin/$branch" "$branch" >/dev/null 2>&1 || return 1
+  log "UPSTREAM branch=$branch now follows origin/$branch"
+}
+
+# An automatic sync asks for this: a branch made on this device and never
+# pushed stays on the device until a person presses Sync or Push. The first
+# branch of an empty remote is not held back: nothing would ever publish it.
+keeps_branch_local() { # $1 = request file
+  [ "$(jq -r '.args.keepUnpublished == true' "$1")" = "true" ] || return 1
+  has_upstream && return 1
+  [ -n "$(git for-each-ref --count=1 refs/remotes/origin 2>/dev/null)" ]
+}
+
 action_pull() {
   local req_file="$1"
   read_protected_paths "$req_file" || return 1
@@ -1563,6 +1602,16 @@ action_pull() {
     ERROR=$(err_json "CONFLICT" "A merge is already in progress. Resolve or abort it first." "" "")
     DATA=$(obj_from_fields conflicts "$(conflicted_files)")
     return 1
+  fi
+  if ! has_upstream && [ -n "$(git symbolic-ref --short -q HEAD || true)" ]; then
+    if ! run_git_net fetch --prune; then
+      ERROR=$(err_json "GIT_FAILED" "git fetch failed." "$GIT_OUT" "$GIT_ERR"); return 1
+    fi
+    if ! adopt_upstream_if_published; then
+      collect_status_fields
+      DATA=$(merge_data "$DATA" "$(obj_from_fields pullOutput "This branch is not on the remote yet, so there is nothing to pull. A push publishes it." unpublished "true")")
+      return 0
+    fi
   fi
   if ! run_git_net pull --no-rebase --no-edit; then
     local pull_out="$GIT_OUT" pull_err="$GIT_ERR"
@@ -1577,7 +1626,7 @@ action_pull() {
   fi
   local pull_out="$GIT_OUT"
   # The merge ignored skip-worktree, as it must, so the excluded files it
-  # touched are on disk with the bit cleared. Put that back before judging it —
+  # touched are on disk with the bit cleared. Put that back before judging it:
   # otherwise the gate blocks a pull over changes the pull itself produced.
   reapply_sparse_if_enabled "after the pull" || return 1
   # Post-merge safety: a merge must never have materialized changes to protected paths.
@@ -1595,6 +1644,7 @@ action_commit() {
     ERROR=$(err_json "BAD_REQUEST" "Commit message missing or longer than 1000 characters." "" ""); return 1
   fi
   safety_gate || return 1
+  commit_inside_submodules "$msg" || return 1
   if ! stage_all_except_protected; then
     ERROR=$(err_json "GIT_FAILED" "git add failed." "$GIT_OUT" "$GIT_ERR"); return 1
   fi
@@ -1602,6 +1652,7 @@ action_commit() {
   safety_gate || return 1
   local committed=false new_head="" commit_out=""
   if ! git diff --cached --quiet 2>/dev/null; then
+    large_gate "$req_file" || return 1
     if ! run_git commit -m "$msg"; then
       ERROR=$(err_json "GIT_FAILED" "git commit failed." "$GIT_OUT" "$GIT_ERR"); return 1
     fi
@@ -1610,7 +1661,7 @@ action_commit() {
     new_head="$(git rev-parse HEAD 2>/dev/null || true)"
   fi
   collect_status_fields
-  DATA=$(merge_data "$DATA" "$(obj_from_fields committed "$committed" newHead "$new_head" commitOutput "$commit_out")")
+  DATA=$(merge_data "$DATA" "$(obj_from_fields committed "$committed" newHead "$new_head" commitOutput "$commit_out" submodulesCommitted "$SUBMODULES_COMMITTED")")
 }
 
 action_push() {
@@ -1621,26 +1672,22 @@ action_push() {
   if [ -z "$branch" ]; then
     ERROR=$(err_json "GIT_FAILED" "Detached HEAD; refusing to push." "" ""); return 1
   fi
+  if keeps_branch_local "$req_file"; then
+    collect_status_fields
+    DATA=$(merge_data "$DATA" "$(obj_from_fields pushOutput "" unpublished "true")")
+    return 0
+  fi
+  push_submodule_commits || return 1
   if ! run_git_net push -u origin "$branch"; then
     ERROR=$(err_json "GIT_FAILED" "git push failed." "$GIT_OUT" "$GIT_ERR"); return 1
   fi
   local push_out="$GIT_OUT$GIT_ERR"
   collect_status_fields
-  DATA=$(merge_data "$DATA" "$(obj_from_fields pushOutput "$push_out")")
+  DATA=$(merge_data "$DATA" "$(obj_from_fields pushOutput "$push_out" submodulesPushed "$SUBMODULES_PUSHED")")
 }
 
-# Put the sparse state back after an operation that ignored it.
-#
-# `git merge` does not honour skip-worktree: it cannot merge a file it cannot
-# see, so it materialises excluded files on disk and clears the bit. Afterwards
-# every one of them is an ordinary visible change under a protected path, the
-# safety gate blocks the commit, and the repair is offered a list it did not
-# create. Reapplying puts the bit back and takes the files off disk again —
-# which is the whole point of a sparse checkout: in the repository, in the
-# index, NOT on disk.
-#
-# Conflicted entries are the exception and are left alone: an unmerged path has
-# no single version to hide, and it belongs to the conflict UI.
+# Restore sparse paths after a merge. Keep unmerged paths visible for conflict
+# resolution.
 reapply_sparse_if_enabled() { # $1 = label for the error message
   [ "$(git config --get core.sparseCheckout 2>/dev/null || true)" = "true" ] || return 0
   if ! run_git sparse-checkout reapply; then
@@ -1684,24 +1731,17 @@ action_sync() {
     ERROR=$(err_json "GIT_FAILED" "git fetch failed during sync." "$GIT_OUT" "$GIT_ERR"); return 1
   fi
   steps="$steps,fetched"
+  # A branch made here and not pushed yet: follow the remote's branch of the
+  # same name if the fetch brought one, otherwise publish it below.
+  local unpublished=false
+  if ! adopt_upstream_if_published && [ -n "$(git symbolic-ref --short -q HEAD || true)" ]; then
+    unpublished=true
+  fi
   local behind ahead counts
   counts="$(git rev-list --left-right --count '@{upstream}...HEAD' 2>/dev/null || echo '0 0')"
   behind="${counts%%[[:space:]]*}"; ahead="${counts##*[[:space:]]}"
   if [ "${behind:-0}" -gt 0 ]; then
-    # Commit first, but ONLY when the merge would otherwise be refused.
-    #
-    # Pulling before committing is what this action always did, and it has one
-    # state with no way out: a file changed locally and not yet committed that
-    # the incoming merge also changes. git refuses, the sync stops before it
-    # ever reaches the commit step, and pressing sync again repeats it forever.
-    # The user's only exit was to stage and commit by hand — the very work sync
-    # exists to do.
-    #
-    # Committing unconditionally would fix that and cost something real: a merge
-    # commit on every sync, and a local commit left behind whenever the pull
-    # then fails. Asking git first costs one tree diff and keeps today's
-    # behaviour in the ordinary case, where nothing collides and nothing needs
-    # committing yet.
+    # Commit before pulling only if local changes would block the merge.
     local blocker
     if blocker="$(pull_would_be_blocked_by)"; then
       if ! stage_all_except_protected; then
@@ -1709,15 +1749,14 @@ action_sync() {
       fi
       safety_gate || return 1
       if ! git diff --cached --quiet 2>/dev/null; then
+        large_gate "$req_file" || return 1
         if ! run_git commit -m "$msg"; then
           ERROR=$(err_json "GIT_FAILED" "git commit failed before the merge." "$GIT_OUT" "$GIT_ERR"); return 1
         fi
         steps="$steps,committed-before-merge"
       else
-        # The colliding path is one staging cannot reach — a protected sparse
-        # path. The gate above has already refused in that case; this is the
-        # belt for the braces, and it says which path rather than letting git
-        # fail with a message about a file the user cannot act on.
+        # A protected path can block the merge even when staging cannot resolve
+        # the collision.
         ERROR=$(err_json "SAFETY_BLOCKED" \
           "The merge would overwrite '$blocker', which this device is not allowed to stage. Resolve it in Termux." "" "")
         return 1
@@ -1746,6 +1785,8 @@ action_sync() {
 
   # 7. Stage permitted changes only.
   progress_note "sync: staging changes"
+  commit_inside_submodules "$msg" || return 1
+  [ -n "$SUBMODULES_COMMITTED" ] && steps="$steps,submodules-committed"
   if ! stage_all_except_protected; then
     ERROR=$(err_json "GIT_FAILED" "git add failed during sync." "$GIT_OUT" "$GIT_ERR"); return 1
   fi
@@ -1755,6 +1796,10 @@ action_sync() {
   # 8. Commit only when staged changes exist.
   local committed=false
   if ! git diff --cached --quiet 2>/dev/null; then
+    if ! large_gate "$req_file"; then
+      DATA=$(merge_data "$DATA" "$(obj_from_fields steps "$steps")")
+      return 1
+    fi
     if ! run_git commit -m "$msg"; then
       ERROR=$(err_json "GIT_FAILED" "git commit failed during sync." "$GIT_OUT" "$GIT_ERR"); return 1
     fi
@@ -1766,12 +1811,15 @@ action_sync() {
   local pushed=false
   counts="$(git rev-list --left-right --count '@{upstream}...HEAD' 2>/dev/null || echo '0 0')"
   ahead="${counts##*[[:space:]]}"
-  if [ "$committed" = true ] || [ "${ahead:-0}" -gt 0 ]; then
+  if [ "$unpublished" = true ] && keeps_branch_local "$req_file"; then
+    steps="$steps,kept-local"
+  elif [ "$committed" = true ] || [ "${ahead:-0}" -gt 0 ] || [ "$unpublished" = true ]; then
     local branch; branch="$(git symbolic-ref --short -q HEAD || true)"
     if [ -z "$branch" ]; then
       ERROR=$(err_json "GIT_FAILED" "Detached HEAD; refusing to push." "" ""); return 1
     fi
     progress_note "sync: pushing to origin/$branch"
+    push_submodule_commits || return 1
     if ! run_git_net push -u origin "$branch"; then
       ERROR=$(err_json "GIT_FAILED" "git push failed during sync (local commit kept)." "$GIT_OUT" "$GIT_ERR"); return 1
     fi
@@ -1782,11 +1830,12 @@ action_sync() {
   # 10. Structured result.
   collect_status_fields
   DATA=$(merge_data "$DATA" "$(obj_from_fields steps "$steps" committed "$committed" pushed "$pushed")")
+  case ",$steps," in *,kept-local,*) DATA=$(merge_data "$DATA" "$(obj_from_fields unpublished "true")") ;; esac
 }
 
 # Whole-file conflict resolution (v6): the USER chose a side (the bridge never auto-picks ours/theirs). `git checkout --ours|--theirs`
 # updates the worktree from the chosen index stage, then `git add` marks the
-# path resolved — the standard completion of that choice.
+# path resolved: the standard completion of that choice.
 action_resolve_conflict() {
   local req_file="$1"
   local path side p
@@ -1848,56 +1897,20 @@ action_resolve_conflict() {
   DATA=$(merge_data "$DATA" "$(obj_from_fields resolvedBy "kept")")
 }
 
-# Remove loose objects that are EMPTY, then refetch. Nothing else.
-#
-# A zero-byte file under .git/objects is what git leaves when it was killed
-# between creating the file and writing to it — routine on Android, where the
-# system stops Termux in the background. The object is unreadable, so every
-# command that has to walk the tree fails, and there is nothing in the file to
-# lose: deleting it costs literally zero bytes of history, and a fetch brings
-# the real object back if the remote has it.
-#
-# A corrupt object that is NOT empty is a different thing entirely — it may
-# still hold recoverable data — so those are reported and never touched.
-#
-# What is MISSING from the object store, and nothing else.
-#
-# `--connectivity-only` rather than `--full`: it walks the reachable graph and
-# names what it cannot find, which is exactly the question, and it skips
-# re-hashing the content of every object, which is what made `--full` take
-# between four and thirty-nine minutes on a real vault — long enough that the
-# action's own budget could expire before it had an answer.
-#
-# The filter is the other half. fsck exits non-zero for findings that are not
-# faults at all: `dangling` objects are the ordinary residue of any rebase, and
-# `notice:` lines are advice. Treating its exit code as the verdict would report
-# a healthy repository as broken; ignoring the output entirely reported a broken
-# one as healthy, which is what happened here four times in a row.
+# Check connectivity without hashing every object. Ignore dangling objects and
+# notices when interpreting fsck output.
+# Remove only zero-byte loose objects during repair. Preserve all nonempty files
+# for possible recovery.
 fsck_findings() {
-  # `--no-reflogs` matters as much as `--connectivity-only`.
-  #
-  # By default fsck treats every reflog entry as a root, so an object that only
-  # some discarded local commit ever referenced counts as a fault. Nothing is
-  # blocked by that: pull, merge, commit and checkout walk refs and the index,
-  # never the reflog. Counting it would make this action answer "the remote does
-  # not have these objects either, cloning the vault again is the way out" — the
-  # most destructive advice this plugin gives — about a repository that works.
-  #
-  # It was caught in the test fixture, where a deliberately damaged object from a
-  # commit that had since been reset away kept the verdict red.
+  # Ignore reflogs when checking connectivity. Unreachable commits can refer to
+  # objects that no current ref needs.
   git fsck --connectivity-only --no-reflogs --no-progress 2>&1 |
     grep -E 'missing|unable to read|broken link|^error' |
     grep -Ev '^(dangling|notice:)' | head -40 || true
 }
 
-# Of those findings, the ones a fetch can actually answer.
-#
-# The distinction is the difference between two endings the user has to be told
-# apart. An object that is GONE can come back from the remote. An object that is
-# present but corrupt is deliberately left alone — it may still hold recoverable
-# data, and deciding that needs a person at a terminal — so no amount of fetching
-# changes it, and offering the repair again would be the loop this action exists
-# to break.
+# Fetch missing objects only. Preserve corrupt objects for manual recovery
+# instead of repeating a fetch that cannot fix them.
 missing_from_findings() {
   # Git can report missing objects as "Could not read <oid>". Include those IDs in the
   # targeted fetch.
@@ -1925,10 +1938,8 @@ recover_missing_objects() { # $1 = fsck findings naming the missing objects
   local already fmt
   already="$(git config --get extensions.partialclone 2>/dev/null || true)"
   fmt="$(git config --get core.repositoryformatversion 2>/dev/null || echo 0)"
-  # Packs that arrived this way are marked `.promisor`, and a marker left behind
-  # after the extension is removed would let a later fsck treat objects in that
-  # pack as "not fetched yet" — masking a real fault. Remember which existed
-  # before, so only the ones this created are cleaned up.
+  # Remove only the promisor markers this fetch created. Other packs may depend
+  # on theirs.
   local before_markers
   before_markers="$(list_promisor_markers)"
 
@@ -1969,16 +1980,7 @@ EOF
   return 0
 }
 
-# The `.promisor` markers in the pack directory, listed WITHOUT a glob.
-#
-# `ls <dir>/*.promisor` looks safe and is not: this script sets `nullglob`, so
-# with no marker present the pattern vanishes and `ls` lists the CURRENT
-# directory — the repository root — instead of nothing. Both listings around
-# the temporary partial-clone marking used that form, and the second one feeds
-# `rm -f`: any entry that appeared at the repository root between them would
-# have been deleted as a leftover marker. The two listings happening to agree
-# is the only reason nothing was lost. Same root cause as the "." reported as
-# a set-aside repository.
+# List .promisor markers without relying on shell glob expansion.
 list_promisor_markers() {
   local dir name
   dir="$(git rev-parse --git-path objects/pack 2>/dev/null || true)"
@@ -2007,15 +2009,8 @@ repair_from_mirror() {
     return 1
   fi
 
-  # An empty repository first, then a fetch into it — rather than `git clone`.
-  #
-  # `git clone` was the first version and it failed on the device with
-  # "could not read Username for 'https://github.com': terminal prompts
-  # disabled". Authentication here is configured PER REPOSITORY (the installer
-  # writes `credential.helper store --file=…/creds/<profile>` into the vault's
-  # own config, so two vaults cannot use each other's account), and a brand-new
-  # clone has no config yet — so it had no way to authenticate and, since the
-  # runner never allows a prompt, no way to ask.
+  # Initialize first so the repository's credential helper is available for the
+  # initial fetch. An unattended clone cannot prompt.
   if ! git init -q --bare "$tmp" 2>/dev/null; then
     MIRROR_ERR="Could not create the recovery copy."
     rm -rf "$tmp"
@@ -2061,7 +2056,7 @@ repair_from_mirror() {
   # we already have.
   cp -n "$tmp"/objects/pack/*.pack "$dest"/ 2>/dev/null || true
   cp -n "$tmp"/objects/pack/*.idx "$dest"/ 2>/dev/null || true
-  # A clone packs everything, so loose objects are not expected — copied anyway
+  # A clone packs everything, so loose objects are not expected: copied anyway
   # rather than assumed away, on the same no-clobber terms.
   local d
   for d in "$tmp"/objects/??; do
@@ -2073,25 +2068,8 @@ repair_from_mirror() {
   return 0
 }
 
-# ---- the repair, as four short actions ----------------------------------------
-#
-# One 4–13 minute action became four short ones. Android kills Termux mid-run,
-# and one long request loses the whole repair where a short one loses one step;
-# the runner's retry-exactly-once already covers an interrupted step. The
-# DECISIONS between the steps — fetch or not, refetch or not, what the verdict
-# is — moved to the plugin, where they are pure functions with unit tests. All
-# three defects the one-piece repair shipped were in the bash half of exactly
-# those decisions, and a fourth was found in its verdict: missing objects that
-# survive a refetch can belong to LOCAL, unpushed commits, where "clone the
-# vault again" throws those commits away and the honest exit is
-# `repair-reset-upstream` below.
-#
-# Every step that changes the object store re-runs the fsck itself and reports
-# fresh findings, so the plugin never spends a round trip (a companion trigger
-# plus a runner start) just to learn whether the step worked. A step therefore
-# answers ok=true even when objects are still missing: the findings are the
-# answer, and the verdict is the plugin's to draw — the same split
-# `verify-sparse-safety` has always had.
+# Split the repair into four requests so the panel can show progress between
+# steps.
 
 # The fsck report every repair step ends with, merged over fresh status fields.
 repair_verify() {
@@ -2116,6 +2094,20 @@ action_repair_scan() {
   done < <(find "$(git rev-parse --git-dir)/objects" -type f -size 0 -print0 2>/dev/null || true)
   log "REPAIR scan removed $removed empty object file(s)"
 
+  # In partial clones, fsck treats missing promised objects as fetchable. Fetch each
+  # removed loose object and report any still unavailable for offline use.
+  local refetched=() pending=() rel oid
+  if [ "$removed" -gt 0 ] && { [ "$(git config --get remote.origin.promisor 2>/dev/null || true)" = "true" ] ||
+       [ -n "$(git config --get extensions.partialclone 2>/dev/null || true)" ]; }; then
+    progress_note "repair: downloading the removed objects again"
+    for rel in "${emptied[@]}"; do
+      case "$rel" in [0-9a-f][0-9a-f]/*) ;; *) continue ;; esac
+      oid="${rel%%/*}${rel#*/}"
+      if run_git_net cat-file -e "$oid"; then refetched+=("$oid"); else pending+=("$oid"); fi
+    done
+    log "REPAIR scan refetched ${#refetched[@]} removed object(s), ${#pending[@]} wait for the network"
+  fi
+
   # A shallow fetch can leave obsolete parents in the commit graph. Git ignores this
   # cache for shallow history but fsck still checks it.
   local graph_dropped=false graph_file graph_dir
@@ -2132,12 +2124,8 @@ action_repair_scan() {
     fi
   fi
 
-  # Context the plugin's verdict needs and cannot cheaply learn on its own:
-  # whether the damage sits inside local-only state. Missing objects that
-  # survive a full refetch while the branch is ahead, or that the index's
-  # cache-tree names, were never on the remote — they belong to unpushed
-  # commits or to the index, and the exit is `repair-reset-upstream`, not a
-  # fresh clone.
+  # Distinguish local-only damage from missing remote objects before
+  # recommending a reset or a fresh clone.
   progress_note "repair: checking what the object store is missing"
   local ahead=0 has_up=false ct_broken=false
   if git rev-parse --verify --quiet '@{upstream}' >/dev/null 2>&1; then
@@ -2157,6 +2145,8 @@ action_repair_scan() {
   DATA=$(merge_data "$DATA" "$(obj_from_fields \
     removedObjects "$(printf '%s\n' "${emptied[@]:-}")" \
     removedCount "$removed" \
+    removedRefetched "$(printf '%s\n' ${refetched[@]+"${refetched[@]}"})" \
+    removedPending "$(printf '%s\n' ${pending[@]+"${pending[@]}"})" \
     commitGraphDropped "$graph_dropped" \
     aheadCount "$ahead" \
     hasUpstream "$has_up" \
@@ -2221,7 +2211,7 @@ action_repair_refetch() {
   local how="" saved="$NGB_NET_TIMEOUT"
   progress_note "repair: refetching the whole history"
   # Clone-sized budget, deliberately: this step downloads the whole history,
-  # and the one-piece repair ran it under the ordinary 120 s network cap — on a
+  # and the one-piece repair ran it under the ordinary 120 s network cap: on a
   # vault of real size that is a timeout wearing a repair's name.
   NGB_NET_TIMEOUT="${NGB_CLONE_TIMEOUT:-3600}"
   if run_git_net fetch --refetch --prune origin; then
@@ -2288,12 +2278,7 @@ action_repair_reset_upstream() {
     newHead "$new_head")")
 }
 
-# Delete the backup branch a `repair-reset-upstream` left behind — and ONLY
-# that. The name pattern is the allow-list: a branch this runner did not create
-# under that exact shape cannot be named, so this cannot serve as a general
-# branch-delete. Exists because the user must never be sent to Termux for
-# anything but installing the runner and entering credentials, and the old
-# success window did exactly that.
+# Accept only backup branch names generated by repair-reset-upstream.
 action_repair_drop_backup() {
   local req_file="$1" ref cur
   ref=$(jq -r '.args.ref // empty' "$req_file")
@@ -2460,6 +2445,45 @@ action_repo_log() {
   if ! head_is_born; then
     DATA=$(obj_from_fields log "" limit "$limit" skip "$skip"); return 0
   fi
+  # Include parent IDs and ref names only when the graph needs them.
+  if [ "$(jq -r '.args.extended // false' "$req_file")" = "true" ]; then
+    local scope remotes merge_head="" head_hash=""
+    local -a revs=(HEAD) deco=(--decorate-refs=HEAD --decorate-refs=refs/heads/ --decorate-refs=refs/tags/)
+    scope=$(jq -r '.args.scope // "current"' "$req_file")
+    remotes=$(jq -r '.args.remotes // false' "$req_file")
+    [ "$scope" = "all" ] || scope=current
+    [ "$remotes" = "true" ] || remotes=false
+    [ "$scope" = "all" ] && revs+=(--branches)
+    if [ "$remotes" = "true" ]; then
+      deco+=(--decorate-refs=refs/remotes/)
+      if [ "$scope" = "all" ]; then
+        revs+=(--remotes)
+      elif git rev-parse -q --verify '@{upstream}^{commit}' >/dev/null 2>&1; then
+        revs+=('@{upstream}')
+      fi
+    fi
+    # A merge that stopped halfway: the commit being merged in joins the list
+    # whatever the switches say, and both ends are named, so the panel can
+    # draw the merge that does not exist yet.
+    if merge_head=$(git rev-parse -q --verify 'MERGE_HEAD^{commit}' 2>/dev/null) && [ -n "$merge_head" ]; then
+      head_hash=$(git rev-parse -q --verify 'HEAD^{commit}' 2>/dev/null || true)
+      revs+=("$merge_head")
+    else
+      merge_head=""
+    fi
+    if ! run_git log --topo-order --name-status --find-renames --max-count="$limit" --skip="$skip" \
+        "${deco[@]}" --format='%x1e%H%x1f%cI%x1f%an%x1f%P%x1f%D%x1f%s' "${revs[@]}" --; then
+      ERROR=$(err_json GIT_FAILED "git log failed." "$GIT_OUT" "$GIT_ERR"); return 1
+    fi
+    DATA=$(obj_from_fields log "$GIT_OUT" limit "$limit" skip "$skip" extended "1" scope "$scope" remotes "$remotes" \
+      mergeHead "$merge_head" head "$head_hash")
+    # How many files the merge still has in conflict: the history panel says
+    # it on the merge row, and it may be open when no status has been read.
+    if [ -n "$merge_head" ]; then
+      DATA=$(merge_data "$DATA" "$(obj_from_fields mergeConflicts "$(conflicted_files | grep -c . || true)")")
+    fi
+    return 0
+  fi
   if ! run_git log --name-status --find-renames --max-count="$limit" --skip="$skip" \
       --format='%x1e%H%x1f%cI%x1f%an%x1f%s'; then
     ERROR=$(err_json GIT_FAILED "git log failed." "$GIT_OUT" "$GIT_ERR"); return 1
@@ -2488,14 +2512,17 @@ action_show_file_at_commit() {
 
 action_diff_file() {
   local req_file="$1"
-  local path from to truncated=false
+  local path from to asked truncated=false
   path=$(jq -r '.args.path // empty' "$req_file")
   from=$(jq -r '.args.from // empty' "$req_file")
   to=$(jq -r '.args.to // "WORKTREE"' "$req_file")
   valid_rel_path "$path" || { ERROR=$(err_json BAD_REQUEST "Invalid file path." "" ""); return 1; }
-  # INDEX pseudo-refs: a STAGED row diffs HEAD → index (git diff --cached), an
-  # UNSTAGED row diffs index → worktree (plain git diff). Both sides showing
-  # HEAD → worktree made a stage-then-edit file look identical in both rows.
+  # Staged rows compare HEAD to the index. Before the first commit, use the
+  # empty tree. Unstaged rows compare the index to disk.
+  asked="$from"
+  if [ "$from" = "HEAD" ] && ! git rev-parse --verify -q "HEAD^{commit}" >/dev/null 2>&1; then
+    from=$(git hash-object -t tree /dev/null 2>/dev/null) || from="HEAD"
+  fi
   if [ "$from" = "INDEX" ]; then
     [ "$to" = "WORKTREE" ] || { ERROR=$(err_json BAD_REQUEST "'from: INDEX' only diffs against WORKTREE." "" ""); return 1; }
     run_git diff --find-renames -- "$path" || true
@@ -2532,7 +2559,7 @@ action_diff_file() {
     hunksTotal "$DIFF_TOTAL_HUNKS" \
     diffBytesTotal "$DIFF_TOTAL_BYTES" \
     diffBytesLimit "$limit" \
-    from "$from" to "$to" path "$path")
+    from "$asked" to "$to" path "$path")
 }
 
 action_restore_file() {
@@ -2589,9 +2616,8 @@ action_unstage_protected() {
   if [ "${#paths[@]}" -eq 0 ]; then
     ERROR=$(err_json BAD_REQUEST "No paths provided." "" ""); return 1
   fi
-  # Every path is checked BEFORE anything is removed, so a request that is
+  # Every path is checked BEFORE anything is changed, so a request that is
   # partly illegal changes nothing at all.
-  local accepted=() unmerged=()
   for path in "${paths[@]}"; do
     valid_rel_path "$path" || { ERROR=$(err_json BAD_REQUEST "Invalid file path." "" ""); return 1; }
     ok_path=false
@@ -2602,106 +2628,94 @@ action_unstage_protected() {
       ERROR=$(err_json BAD_REQUEST "Not a protected sparse path: $path. This action only clears protected paths out of the index." "" "")
       return 1
     fi
-    # An EXACT index entry, not a pathspec hit. `valid_rel_path` does not reject
-    # the glob characters `*`, `?` and `[`, so a bare `ls-files -- "$path"`
-    # would also accept a pattern, and a DIRECTORY would match its children —
-    # in both cases `update-index --force-remove` then removes nothing while
-    # the result claims a removal. Matching the printed path against the
-    # requested one closes both.
-    # `-z`, and it is the whole fix. `ls-files` QUOTES any path with a space or
-    # a byte outside ASCII and escapes it in octal, so a note called
-    # `Native Git Bridge — spec.md` came back as
-    # `"Native Git Bridge \342\200\224 spec.md"` while `$path` holds the real
-    # bytes the plugin unquoted for us. The comparison never matched, this took
-    # the "already gone from the index" branch below, and the action answered
-    # ok=true having removed nothing — so the user pressed sync, repaired,
-    # pressed sync, repaired, forever, over a vault full of em dashes.
-    #
-    # `-z` never quotes. `core.quotePath=false` is not enough on its own: git
-    # still quotes for a space.
-    if ! git ls-files --cached -z -- "$path" 2>/dev/null | tr '\0' '\n' | grep -qxF -- "$path"; then
-      # Already gone from the index (or never an entry in the first place):
-      # nothing to do and nothing to report as an error, so the repair stays
-      # idempotent when it is re-run.
-      continue
-    fi
-    # `ls-tree -- <pathspec>` is the wrong test: without -r it does not recurse,
-    # so a glob answers "empty" for content that IS committed, and the guard
-    # would pass on the strength of a coincidence. `cat-file -e HEAD:<path>`
-    # takes a literal path, resolves nested files, and fails cleanly on an
-    # unborn HEAD (correctly meaning "not in HEAD").
-    # UNMERGED is its own case, and leaving it out is what made a loop with no
-    # exit. A conflicted file under a protected path cannot be resolved (this
-    # runner refuses to resolve inside a protected path, deliberately), cannot
-    # be force-removed (it IS in HEAD, so that would stage a deletion of
-    # committed content), and blocks the merge commit — while the sparse gate
-    # blocks the sync because the path shows as a change. Sync, repair, sync,
-    # repair, forever.
-    #
-    # `git reset -- <path>` is the exit: it restores the entry from HEAD and
-    # drops the three unmerged stages. Nothing on disk is touched and nothing
-    # committed is lost — HEAD's version is precisely what a sparse-hidden path
-    # should have, because this device never edits those files.
-    if [ -n "$(git ls-files -u -- "$path" 2>/dev/null)" ]; then
-      unmerged+=("$path")
-      continue
-    fi
-    if git cat-file -e "HEAD:$path" 2>/dev/null; then
-      ERROR=$(err_json SAFETY_BLOCKED "$path is tracked in HEAD. Removing it from the index here would stage a deletion of committed content; resolve that one in Termux." "" "")
-      return 1
-    fi
-    accepted+=("$path")
   done
-  if [ "${#accepted[@]}" -gt 0 ]; then
-    # `git rm --cached` is the obvious call and it does NOT work here: the path
-    # is outside the sparse-checkout definition by construction, and git refuses
-    # ("matched paths that exist outside of your sparse-checkout definition")
-    # unless given --sparse, which only exists from git 2.35. The plumbing has
-    # no such guard, works on every version, and does exactly one thing: drop
-    # the index entry. Nothing on disk is touched either way.
-    if ! run_git update-index --force-remove -- "${accepted[@]}"; then
+  clear_protected_index "${paths[@]}" || return 1
+  collect_status_fields
+  protected_unstage_fields
+}
+
+# The staged entries under the protected paths, as the index differs from
+# HEAD there: additions, deletions, modifications and conflicts. Trees only
+# (diff-index --cached reads no blob), so it works offline in a partial clone.
+staged_under_protected() { # $@ protected bases -> NUL-free lines
+  [ "$#" -gt 0 ] || return 0
+  if git rev-parse --verify --quiet HEAD >/dev/null 2>&1; then
+    git -c core.quotePath=false diff-index --cached --name-only -z --no-renames HEAD -- "$@" 2>/dev/null | tr '\0' '\n'
+  else
+    git ls-files --cached -z -- "$@" 2>/dev/null | tr '\0' '\n'
+  fi
+}
+
+# Restore the index without changing files on disk. Match literal
+# NUL-delimited paths to handle glob characters and non-ASCII names.
+clear_protected_index() {
+  PU_REMOVED=(); PU_RESTORED=(); PU_UNMERGED=()
+  local path head_line head_mode head_oid idx_line idx_mode idx_oid have_head
+  local -a cacheinfo=() noskip=() skip=()
+  have_head=false
+  git rev-parse --verify --quiet HEAD >/dev/null 2>&1 && have_head=true
+  for path in "$@"; do
+    if [ -n "$(git ls-files -u -z -- "$path" 2>/dev/null | tr '\0' '\n' | awk -F'\t' -v p="$path" '$2==p' | head -1)" ]; then
+      PU_UNMERGED+=("$path"); continue
+    fi
+    head_line=""
+    if [ "$have_head" = true ]; then
+      head_line="$(git ls-tree -z HEAD -- "$path" 2>/dev/null | tr '\0' '\n' | awk -F'\t' -v p="$path" '$2==p' | head -1)"
+    fi
+    idx_line="$(git ls-files -s -z -- "$path" 2>/dev/null | tr '\0' '\n' | awk -F'\t' -v p="$path" '$2==p' | head -1)"
+    if [ -z "$head_line" ]; then
+      [ -n "$idx_line" ] && PU_REMOVED+=("$path")
+      continue
+    fi
+    # "<mode> <type> <oid>\t<path>" and "<mode> <oid> <stage>\t<path>"
+    head_mode="${head_line%% *}"; head_oid="${head_line#* * }"; head_oid="${head_oid%%	*}"
+    if [ -n "$idx_line" ]; then
+      idx_mode="${idx_line%% *}"; idx_oid="${idx_line#* }"; idx_oid="${idx_oid%% *}"
+      [ "$idx_mode" = "$head_mode" ] && [ "$idx_oid" = "$head_oid" ] && continue
+    fi
+    PU_RESTORED+=("$path")
+    cacheinfo+=(--cacheinfo "$head_mode,$head_oid,$path")
+    if [ -e "$path" ] || [ -L "$path" ]; then noskip+=("$path"); else skip+=("$path"); fi
+  done
+  if [ "${#PU_REMOVED[@]}" -gt 0 ]; then
+    if ! run_git update-index --force-remove -- "${PU_REMOVED[@]}"; then
       ERROR=$(err_json GIT_FAILED "git update-index --force-remove failed." "$GIT_OUT" "$GIT_ERR"); return 1
     fi
   fi
-  if [ "${#unmerged[@]}" -gt 0 ]; then
-    # After the removals, so a request carrying both kinds does each with the
-    # call that fits it.
-    if ! run_git reset -q -- "${unmerged[@]}"; then
+  if [ "${#cacheinfo[@]}" -gt 0 ]; then
+    if ! run_git update-index --add "${cacheinfo[@]}"; then
+      ERROR=$(err_json GIT_FAILED "Putting the committed version back into the index failed." "$GIT_OUT" "$GIT_ERR"); return 1
+    fi
+    if [ "${#skip[@]}" -gt 0 ]; then
+      run_git update-index --skip-worktree -- "${skip[@]}" || true
+    fi
+  fi
+  if [ "${#PU_UNMERGED[@]}" -gt 0 ]; then
+    if ! run_git reset -q -- "${PU_UNMERGED[@]}"; then
       ERROR=$(err_json GIT_FAILED "git reset (restore the committed version of a conflicted protected path) failed." "$GIT_OUT" "$GIT_ERR"); return 1
     fi
   fi
-  collect_status_fields
-  local list; list=$(printf '%s\n' ${accepted[@]+"${accepted[@]}"})
-  local ulist; ulist=$(printf '%s\n' ${unmerged[@]+"${unmerged[@]}"})
-  DATA=$(merge_data "$DATA" "$(obj_from_fields \
-    unstagedProtected "$list" unstagedProtectedCount "${#accepted[@]}" \
-    resolvedProtected "$ulist" resolvedProtectedCount "${#unmerged[@]}")")
+  return 0
 }
 
-# Apply one patch, in one of the three directions the hunk controls need.
-#
-#   args.target  "index" | "worktree"     --cached, or not
-#   args.reverse  true | false            -R, or not
-#
-# That covers all three operations with one action, because they ARE one
-# operation pointed differently:
-#   stage    index,    forward   the hunk enters the index, the file is untouched
-#   unstage  index,    reverse   the hunk leaves the index, the file is untouched
-#   discard  worktree, reverse   the hunk leaves the file
-#
-# The patch arrives as a field and is written to a file before git sees it:
-# never as an argument, both for the 128 KB execve limit and because a patch
-# contains newlines and anything else the vault happens to hold.
-#
-# Guards, in order:
-#   1. the patch names exactly ONE path, extracted from the patch itself rather
-#      than trusted from the request — that is what git will act on;
-#   2. the path passes valid_rel_path;
-#   3. the path is not protected.
-#
-# No --3way and no fuzz. A patch that does not apply exactly means the diff the
-# user was looking at is stale, and the honest answer is to say so and let them
-# refresh, not to guess where the hunk belongs now.
+# Merged over DATA after clear_protected_index; the field names predate v18.
+protected_unstage_fields() {
+  local list ulist rlist n
+  list=$(printf '%s\n' ${PU_REMOVED[@]+"${PU_REMOVED[@]}"})
+  ulist=$(printf '%s\n' ${PU_UNMERGED[@]+"${PU_UNMERGED[@]}"})
+  rlist=$(printf '%s\n' ${PU_RESTORED[@]+"${PU_RESTORED[@]}"})
+  n=$(( ${#PU_REMOVED[@]} + ${#PU_RESTORED[@]} ))
+  DATA=$(merge_data "$DATA" "$(obj_from_fields \
+    unstagedProtected "$list" unstagedProtectedCount "${#PU_REMOVED[@]}" \
+    restoredProtected "$rlist" restoredProtectedCount "${#PU_RESTORED[@]}" \
+    protectedUnstagedTotal "$n" \
+    resolvedProtected "$ulist" resolvedProtectedCount "${#PU_UNMERGED[@]}")")
+}
+
+# Stage and unstage apply to the index. Discard reverses the patch on disk. Read
+# the patch from a file to avoid the argument size limit.
+# Validate the single path in the patch itself and reject protected paths. A
+# failed exact match means the diff needs refreshing.
 action_apply_patch() {
   local req_file="$1"
   read_protected_paths "$req_file" || return 1
@@ -2792,9 +2806,10 @@ action_stage_file() {
   case "$mode" in
     all)
       # Files and folders alike; on a folder this also picks up untracked files.
-      if ! run_git add -- "$path" "${PSPECS[@]}"; then
+      if ! run_git add -- "$path" "${PSPECS[@]}" && ! add_listed "$path" "${PSPECS[@]}"; then
         ERROR=$(err_json GIT_FAILED "git add failed." "$GIT_OUT" "$GIT_ERR"); return 1
-      fi ;;
+      fi
+      keep_nested_repos_out || return 1 ;;
     update)
       # Tracked changes only (folder rows in the "Changes" group): untracked
       # files under the folder must NOT be swept in by a tracked-group action.
@@ -2812,7 +2827,21 @@ action_unstage_file() {
   path=$(jq -r '.args.path // empty' "$req_file")
   valid_rel_path "$path" || { ERROR=$(err_json BAD_REQUEST "Invalid file path." "" ""); return 1; }
   read_protected_paths "$req_file" || return 1
-  refuse_if_protected "$path" || return 1
+  # Unstaging a protected path is allowed (v18): it only puts HEAD's entry
+  # back into the index, which is the safe direction (clear_protected_index).
+  local p inside="" under=() staged=()
+  for p in "${PPATHS[@]}"; do
+    case "$path" in "$p"|"$p"/*) inside="$p" ;; esac
+    case "$p" in "$path"/*) under+=("$p") ;; esac
+    [ "$path" = "." ] && under+=("$p")
+  done
+  if [ -n "$inside" ]; then
+    mapfile -t staged < <(staged_under_protected "$path")
+    clear_protected_index ${staged[@]+"${staged[@]}"} || return 1
+    collect_status_fields
+    protected_unstage_fields
+    return 0
+  fi
   protected_excludes_under "$path"
   # Works for both tracked and newly added files.
   if ! run_git restore --staged -- "$path" "${PSPECS[@]}"; then
@@ -2820,7 +2849,13 @@ action_unstage_file() {
       ERROR=$(err_json GIT_FAILED "git restore --staged failed." "$GIT_OUT" "$GIT_ERR"); return 1
     fi
   fi
+  PU_REMOVED=(); PU_RESTORED=(); PU_UNMERGED=()
+  if [ "${#under[@]}" -gt 0 ]; then
+    mapfile -t staged < <(staged_under_protected "${under[@]}")
+    clear_protected_index ${staged[@]+"${staged[@]}"} || return 1
+  fi
   collect_status_fields
+  protected_unstage_fields
 }
 
 action_stage_all() {
@@ -2874,6 +2909,14 @@ action_unstage_all() {
   local -a specs=(".")
   local p
   for p in "${PPATHS[@]}"; do specs+=(":(exclude)$p"); done
+  # The protected paths first (v18): index-only plumbing that reads no blob, so
+  # it still runs when the rest below needs the network in a partial clone.
+  local staged=()
+  PU_REMOVED=(); PU_RESTORED=(); PU_UNMERGED=()
+  if [ "${#PPATHS[@]}" -gt 0 ]; then
+    mapfile -t staged < <(staged_under_protected "${PPATHS[@]}")
+    clear_protected_index ${staged[@]+"${staged[@]}"} || return 1
+  fi
   if ! run_git restore --staged -- "${specs[@]}"; then
     # Repos without any commit yet cannot use restore --staged.
     if ! run_git reset -q -- "${specs[@]}"; then
@@ -2881,6 +2924,7 @@ action_unstage_all() {
     fi
   fi
   collect_status_fields
+  protected_unstage_fields
 }
 
 action_discard_file() {
@@ -2926,11 +2970,7 @@ action_discard_file() {
 # Only non-cone (pattern) sparse mode is supported for exclusions: cone mode
 # cannot express "hide this directory" as a pattern.
 
-# A line-based file may lack a trailing newline (git writes the sparse file,
-# the installer or an editor writes info/exclude). Appending then GLUES the new
-# entry onto the previous last line and silently corrupts both — e.g.
-# "!/Projects/Backup" + "/.gitignore" becomes "!/Projects/Backup/.gitignore".
-# Every append in this runner goes through here first.
+# Terminate the last line before appending or two rules can become one.
 ensure_trailing_newline() { # $1 file
   [ -s "$1" ] || return 0
   local last
@@ -2972,11 +3012,7 @@ sparse_write_verified() { # $1 = pattern file to apply; sets ERROR on failure
   local written cone_now
   written="$(cat "$sfile" 2>/dev/null || true)"
   cone_now="$(git config --get core.sparseCheckoutCone 2>/dev/null || true)"
-  # `!/*` joined the refusal list after a real repository was left with
-  # exactly `/*` + `!/*` — a set that hides every top-level entry (last match
-  # wins) and sailed through a guard that only knew about `!/*/`. The runner
-  # never writes an exclude-everything pattern on purpose, so its presence in
-  # a runner write is always a defect.
+  # Reject !/* because it can cancel the root include and hide the entire tree.
   if printf '%s\n' "$written" | grep -qx '/\*' &&
      ! printf '%s\n' "$written" | grep -qxF '!/*/' &&
      ! printf '%s\n' "$written" | grep -qxF '!/*' &&
@@ -3011,11 +3047,8 @@ action_sparse_exclude_add() {
   # include-everything base, so the first exclusion can never read as "hide
   # everything".
   refuse_cone_sparse || return 1
-  # Excluding a path that already holds staged content strands the index:
-  # `sparse-checkout reapply` takes the files off disk and leaves the index
-  # entries with skip-worktree set — a bare `A ` nothing on the panel can act
-  # on, the exact state the 0.6.1 stranded-index bug shipped. The repair
-  # (`unstage-protected`) exists, but refusing here stops the state arising.
+  # Reject exclusions that would hide staged changes from the panel while
+  # leaving them in the index.
   run_git diff --cached --name-only -- "$path" || true
   if [ -n "$GIT_OUT" ]; then
     ERROR=$(err_json GIT_FAILED "Cannot hide '$path': staged changes exist under it, and hiding it would strand them in the index. Commit or unstage the paths listed below first." "$GIT_OUT" "")
@@ -3041,25 +3074,8 @@ action_sparse_exclude_add() {
   DATA=$(merge_data "$DATA" "$(obj_from_fields sparseExcluded "$path")")
 }
 
-# Hide, on this device, everything at the top level of the repository that
-# does not lead to the vault (ADR-003, the vault INSIDE a larger repository —
-# a documentation vault in a code repository, or a project folder of a large
-# vault that got a repository of its own). One request, so a user who knows
-# no git can do the whole thing from the plugin. Two halves, because the
-# entries come in two kinds:
-#
-# - TRACKED top-level directories (in HEAD) are hidden with sparse checkout,
-#   one `!/<dir>` per directory through the same verified write as
-#   `sparse-exclude-add` — deliberately NOT git's `/*` + `!/*/` + `/<vault>/`
-#   whitelist, which the write guard refuses (it is also what emptied a real
-#   working tree). Each becomes a protected path. Top-level FILES stay: they
-#   are the repository's, and hiding files one by one buys nothing.
-# - UNTRACKED top-level entries on disk — the folders and files that already
-#   surround the vault, tracked by an OUTER repository or by nobody — go into
-#   `.git/info/exclude`, so `git add -A` here never sweeps them into THIS
-#   repository. Sparse cannot do that: it only applies to what is tracked.
-#
-# Refused when the vault is not inside the repository: there is no "outside".
+# Keep only the path to the vault in the sparse checkout. This applies only to a
+# repository above the vault.
 hide_outside_untracked() { # -> HIDE_EXCLUDED (newline list); excludes untracked top-level entries outside the vault
   HIDE_EXCLUDED=""
   local keep="${NGB_VAULT_IN_REPO%%/*}" name xf line
@@ -3192,12 +3208,8 @@ action_repair_sparse_definition() {
   DATA=$(merge_data "$DATA" "$(obj_from_fields sparseRepaired "true" sparseBackup "$sfile.ngb-prev")")
 }
 
-# Remove the GLOBAL identity, value-free: --unset-all needs no knowledge of
-# what it removes. The ordering rule is absolute and enforced on BOTH sides
-# (the plugin refuses to offer this, this refuses to run): a global identity
-# is never removed while the repository has no local one, because with no
-# local identity the global one is the only thing letting commits happen —
-# here and in every other repository on the device.
+# Require a local identity before unsetting the global one. This affects every
+# repository on the device.
 action_identity_drop_global() {
   if [ "$(git config --local --name-only --get-regexp '^user\.(name|email)$' 2>/dev/null | sort -u | wc -l)" -ne 2 ]; then
     ERROR=$(err_json GIT_FAILED "This repository has no local identity, so the global one is what lets commits happen. Set the local identity first; then the global one can be removed." "" "")
@@ -3209,13 +3221,8 @@ action_identity_drop_global() {
   DATA=$(merge_data "$DATA" "$(obj_from_fields identityDroppedGlobal "true")")
 }
 
-# Make the profile's credential file authoritative for this repository.
-# `credential.helper` is multi-valued and ACCUMULATES across scopes; helpers
-# are asked system, then global, then local, and the first that answers wins —
-# so a global helper shadows the profile's file (measured; the device hit it).
-# An empty value in the local config resets the inherited list (also
-# measured), so the two lines below are the whole fix. The global config is
-# never touched and no helper's value is ever read.
+# Git combines helpers across scopes. Reset the list locally before adding the
+# profile's helper.
 action_cred_helper_local_reset() {
   local creds_file; creds_file="$(ensure_profile_creds_file)"
   git config --local --unset-all credential.helper 2>/dev/null || true
@@ -3245,10 +3252,8 @@ emit_gitignore_with_status() {
   DATA=$(merge_data "$DATA" "$(obj_from_fields gitignoreList "$(cat "$gf" 2>/dev/null || true)")")
 }
 
-# A pattern is not a path: `*.tmp`, `!keep.md` and `build/` are all legal and
-# none of them would survive `valid_rel_path`. What must be refused is a line
-# that could damage the FILE rather than the ignore rules — a newline (which
-# would write two rules from one request) and anything unprintable.
+# Accept ignore patterns, including negation and trailing slashes. Reject
+# control characters so each request adds one rule.
 valid_gitignore_pattern() { # $1
   case "$1" in
     ""|*$'\n'*|*$'\r'*) return 1 ;;
@@ -3259,6 +3264,30 @@ valid_gitignore_pattern() { # $1
 }
 
 action_gitignore_list() { emit_gitignore_list; }
+
+# Ignore rules do not affect tracked files. Count only paths a commit could
+# include.
+action_check_ignore() {
+  local req_file="$1" rc=0
+  [ -n "$JSON_TMPDIR" ] || json_tmpdir >/dev/null
+  local lines="$JSON_TMPDIR/check-ignore.txt" list="$JSON_TMPDIR/check-ignore.z" found="$JSON_TMPDIR/check-ignore.out"
+  # One path a line, then NUL-separated for git. A path that holds a line
+  # break, starts at the root or climbs out with ".." is not asked about.
+  if ! jq -r '(.args.paths // []) | if type == "array" then .[] else empty end
+      | select(type == "string" and length > 0 and (test("\n|^/|(^|/)\\.\\.(/|$)") | not))' "$req_file" > "$lines"; then
+    ERROR=$(err_json BAD_REQUEST "Invalid list of paths." "" ""); return 1
+  fi
+  if [ ! -s "$lines" ]; then
+    DATA=$(obj_from_fields ignoredPaths ""); return 0
+  fi
+  tr '\n' '\0' < "$lines" > "$list"
+  # 0 = some are ignored, 1 = none is; anything else is a failure.
+  git -c core.quotePath=false check-ignore -z --stdin < "$list" > "$found" 2>/dev/null || rc=$?
+  if [ "$rc" -gt 1 ]; then
+    ERROR=$(err_json GIT_FAILED "git check-ignore failed." "" ""); return 1
+  fi
+  DATA=$(obj_from_fields ignoredPaths "$(tr '\0' '\n' < "$found")")
+}
 
 action_gitignore_add() {
   local req_file="$1" pattern gf
@@ -3329,6 +3358,186 @@ action_exclude_remove() {
   emit_exclude_with_status
 }
 
+# Commit submodule changes first and push them before the parent publishes the
+# updated gitlinks.
+
+# The paths of `.gitmodules`, one per line; empty without the file.
+submodule_paths() {
+  [ -f .gitmodules ] || return 0
+  git config -f .gitmodules --get-regexp '^submodule\..*\.path$' 2>/dev/null | sed 's/^[^ ]* //'
+}
+
+is_submodule_path() { # $1 path
+  [ -n "$1" ] && submodule_paths | grep -qxF -- "$1"
+}
+
+# The branch a submodule's commits go to: the one it is on, else the branch
+# `.gitmodules` names for it, else its remote's default branch.
+submodule_branch() { # $1 path
+  local b name
+  b="$(git -C "$1" symbolic-ref --short -q HEAD 2>/dev/null || true)"
+  if [ -z "$b" ]; then
+    name="$(git config -f .gitmodules --get-regexp '^submodule\..*\.path$' 2>/dev/null | awk -v p="$1" '$2==p {print $1}' | sed 's/^submodule\.//; s/\.path$//' | head -n1)"
+    [ -n "$name" ] && b="$(git config -f .gitmodules --get "submodule.$name.branch" 2>/dev/null || true)"
+  fi
+  if [ -z "$b" ]; then
+    b="$(git -C "$1" symbolic-ref --short -q refs/remotes/origin/HEAD 2>/dev/null || true)"
+    b="${b#origin/}"
+  fi
+  printf '%s' "$b"
+}
+
+# Reattach a detached submodule only if its recorded commit matches the remote
+# branch tip.
+attach_submodule_branch() { # $1 path
+  local p="$1" b head tip
+  git -C "$p" symbolic-ref -q HEAD >/dev/null 2>&1 && return 0
+  b="$(submodule_branch "$p")"
+  [ -n "$b" ] || return 0
+  head="$(git -C "$p" rev-parse -q --verify HEAD 2>/dev/null || true)"
+  tip="$(git -C "$p" rev-parse -q --verify "refs/remotes/origin/$b" 2>/dev/null || true)"
+  [ -n "$head" ] && [ "$head" = "$tip" ] || return 0
+  if git -C "$p" rev-parse -q --verify "refs/heads/$b" >/dev/null 2>&1; then
+    [ "$(git -C "$p" rev-parse "refs/heads/$b")" = "$head" ] && git -C "$p" switch -q "$b" >/dev/null 2>&1
+  else
+    git -C "$p" switch -q -c "$b" --track "origin/$b" >/dev/null 2>&1
+  fi
+  return 0
+}
+
+action_submodule_add() {
+  local req_file="$1" url path branch
+  url=$(jq -r '.args.url // empty' "$req_file")
+  path=$(jq -r '.args.path // empty' "$req_file")
+  branch=$(jq -r '.args.branch // empty' "$req_file")
+  valid_remote_url "$url" || { ERROR=$(err_json BAD_REQUEST "Invalid or unsupported remote URL." "" ""); return 1; }
+  valid_rel_path "$path" || { ERROR=$(err_json BAD_REQUEST "Invalid folder for the submodule." "" ""); return 1; }
+  if [ -n "$branch" ] && ! valid_branch_name "$branch"; then
+    ERROR=$(err_json BAD_REQUEST "Invalid branch name." "" ""); return 1
+  fi
+  if [ -e "$path" ] && [ -n "$(ls -A "$path" 2>/dev/null)" ]; then
+    ERROR=$(err_json BAD_REQUEST "The folder $path already exists and is not empty; a submodule needs an empty or new folder." "" ""); return 1
+  fi
+  local -a args=(submodule add)
+  [ -n "$branch" ] && args+=(-b "$branch")
+  # A local repository typed by the user is allowed; git refuses file:// for
+  # submodules unless told (CVE-2022-39253 is about a .gitmodules someone ELSE
+  # wrote, which `update` below never overrides).
+  local -a pre=()
+  case "$url" in file:///*) pre=(-c protocol.file.allow=always) ;; esac
+  args+=(-- "$url" "$path")
+  if ! run_git_net ${pre[@]+"${pre[@]}"} "${args[@]}"; then
+    ERROR=$(err_json GIT_FAILED "git submodule add failed." "$GIT_OUT" "$(printf '%s' "$GIT_ERR" | redact_url)"); return 1
+  fi
+  collect_status_fields
+  DATA=$(merge_data "$DATA" "$(obj_from_fields submoduleAdded "$path")")
+}
+
+action_submodule_update() {
+  local req_file="$1" path
+  path=$(jq -r '.args.path // empty' "$req_file")
+  local -a only=()
+  if [ -n "$path" ]; then
+    is_submodule_path "$path" || { ERROR=$(err_json BAD_REQUEST "$path is not a submodule of this repository." "" ""); return 1; }
+    only=(-- "$path")
+  fi
+  [ -f .gitmodules ] || { ERROR=$(err_json BAD_REQUEST "This repository has no submodules." "" ""); return 1; }
+  if ! run_git_net submodule update --init --recursive ${only[@]+"${only[@]}"}; then
+    ERROR=$(err_json GIT_FAILED "git submodule update failed." "$GIT_OUT" "$(printf '%s' "$GIT_ERR" | redact_url)"); return 1
+  fi
+  local p
+  while IFS= read -r p; do
+    [ -n "$p" ] || continue
+    [ -z "$path" ] || [ "$p" = "$path" ] || continue
+    attach_submodule_branch "$p"
+  done < <(submodule_paths)
+  collect_status_fields
+}
+
+# Commit in the submodule before staging its pointer. Keep the identity out of
+# logs and results.
+action_submodule_commit() {
+  local req_file="$1" path msg
+  path=$(jq -r '.args.path // empty' "$req_file")
+  msg=$(jq -r '.args.message // empty' "$req_file")
+  is_submodule_path "$path" || { ERROR=$(err_json BAD_REQUEST "$path is not a submodule of this repository." "" ""); return 1; }
+  [ -n "$msg" ] || { ERROR=$(err_json BAD_REQUEST "Commit message is empty." "" ""); return 1; }
+  [ "${#msg}" -le 1000 ] || { ERROR=$(err_json BAD_REQUEST "Commit message is longer than 1000 characters." "" ""); return 1; }
+  [ -e "$path/.git" ] || { ERROR=$(err_json BAD_REQUEST "The submodule $path is not checked out here yet; update it first." "" ""); return 1; }
+  commit_in_submodule "$path" "$msg" || return 1
+  if ! run_git add -- "$path"; then
+    ERROR=$(err_json GIT_FAILED "Staging the submodule's new link failed." "$GIT_OUT" "$GIT_ERR"); return 1
+  fi
+  collect_status_fields
+  DATA=$(merge_data "$DATA" "$(obj_from_fields submoduleCommitted "$SUBMODULE_COMMITTED" submoduleHead "$SUBMODULE_HEAD")")
+}
+
+# Record the new submodule HEAD. Pass the identity through the environment and
+# keep it out of logs and results.
+SUBMODULE_COMMITTED=false
+SUBMODULE_HEAD=""
+commit_in_submodule() { # $1 path, $2 message
+  local path="$1" msg="$2"
+  SUBMODULE_COMMITTED=false; SUBMODULE_HEAD=""
+  if ! run_git -C "$path" add -A; then
+    ERROR=$(err_json GIT_FAILED "git add inside the submodule $path failed." "$GIT_OUT" "$GIT_ERR"); return 1
+  fi
+  git -C "$path" diff --cached --quiet 2>/dev/null && return 0
+  local name email n=${GIT_CONFIG_COUNT:-0} errf="${JSON_TMPDIR:-/tmp}/ngb-subcommit.$$.err"
+  name="$(git config --get user.name 2>/dev/null || true)"
+  email="$(git config --get user.email 2>/dev/null || true)"
+  if [ -n "$name" ] && [ -n "$email" ]; then
+    if ! env GIT_CONFIG_COUNT=$((n + 2)) "GIT_CONFIG_KEY_$n=user.name" "GIT_CONFIG_VALUE_$n=$name" \
+        "GIT_CONFIG_KEY_$((n + 1))=user.email" "GIT_CONFIG_VALUE_$((n + 1))=$email" \
+        git -c core.quotePath=false -C "$path" commit -q -m "$msg" > /dev/null 2> "$errf"; then
+      ERROR=$(err_json GIT_FAILED "git commit inside the submodule $path failed." "" "$(cat "$errf" 2>/dev/null)")
+      rm -f "$errf"; return 1
+    fi
+    rm -f "$errf"
+  elif ! run_git -C "$path" commit -q -m "$msg"; then
+    ERROR=$(err_json GIT_FAILED "git commit inside the submodule $path failed (is a git identity set for this repository?)." "$GIT_OUT" "$GIT_ERR"); return 1
+  fi
+  SUBMODULE_COMMITTED=true
+  SUBMODULE_HEAD="$(git -C "$path" rev-parse HEAD 2>/dev/null || true)"
+}
+
+# Commit edits inside each submodule before staging its new HEAD in the parent.
+SUBMODULES_COMMITTED=""
+commit_inside_submodules() { # $1 message
+  SUBMODULES_COMMITTED=""
+  [ -f .gitmodules ] || return 0
+  local p
+  while IFS= read -r p; do
+    [ -n "$p" ] && [ -e "$p/.git" ] || continue
+    [ -n "$(git -C "$p" status --porcelain 2>/dev/null | head -n 1)" ] || continue
+    commit_in_submodule "$p" "$1" || return 1
+    [ "$SUBMODULE_COMMITTED" = true ] && SUBMODULES_COMMITTED="${SUBMODULES_COMMITTED:+$SUBMODULES_COMMITTED$'\n'}$p"
+  done < <(submodule_paths)
+  return 0
+}
+
+# Push unpublished submodule commits before publishing a parent that refers to
+# them.
+SUBMODULES_PUSHED=""
+push_submodule_commits() {
+  SUBMODULES_PUSHED=""
+  [ -f .gitmodules ] || return 0
+  local p b
+  while IFS= read -r p; do
+    [ -n "$p" ] && [ -e "$p/.git" ] || continue
+    [ -n "$(git -C "$p" rev-list -n1 HEAD --not --remotes 2>/dev/null)" ] || continue
+    b="$(submodule_branch "$p")"
+    if [ -z "$b" ]; then
+      ERROR=$(err_json GIT_FAILED "The submodule $p has commits its remote does not have, and no branch to push them to; this repository was not pushed." "" ""); return 1
+    fi
+    if ! run_git_net -C "$p" push origin "HEAD:refs/heads/$b"; then
+      ERROR=$(err_json GIT_FAILED "Pushing the submodule $p failed, so this repository was not pushed: its link would name a commit nobody else can fetch." "$GIT_OUT" "$(printf '%s' "$GIT_ERR" | redact_url)"); return 1
+    fi
+    SUBMODULES_PUSHED="${SUBMODULES_PUSHED:+$SUBMODULES_PUSHED$'\n'}$p"
+  done < <(submodule_paths)
+  return 0
+}
+
 # ---- untrack and storage maintenance (v14) -------------------------------------
 # The object database only ever grows: every refetch ADDS a full pack (the
 # recovery path copies packs in and deliberately never removes anything), and an
@@ -3353,10 +3562,8 @@ action_untrack_file() {
   valid_rel_path "$path" || { ERROR=$(err_json BAD_REQUEST "Invalid file path." "" ""); return 1; }
   read_protected_paths "$req_file" || return 1
   refuse_if_protected "$path" || return 1
-  # An EXACT index entry, matched with -z (never quoted), for the same reason
-  # unstage-protected matches this way: `valid_rel_path` does not reject glob
-  # characters, and a directory would match its children — in both cases the
-  # action would answer ok having untracked something other than what was named.
+  # Match the exact NUL-delimited index entry. A pathspec could untrack other
+  # files.
   local hit=false f
   while IFS= read -r -d '' f; do
     [ "$f" = "$path" ] && hit=true
@@ -3371,12 +3578,8 @@ action_untrack_file() {
   DATA=$(merge_data "$DATA" "$(obj_from_fields untrackedPath "$path")")
 }
 
-# Read-only: what the object database holds. `count-objects -v` is the cheap
-# truth (loose count/size, packs and their total, and "garbage" — files that
-# are neither objects nor packs, which is where an interrupted fetch's
-# tmp_pack_* lands, with its size). Raw output travels; parsing happens in
-# TypeScript. The pack files are listed by size and name so the report can show
-# what the duplicates actually are.
+# Use count-objects for totals. Resolve names separately when reporting
+# duplicate objects.
 action_maintenance_scan() {
   run_git count-objects -v || { ERROR=$(err_json GIT_FAILED "git count-objects failed." "$GIT_OUT" "$GIT_ERR"); return 1; }
   local counts="$GIT_OUT" packdir packs=""
@@ -3397,14 +3600,8 @@ action_maintenance_scan() {
   DATA=$(merge_data "$DATA" "$(obj_from_fields countObjects "$counts" packFiles "$packs" blobDiskKb "$blob_kb")")
 }
 
-# Remove what holds no data anyone can reach: temporary pack files left by
-# interrupted downloads, and unreachable loose objects past git's own expiry.
-# `git prune` walks refs, reflogs and the index, so nothing they reference is
-# touched, and it collects loose tmp_obj_* itself — but pack-directory garbage
-# is `git gc`'s job (clean_pack_garbage), and gc is not used here (see the
-# section comment), so tmp_* / .tmp-* in the pack directory are removed by
-# hand, on their own one-hour clock (reasoning at the removal). The expire
-# value is a whitelist, not a passthrough: it reaches git as an argument.
+# Limit pruning to abandoned pack downloads and unreachable objects. Validate
+# the expiry against the allowlist before passing it to Git.
 action_maintenance_prune() {
   local req_file="$1" expire
   expire=$(jq -r '.args.expire // "2.weeks.ago"' "$req_file")
@@ -3435,13 +3632,7 @@ action_maintenance_prune() {
   DATA=$(merge_data "$DATA" "$(obj_from_fields countObjects "$counts" removedTmp "$removed")")
 }
 
-# The dedupe: one new pack from everything reachable, redundant packs removed
-# by git itself and only after the new pack is complete, so an interruption
-# leaves the repository whole plus one tmp file the next prune collects. This
-# is the long step, and it needs roughly the repository's real size free while
-# it runs; the plugin says both before starting. `repack` prints no meter when
-# stderr is not a terminal and has no --progress flag, so the note before it is
-# the only narration this step gets — the same deal fsck has.
+# Let Git remove redundant packs only after the new pack is complete.
 action_maintenance_repack() {
   # On a partial clone the repack honours the filter where this git can
   # (2.42+): "everything reachable" there means "everything the filter keeps",
@@ -3476,19 +3667,11 @@ action_maintenance_repack() {
   DATA=$(merge_data "$DATA" "$(obj_from_fields countObjects "$counts" repackFilter "$rfilter")")
 }
 
-# ---- repository footprint (v14): shallow history and partial clone -------------
-# Both are DEVICE decisions: the shallow boundary and the partial-clone marking
-# live inside .git, which git never syncs, so nothing here reaches another
-# device. The settings UI reflects the repository's actual state (status now
-# carries `shallow` and `partialFilter`) and flips only after one of these
-# actions answers ok — a toggle that cannot reach the runner does not move.
+# History depth and partial clone settings are local to this device. Update the
+# toggles only after the runner confirms success.
 
-# Cut this device's history to the newest N commits. The reflog expiry is not
-# optional and the confirmation window says so: reflog entries pin the old
-# commits, and with the reflog kept the cut would free nothing for 90 days —
-# a toggle that visibly does nothing. The user is explicitly discarding old
-# history here, so discarding this device's undo journal over it is the same
-# decision, stated once. Space returns after the maintenance repack.
+# Expire reflogs so the next repack can reclaim history beyond the requested
+# depth. This also removes reflog recovery points.
 action_repo_shallow() {
   local req_file="$1" depth
   depth=$(jq -r '.args.depth // empty' "$req_file")
@@ -3498,10 +3681,8 @@ action_repo_shallow() {
   if [ "$depth" -lt 1 ] || [ "$depth" -gt 100000 ]; then
     ERROR=$(err_json BAD_REQUEST "Depth out of range (1..100000)." "" ""); return 1
   fi
-  # The clone-sized budget, not the 120 s network default: on a real vault the
-  # transfer is small but the negotiation and the local post-processing are
-  # not, and the default `timeout` killed a fetch that had already received
-  # everything — "Receiving objects: 100%, done" followed by the kill.
+  # Use the clone budget. Finalizing a large transfer can exceed 120 seconds
+  # even after progress reaches 100%.
   local saved="$NGB_NET_TIMEOUT" rc=0
   NGB_NET_TIMEOUT="${NGB_CLONE_TIMEOUT:-3600}"
   progress_note "shallow: limiting this device's history to the newest $depth commits"
@@ -3564,26 +3745,24 @@ action_repo_partial_enable() {
   run_git config remote.origin.partialclonefilter blob:none
   run_git config extensions.partialClone origin
   run_git config core.repositoryformatversion 1
-  # Blobs that exist ONLY in unpushed commits have no promisor to come back
-  # from: shedding them is data loss wearing a maintenance icon. Found live —
-  # a filtered repack shed the blobs of a local rescue branch, and every later
-  # walk spammed "remote error: not our ref" trying to fetch what the remote
-  # never had. With anything unpushed, the shed waits; the marking itself is
-  # still safe, because on-demand fetching only ever concerns objects git no
-  # longer holds.
+  # Keep all blobs while any branch has unpublished commits. A remote cannot
+  # restore objects it never received.
   local shed=false prefetched=false gitv unpushed before
   gitv="$(git_version_num)"
   unpushed="$(git rev-list --count --branches --not --remotes 2>/dev/null || echo 0)"
   case "$unpushed" in ''|*[!0-9]*) unpushed=0 ;; esac
   if [ "$unpushed" -gt 0 ]; then
-    progress_note "partial: NOT shedding local content — $unpushed unpushed commit(s) hold data the remote cannot give back; push them (or delete a leftover rescue branch) and run the storage cleanup"
+    progress_note "partial: NOT shedding local content, $unpushed unpushed commit(s) hold data the remote cannot give back; push them (or delete a leftover rescue branch) and run the storage cleanup"
   elif [ "$gitv" -ge 242 ]; then # repack --filter, git 2.42+
     progress_note "partial: shedding blob content the filter no longer keeps (git repack --filter)"
     # "Shed" means the packs got smaller, not that the command returned:
     # git 2.43 and 2.45 answer a filtered repack by moving the filtered
     # content into a pack of its own and deleting none of it.
     before="$(packed_kb)"
-    if run_git repack -a -d --filter=blob:none && [ "$(packed_kb)" -lt "$before" ]; then shed=true; fi
+    # Smaller packs alone do not prove it: several packs folded into one are
+    # smaller too. Something has to be gone that the remote now promises.
+    if run_git repack -a -d --filter=blob:none && [ "$(packed_kb)" -lt "$before" ] &&
+      git rev-list --objects --missing=print --all 2>/dev/null | grep -q '^?'; then shed=true; fi
   fi
   if [ "$gitv" -ge 249 ]; then # git backfill, 2.49+
     progress_note "partial: prefetching the current checkout's content (git backfill --sparse)"
@@ -3593,10 +3772,8 @@ action_repo_partial_enable() {
   DATA=$(merge_data "$DATA" "$(obj_from_fields partialShed "$shed" partialPrefetched "$prefetched")")
 }
 
-# Undo the marking honestly: every promised object is brought back FIRST, and
-# a repository that would be left lying about its own completeness is refused.
-# `.promisor` pack markers go with the config — a stale one lets a later fsck
-# treat that pack's objects as promised rather than missing (the 0.6.4 lesson).
+# Fetch all promised objects before clearing promisor metadata. Leave the
+# partial clone intact if any are missing.
 action_repo_partial_disable() {
   local missing packdir
   missing="$(git rev-list --objects --missing=print --all 2>/dev/null | grep -c '^?' || true)"
@@ -3628,17 +3805,9 @@ action_repo_partial_disable() {
 
 # ---- stale lock removal (v15) --------------------------------------------------
 
-# `.git/index.lock` guards the index while one git process writes; a process
-# the system killed mid-write leaves it behind, and every later operation
-# fails with "another git process seems to be running". Removal is safe only
-# when no process CAN be holding it, so on Termux every process of this uid is
-# killed first, except this runner and its ancestors — the trigger that
-# delivered this request already started a fresh Termux, which is the
-# "restart" half of the repair flow. Off Termux (the e2e sandbox), the kill
-# would take down the test run itself and no other Termux process exists to
-# hold the lock, so only the removal happens.
-# The runner's own parent chain: the processes the kill and the triage both
-# leave alone. Sets KEEP_PIDS as " pid pid … ".
+# Preserve the runner and its ancestors in KEEP_PIDS. On Termux, stop other
+# processes under this UID before removing the index lock. Skip the process
+# sweep in the test sandbox.
 collect_keep_pids() {
   KEEP_PIDS=" "
   local p=$$
@@ -3658,10 +3827,8 @@ stale_lock_path() {
   printf '%s' "$lock"
 }
 
-# Every OTHER process of this uid with its command name — exactly what the
-# stale-lock kill would take down, so the plugin can show it and ask first
-# (v15 killed blind and never said it closes Termux sessions). Sets
-# LIVE_PROCESSES ("pid comm" per line) and LIVE_GIT.
+# List potential lock holders under this UID, excluding the runner and its
+# ancestors.
 collect_live_processes() {
   LIVE_PROCESSES=""; LIVE_GIT=false
   local pid comm etime
@@ -3687,7 +3854,7 @@ action_repair_stale_lock() {
   [ -e "$lock" ] && existed=true
   # The kill is what GUARANTEES nothing holds the lock, and it is skipped only
   # when the plugin's triage saw no live process and the user chose the plain
-  # removal — a corpse from Android stopping Termux needs no execution.
+  # removal: a corpse from Android stopping Termux needs no execution.
   if [ "$skip_kill" != "true" ] && [ -d "/data/data/com.termux" ]; then
     progress_note "unlock: stopping every other Termux process"
     collect_live_processes
@@ -3733,13 +3900,49 @@ action_repair_triage() {
     lockAgeSeconds "$lock_age" \
     liveProcesses "$LIVE_PROCESSES" \
     liveGit "$LIVE_GIT" \
-    previousGitDirs "$prev_gits")")
+    previousGitDirs "$prev_gits" \
+    historyCut "$(history_cut)")")
 }
 
-# ---- repository bootstrap (v11) ------------------------------------------------
-# The missing beginning of the story: a vault that is not a repository yet, or
-# one without a remote. Everything interactive (a PAT, a passphrase) stays in
-# Termux — these actions only do the parts that carry no secret.
+# A shallow boundary can hide the common ancestor with upstream. Only merge-base exit
+# code 1 confirms that no base is visible.
+history_cut() {
+  local gs rc=0
+  gs="$(git rev-parse --git-path shallow 2>/dev/null || true)"
+  if [ -z "$gs" ] || [ ! -f "$gs" ]; then printf 'false'; return 0; fi
+  git rev-parse --verify --quiet HEAD >/dev/null 2>&1 || { printf 'false'; return 0; }
+  has_upstream || { printf 'false'; return 0; }
+  git merge-base HEAD '@{upstream}' >/dev/null 2>&1 || rc=$?
+  case "$rc" in
+    0) printf 'false' ;;
+    1) printf 'true' ;;
+    *) printf '' ;;
+  esac
+}
+
+# Double the depth until the branch and upstream share a base. Deepening does
+# not require reflog expiry.
+action_repair_deepen() {
+  local step=100 round=0 total=0 cut saved="$NGB_NET_TIMEOUT" rc=0
+  cut="$(history_cut)"
+  NGB_NET_TIMEOUT="${NGB_CLONE_TIMEOUT:-3600}"
+  while [ "$cut" = "true" ] && [ "$round" -lt 7 ]; do
+    round=$((round + 1))
+    progress_note "history: fetching $step older commits (round $round)"
+    run_git_net fetch --deepen="$step" origin || { rc=1; break; }
+    total=$((total + step))
+    cut="$(history_cut)"
+    step=$((step * 2))
+  done
+  NGB_NET_TIMEOUT="$saved"
+  if [ "$rc" != 0 ]; then
+    ERROR=$(err_json GIT_FAILED "git fetch --deepen failed." "$GIT_OUT" "$GIT_ERR"); return 1
+  fi
+  collect_status_fields
+  DATA=$(merge_data "$DATA" "$(obj_from_fields historyCut "$cut" deepenedBy "$total")")
+}
+
+# Repository setup leaves credential entry in Termux.
 
 # Allow an hour for a full clone. A real
 # vault over a phone connection outlives fifteen minutes, and the interactive
@@ -3751,11 +3954,8 @@ NGB_CLONE_TIMEOUT="${NGB_CLONE_TIMEOUT:-3600}"
 # exists, or the request/result files show up as untracked changes.
 write_runtime_exclude() {
   local xf line
-  # The line has to be derived, never assumed: a custom Obsidian config
-  # directory is not always ".obsidian", and with the repository INSIDE the
-  # vault the runtime directory is outside the repository altogether — where
-  # the hard-coded default matched nothing and was written anyway, a line git
-  # would never use and a reader would have to explain away (ADR-003).
+  # Derive the exclusion from the vault's actual config path. It may sit outside
+  # the work tree.
   case "$NGB_RUNTIME_DIR" in
     "$NGB_REPO_DIR"/*) line="${NGB_RUNTIME_DIR#"$NGB_REPO_DIR"/}/" ;;
     *) return 0 ;;
@@ -3769,16 +3969,8 @@ write_runtime_exclude() {
   printf '%s\n' "$line" >> "$xf" || true
 }
 
-# Obsidian's trash is at the VAULT root and nothing in this project excluded
-# it, while staging is `git add -A` — so every file that lands there was
-# committed: a note the user deleted in Obsidian, a file the plugin moved out
-# of the way, and the bad one, a file the sparse repair moved out of a
-# PROTECTED path, which sparse hides precisely so it never travels. Do not change what goes to the trash, exclude the
-# trash wherever it is. Skipped entirely when the vault sits outside the
-# repository, where git can never see it and a line would misdescribe the
-# layout. The plugin writes the same line through `exclude-add` for
-# repositories that were set up before this, which is how existing
-# installations get it without a reinstall.
+# Exclude the vault's trash from git add -A, including on existing
+# installations.
 write_trash_exclude() {
   local xf line
   [ -n "$NGB_VAULT_DIR" ] || return 0
@@ -3810,6 +4002,26 @@ exclude_from_outer_profiles() {
       "$outer"/*) ensure_nested_exclusion "$outer" "$NGB_REPO_DIR" "$(config_dir_of_runtime_dir "$NGB_RUNTIME_DIR")" ;;
     esac
   done < <(list_profile_files)
+  exclude_from_unpaired_outer "$NGB_REPO_DIR" "$(config_dir_of_runtime_dir "$NGB_RUNTIME_DIR")"
+}
+
+# Check for an unpaired outer repository too. Leave it untouched if Git refuses
+# access.
+exclude_from_unpaired_outer() { # $1 this repository, $2 its vault's config dir (optional)
+  local d outer="" rel xf
+  d="$(dirname "$1")"
+  while [ -n "$d" ] && [ "$d" != "/" ] && [ "$d" != "." ]; do
+    if [ -d "$d/.git" ]; then outer="$d"; break; fi
+    d="$(dirname "$d")"
+  done
+  [ -n "$outer" ] || return 0
+  rel="${1#"$outer"/}"
+  xf="$outer/.git/info/exclude"
+  if [ -f "$xf" ] && { grep -qxF "/$rel/" "$xf" 2>/dev/null || grep -qxF "/$rel/.git/" "$xf" 2>/dev/null; }; then
+    return 0
+  fi
+  GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="$outer" GIT_CEILING_DIRECTORIES="$(dirname "$outer")" \
+    ensure_nested_exclusion "$outer" "$1" "${2:-}"
 }
 
 # Bring the working tree up to the index without overwriting anything the vault
@@ -3856,14 +4068,8 @@ pick_remote_branch() { # $1 = requested branch or empty
   return 1
 }
 
-# Put the vault's current repository aside instead of destroying it.
-#
-# It may hold commits that exist nowhere else, and a repository is the one kind
-# of data whose loss is invisible: a missing file is noticed today, a missing
-# commit in three weeks. So it is RENAMED (same filesystem, instant, no copy)
-# into the runtime folder, and a small manifest next to it records what it was —
-# size, commits, branch, last commit — so the plugin can describe it later
-# without walking a large directory.
+# Set the old repository aside with its unpublished commits. Record enough
+# detail to identify it without a full directory walk.
 STASHED_GIT=""
 stash_existing_git() {
   local ts name dir commits branch last size
@@ -3930,11 +4136,8 @@ action_init_repo() {
   write_runtime_exclude
   write_trash_exclude
   exclude_from_outer_profiles
-  # A repository created ABOVE its vault (ADR-003) is created FOR that vault:
-  # whatever else already sits at its top level — the siblings a larger vault
-  # or an outer repository owns — is excluded before the first `git add -A`
-  # can sweep it in. Reported as `excludedOutside`. The vault's own folder is
-  # the one thing kept.
+  # When creating a repository above a vault, exclude unrelated top-level
+  # entries before staging.
   HIDE_EXCLUDED=""
   compute_root_offset
   if [ -n "$NGB_VAULT_IN_REPO" ]; then
@@ -3959,7 +4162,7 @@ action_init_repo() {
       init_partial "The commit message is longer than 1000 characters."
       return 1
     fi
-    if ! run_git add -A -- .; then
+    if ! run_git add -A -- . || ! keep_nested_repos_out; then
       init_partial "Staging the vault's files failed."
       return 1
     fi
@@ -4038,14 +4241,8 @@ action_set_remote() {
     localCommits "$local_commits")")
 }
 
-# Take the content of an already configured remote into a repository that has
-# no commits of its own yet. This is what makes "create a repository, then
-# point it at my existing remote" end up in the SAME state as cloning would:
-# same history, same upstream, the vault's own files kept as local changes.
-#
-# It refuses the moment the local side has a history, because then the two are
-# unrelated and no automatic answer is honest — that decision belongs to the
-# user, in Termux, with the options spelled out.
+# Adopt a configured remote only before the first local commit. Leave divergent
+# histories for manual resolution in Termux.
 action_adopt_remote() {
   local req_file="$1" branch picked
   branch=$(jq -r '.args.branch // empty' "$req_file")
@@ -4118,8 +4315,149 @@ persist_clone_credentials() {
   log "CLONE credential.helper store --file=creds/$PROFILE_ID configured for this repository"
 }
 
-# Read branches before cloning. Request HEAD explicitly because --heads omits
-# the symref that identifies the default.
+# Branch operations are local. Remote discovery is a separate read-only request.
+
+BRANCH_FORMAT='%(refname)%09%(objectname:short)%09%(upstream:short)%09%(HEAD)%09%(committerdate:iso-strict)'
+
+emit_branch_list() {
+  run_git for-each-ref --format="$BRANCH_FORMAT" refs/heads refs/remotes || {
+    ERROR=$(err_json GIT_FAILED "Could not list the branches." "$GIT_OUT" "$GIT_ERR"); return 1; }
+  DATA=$(obj_from_fields branchList "$GIT_OUT" currentBranch "$(git symbolic-ref -q --short HEAD 2>/dev/null || true)")
+}
+
+action_branch_list() { emit_branch_list; }
+
+# After a change: the new list and a fresh status in one answer.
+emit_branches_with_status() {
+  local list
+  emit_branch_list || return 1
+  list="$DATA"
+  collect_status_fields
+  DATA=$(merge_data "$DATA" "$list")
+}
+
+refuse_branch_change_mid_operation() {
+  if merge_in_progress || rebase_in_progress; then
+    ERROR=$(err_json CONFLICT "A merge or rebase is in progress. Finish or abort it before changing branches." "" "")
+    # With the files, so the window this opens lists what is left to resolve.
+    DATA=$(obj_from_fields conflicts "$(conflicted_files)")
+    return 1
+  fi
+}
+
+action_branch_create() {
+  local req_file="$1" name from switch
+  name=$(jq -r '.args.name // empty' "$req_file")
+  from=$(jq -r '.args.from // "HEAD"' "$req_file")
+  switch=$(jq -r '.args.switch // false' "$req_file")
+  valid_branch_name "$name" || { ERROR=$(err_json BAD_REQUEST "Invalid branch name." "" ""); return 1; }
+  valid_commitish "$from" || { ERROR=$(err_json BAD_REQUEST "Invalid commit reference." "" ""); return 1; }
+  head_is_born || { ERROR=$(err_json BAD_REQUEST "This repository has no commit yet, so there is nothing to branch from." "" ""); return 1; }
+  if git show-ref --verify -q "refs/heads/$name"; then
+    ERROR=$(err_json BAD_REQUEST "A branch named '$name' already exists." "" ""); return 1
+  fi
+  if [ "$switch" = "true" ]; then
+    refuse_branch_change_mid_operation || return 1
+    run_git switch -c "$name" "$from" || {
+      ERROR=$(err_json GIT_FAILED "Could not create the branch '$name'." "$GIT_OUT" "$GIT_ERR"); return 1; }
+  else
+    run_git branch -- "$name" "$from" || {
+      ERROR=$(err_json GIT_FAILED "Could not create the branch '$name'." "$GIT_OUT" "$GIT_ERR"); return 1; }
+  fi
+  emit_branches_with_status
+}
+
+# `name` is a local branch. When it does not exist yet and `track` names a
+# branch of the remote ("origin/x"), the local one is created to follow it.
+action_branch_switch() {
+  local req_file="$1" name track
+  name=$(jq -r '.args.name // empty' "$req_file")
+  track=$(jq -r '.args.track // empty' "$req_file")
+  valid_branch_name "$name" || { ERROR=$(err_json BAD_REQUEST "Invalid branch name." "" ""); return 1; }
+  refuse_branch_change_mid_operation || return 1
+  if git show-ref --verify -q "refs/heads/$name"; then
+    run_git switch "$name" || {
+      ERROR=$(err_json GIT_FAILED "Could not switch to '$name'. Git keeps a file you changed here when the other branch has a different version of it: commit or discard that change first." "$GIT_OUT" "$GIT_ERR"); return 1; }
+  else
+    if ! valid_branch_name "$track" || ! git show-ref --verify -q "refs/remotes/$track"; then
+      ERROR=$(err_json BAD_REQUEST "There is no branch named '$name'." "" ""); return 1
+    fi
+    run_git switch -c "$name" --track "$track" || {
+      ERROR=$(err_json GIT_FAILED "Could not switch to '$name'. Git keeps a file you changed here when the other branch has a different version of it: commit or discard that change first." "$GIT_OUT" "$GIT_ERR"); return 1; }
+  fi
+  emit_branches_with_status
+}
+
+# Deletes a LOCAL branch. Without `force` git refuses a branch whose commits
+# are on no other branch, and that refusal comes back as BRANCH_NOT_MERGED so
+# the plugin can ask once more before anything is lost.
+action_branch_delete() {
+  local req_file="$1" name force
+  name=$(jq -r '.args.name // empty' "$req_file")
+  force=$(jq -r '.args.force // false' "$req_file")
+  valid_branch_name "$name" || { ERROR=$(err_json BAD_REQUEST "Invalid branch name." "" ""); return 1; }
+  git show-ref --verify -q "refs/heads/$name" || {
+    ERROR=$(err_json BAD_REQUEST "There is no branch named '$name'." "" ""); return 1; }
+  if [ "$(git symbolic-ref -q --short HEAD 2>/dev/null || true)" = "$name" ]; then
+    ERROR=$(err_json BAD_REQUEST "'$name' is the branch you are on. Switch to another branch first." "" ""); return 1
+  fi
+  if [ "$force" = "true" ]; then
+    run_git branch -D -- "$name" || {
+      ERROR=$(err_json GIT_FAILED "Could not delete the branch '$name'." "$GIT_OUT" "$GIT_ERR"); return 1; }
+  elif ! run_git branch -d -- "$name"; then
+    if printf '%s' "$GIT_ERR" | grep -q "not fully merged"; then
+      ERROR=$(err_json BRANCH_NOT_MERGED "'$name' has commits that are on no other branch." "$GIT_OUT" "$GIT_ERR")
+    else
+      ERROR=$(err_json GIT_FAILED "Could not delete the branch '$name'." "$GIT_OUT" "$GIT_ERR")
+    fi
+    return 1
+  fi
+  emit_branches_with_status
+}
+
+# Merge locally without fetching or pushing. Leave conflicts open for resolution
+# as on pull.
+action_branch_merge() {
+  local req_file="$1" name track target current
+  read_protected_paths "$req_file" || return 1
+  require_identity || return 1
+  name=$(jq -r '.args.name // empty' "$req_file")
+  track=$(jq -r '.args.track // empty' "$req_file")
+  valid_branch_name "$name" || { ERROR=$(err_json BAD_REQUEST "Invalid branch name." "" ""); return 1; }
+  refuse_branch_change_mid_operation || return 1
+  current="$(git symbolic-ref -q --short HEAD 2>/dev/null || true)"
+  if [ -z "$current" ]; then
+    ERROR=$(err_json GIT_FAILED "Detached HEAD; switch to a branch before merging into it." "" ""); return 1
+  fi
+  if [ "$current" = "$name" ]; then
+    ERROR=$(err_json BAD_REQUEST "'$name' is the branch you are on." "" ""); return 1
+  fi
+  if git show-ref --verify -q "refs/heads/$name"; then
+    target="refs/heads/$name"
+  elif valid_branch_name "$track" && git show-ref --verify -q "refs/remotes/$track"; then
+    target="refs/remotes/$track"
+  else
+    ERROR=$(err_json BAD_REQUEST "There is no branch named '$name'." "" ""); return 1
+  fi
+  safety_gate || return 1
+  if ! run_git merge --no-edit "$target"; then
+    local merge_out="$GIT_OUT" merge_err="$GIT_ERR"
+    local conf; conf="$(conflicted_files)"
+    if [ -n "$conf" ]; then
+      DATA=$(obj_from_fields conflicts "$conf" pullOutput "$merge_out")
+      ERROR=$(err_json "CONFLICT" "Merging '$name' produced conflicts. Resolve them and commit, or abort the merge." "$merge_out" "$merge_err")
+    else
+      ERROR=$(err_json "GIT_FAILED" "Could not merge '$name'. Git keeps a file you changed here when the merge would change it too: commit or discard that change first." "$merge_out" "$merge_err")
+    fi
+    return 1
+  fi
+  local merge_out="$GIT_OUT"
+  reapply_sparse_if_enabled "after the merge" || return 1
+  safety_gate || return 1
+  emit_branches_with_status
+  DATA=$(merge_data "$DATA" "$(obj_from_fields mergeOutput "$merge_out")")
+}
+
 action_remote_branches() {
   local req_file="$1" url
   url=$(jq -r '.args.url // empty' "$req_file")
@@ -4284,10 +4622,7 @@ action_clone_into_vault() {
     rm -rf "$tmp"
     ERROR=$(err_json GIT_FAILED "The clone produced no repository." "" ""); return 1
   fi
-  # The clone has succeeded, so now — and only now — the vault's existing
-  # repository may be disturbed. Doing it in this order means a clone that
-  # fails (bad URL, no credentials, connection lost) never touches what is
-  # already there.
+  # Keep the existing repository in place until the replacement clone succeeds.
   if [ -e "$NGB_REPO_DIR/.git" ]; then
     if [ "$replace" != "true" ]; then
       rm -rf "$tmp"
@@ -4315,12 +4650,8 @@ action_clone_into_vault() {
   local from_ref="HEAD"
 
   if ! git rev-parse --verify -q HEAD >/dev/null 2>&1; then
-    # HEAD points at a branch that does not exist on the remote. Two very
-    # different reasons: the remote is empty (nothing to do), or the remote's
-    # HEAD is stale — a bare repository created as `master` that only ever
-    # received `main`, which is common and which plain `git clone` also leaves
-    # in this half-state. Pick the branch instead of leaving the vault with a
-    # repository it cannot use.
+    # A missing remote HEAD can mean an empty repository or a deleted default
+    # branch. In the latter case, offer an existing branch.
     if [ -z "$(git for-each-ref refs/remotes/origin 2>/dev/null)" ]; then
       collect_status_fields
       DATA=$(merge_data "$DATA" "$(obj_from_fields cloned "true" branch "$head_branch" empty "true" collisions "")")
@@ -4338,17 +4669,8 @@ action_clone_into_vault() {
     from_ref="refs/remotes/origin/$head_branch"
   fi
 
-  # Which tracked paths already exist here? Those are the only ones a checkout
-  # could destroy, and the user decides what happens to them.
-  #
-  # Whether the repository tracks Obsidian's own configuration directory is
-  # reported too: writing into it while Obsidian is running means the app is
-  # holding an older copy in memory, which is a restart, not a repair.
-  #
-  # The configuration directory is the runtime path with the plugin suffix
-  # stripped, NOT its first path segment: with the vault at `docs/` inside the
-  # repository, the first segment is `docs` — the whole vault — and the clone
-  # then warned that it tracks the user's notes (ADR-003).
+  # Check tracked paths for collisions relative to the actual vault, including
+  # its config directory.
   local collisions="" f config_dir="" config_abs config_tracked=false
   config_abs="$(config_dir_of_runtime_dir "$NGB_RUNTIME_DIR")"
   if [ -n "$config_abs" ]; then
@@ -4365,21 +4687,8 @@ action_clone_into_vault() {
     fi
   done < <(git ls-tree -r --name-only "$from_ref")
 
-  # Two git commands, no file moves, and the vault's own files are never
-  # written over:
-  #
-  #   1. `git reset HEAD` puts the repository's tree into the INDEX and leaves
-  #      the working tree exactly as it is. Files the vault already had now
-  #      differ from the index, which is precisely "a local change".
-  #   2. Everything the vault does NOT have shows up as deleted-in-worktree;
-  #      writing only those paths out of the index materializes the rest of the
-  #      repository without touching a single existing file.
-  #
-  # What the user ends up with is a complete checkout plus their own versions
-  # of the overlapping files, listed in the panel as ordinary modifications —
-  # with a diff to look at, and per-file discard to take the repository's
-  # version instead. No blind up-front choice, and nothing moved anywhere it
-  # would have to be fished back out of.
+  # Reset only the index, then restore missing files from it. Existing vault
+  # files remain as local changes that can be reviewed individually.
   local mrc=0
   materialize_from_ref "$from_ref" || mrc=$?
   if [ "$mrc" = "1" ]; then return 1; fi
@@ -4401,10 +4710,23 @@ action_clone_into_vault() {
       "" "$(printf '%s' "$MATERIALIZE_ERR" | redact_url)")
     return 1
   fi
+  # Check out the recorded submodule commits. A failed update can be retried
+  # independently.
+  local subs_ready="" p
+  if [ -f .gitmodules ]; then
+    if run_git_net submodule update --init --recursive; then
+      subs_ready=true
+      while IFS= read -r p; do [ -n "$p" ] && attach_submodule_branch "$p"; done < <(submodule_paths)
+    else
+      subs_ready=false
+      log "CLONE submodules not checked out: $(printf '%s' "$GIT_ERR" | redact_url | tail -n 2 | tr '\n' ' ')"
+    fi
+  fi
   collect_status_fields
   DATA=$(merge_data "$DATA" "$(obj_from_fields \
     cloned "true" branch "$head_branch" collisions "$collisions" \
-    configDirTracked "$config_tracked" previousGit "$STASHED_GIT" stagedExisting "$staged_existing")")
+    configDirTracked "$config_tracked" previousGit "$STASHED_GIT" stagedExisting "$staged_existing" \
+    submodulesReady "$subs_ready")")
 }
 
 # ---- request processing ------------------------------------------------------
@@ -4493,7 +4815,7 @@ process_request() {
     return
   fi
 
-  DATA='null'; ERROR='null'
+  DATA='null'; ERROR='null'; NESTED_LEFT_OUT=""
   local ok=true ec=0
   # From here on stderr is streamed where the plugin can watch it. Started after
   # every rejection above, so a request that never ran leaves no stream to read.
@@ -4521,11 +4843,20 @@ process_request() {
     repair-stale-lock)     action_repair_stale_lock "$req_file" || { ok=false; ec=1; } ;;
     repair-triage)         action_repair_triage || { ok=false; ec=1; } ;;
     untrack-file)          action_untrack_file "$req_file" || { ok=false; ec=1; } ;;
+    branch-list)           action_branch_list || { ok=false; ec=1; } ;;
+    branch-create)         action_branch_create "$req_file" || { ok=false; ec=1; } ;;
+    branch-switch)         action_branch_switch "$req_file" || { ok=false; ec=1; } ;;
+    branch-delete)         action_branch_delete "$req_file" || { ok=false; ec=1; } ;;
+    branch-merge)          action_branch_merge "$req_file" || { ok=false; ec=1; } ;;
     maintenance-scan)      action_maintenance_scan || { ok=false; ec=1; } ;;
     maintenance-prune)     action_maintenance_prune "$req_file" || { ok=false; ec=1; } ;;
     maintenance-repack)    action_maintenance_repack || { ok=false; ec=1; } ;;
     repo-shallow)          action_repo_shallow "$req_file" || { ok=false; ec=1; } ;;
     repo-unshallow)        action_repo_unshallow || { ok=false; ec=1; } ;;
+    repair-deepen)         action_repair_deepen || { ok=false; ec=1; } ;;
+    submodule-add)         action_submodule_add "$req_file" || { ok=false; ec=1; } ;;
+    submodule-update)      action_submodule_update "$req_file" || { ok=false; ec=1; } ;;
+    submodule-commit)      action_submodule_commit "$req_file" || { ok=false; ec=1; } ;;
     repo-partial-enable)   action_repo_partial_enable || { ok=false; ec=1; } ;;
     repo-partial-disable)  action_repo_partial_disable || { ok=false; ec=1; } ;;
     abort-merge)           action_abort_merge || { ok=false; ec=1; } ;;
@@ -4558,6 +4889,7 @@ process_request() {
     gitignore-add)         action_gitignore_add "$req_file" || { ok=false; ec=1; } ;;
     gitignore-remove)      action_gitignore_remove "$req_file" || { ok=false; ec=1; } ;;
     gitignore-list)        action_gitignore_list || { ok=false; ec=1; } ;;
+    check-ignore)          action_check_ignore "$req_file" || { ok=false; ec=1; } ;;
     init-repo)             action_init_repo "$req_file" || { ok=false; ec=1; } ;;
     set-remote)            action_set_remote "$req_file" || { ok=false; ec=1; } ;;
     clone-into-vault)      action_clone_into_vault "$req_file" || { ok=false; ec=1; } ;;
@@ -4576,7 +4908,7 @@ process_request() {
   if [ "$ok" = false ] && [ "$PROFILE_STATE" = "ready" ]; then
     case "$action" in
       # Read-only, or already collecting status themselves.
-      ping|status|diagnostics|verify-sparse-safety|file-log|repo-log|show-file-at-commit|diff-file|exclude-list|gitignore-list|maintenance-scan|repair-triage) ;;
+      ping|status|diagnostics|verify-sparse-safety|file-log|repo-log|show-file-at-commit|diff-file|exclude-list|gitignore-list|check-ignore|branch-list|maintenance-scan|repair-triage) ;;
       *)
         error_data="$DATA"
         collect_status_fields
@@ -4590,7 +4922,12 @@ process_request() {
   # a long fetch's output down. The 24 h sweep below takes it.
   progress_note "$action finished (ok=$ok)"
   NGB_PROG_FILE=""
+  if [ -n "$NESTED_LEFT_OUT" ]; then
+    [ "$DATA" = "null" ] || [ -z "$DATA" ] && DATA='{}'
+    DATA=$(merge_data "$DATA" "$(obj_from_fields nestedExcluded "$NESTED_LEFT_OUT")")
+  fi
 
+  [ "$ok" = true ] || ERROR="$(explain_promisor_failure "$ERROR")"
   write_result "$id" "$action" "$ok" "$ec" "$DATA" "$ERROR" "$started"
   log "DONE $id action=$action ok=$ok"
   json_cleanup
@@ -4604,11 +4941,8 @@ cleanup_old() {
   # Progress streams are kept past their request so the log bundle can pick them
   # up, which means nothing else would ever remove them.
   [ -n "$PROG_DIR" ] && find "$PROG_DIR" -maxdepth 1 -type f -mmin +1440 -delete 2>/dev/null || true
-  # A clone that was killed mid-flight (Android stopping Termux) leaves its
-  # working directory behind. Nothing records that a clone finished — the
-  # repository being in place IS the record — so a leftover here is by
-  # definition unfinished and can go. Only after a day, so a clone still
-  # running in another invocation is never pulled out from under it.
+  # Reclaim abandoned clone directories only after ruling out another active
+  # invocation.
   if [ -n "$NGB_RUNTIME_DIR" ] && [ -n "$(find "$NGB_RUNTIME_DIR/clone-tmp" -maxdepth 0 -mmin +1440 2>/dev/null)" ]; then
     log "CLEANUP removing an abandoned clone working directory"
     rm -rf "$NGB_RUNTIME_DIR/clone-tmp"
@@ -4645,15 +4979,8 @@ acquire_lock() {
 
 acquire_lock
 
-# One line on stdout for the companion app's probe: Termux returns stdout in
-# the RUN_COMMAND result bundle, so the setup screen can learn the CURRENT
-# runner version right after an update instead of waiting for Obsidian to
-# reopen it. Plugin-triggered runs have no result receiver — stdout is simply
-# discarded there. An interactive run frames the line in dashes so a person
-# scrolling the install output can find the version at a glance (v17); the
-# companion's regex matches the line itself and does not care.
-# Cyan in interactive runs so the version stands out of the narration (yellow is reserved for profile ids); the codes are empty without a terminal, and the companion's
-# regex is unanchored, so the probe match survives either way.
+# Termux returns stdout in the RUN_COMMAND result. Keep the probe on one line so
+# the companion can find it among other output.
 [ "$NGB_INTERACTIVE" = 1 ] && echo "$NGB_CI_SEP"
 echo "${NGB_CI_CYAN}NGB_RUNNER_VERSION=$RUNNER_VERSION${NGB_CI_OFF}"
 [ "$NGB_INTERACTIVE" = 1 ] && echo "$NGB_CI_SEP"
@@ -4709,7 +5036,7 @@ answer_unusable_profile() {
     token=$(jq -r '.token // empty' "$f" 2>/dev/null)
     if valid_id "$id" && [ "$token" = "$NGB_TOKEN" ]; then
       write_result "$id" "${action:-unknown}" false 1 'null' \
-        "$(err_json REPO_MISSING "$PROFILE_UNHEALTHY_REASON" "" "")" "$started"
+        "$(err_json "$PROFILE_UNHEALTHY_CODE" "$PROFILE_UNHEALTHY_REASON" "" "")" "$started"
     fi
     mv "$f" "$DONE_DIR/" 2>/dev/null || rm -f "$f"
     json_cleanup
@@ -4790,23 +5117,11 @@ for i in "${!HEALTHY_REPOS[@]}"; do
       "${HEALTHY_REPOS[$i]}"/*) ensure_nested_exclusion "${HEALTHY_REPOS[$i]}" "${HEALTHY_REPOS[$j]}" "${HEALTHY_CFGS[$j]}" ;;
     esac
   done
+  exclude_from_unpaired_outer "${HEALTHY_REPOS[$i]}" "${HEALTHY_CFGS[$i]}"
 done
 
-# --- pass 2: drain every queue, globally oldest first --------------------------
-# Request ids embed a UTC timestamp, so sorting by file name orders the work
-# across profiles chronologically. One request at a time, as before.
-#
-# The queue is RE-SCANNED after each drain rather than snapshotted once: a
-# request queued while this runner works (its trigger bounces off the
-# single-instance lock and its runner exits without processing) used to wait
-# for the NEXT trigger, which on a phone may never come — the plugin times out
-# at 200 s while the request sits there. One device day produced three real
-# hangs of exactly this shape: a pull queued behind a seven-minute
-# repair-refetch, the installer's self-test ping, and two morning timeouts
-# behind a slow network pull. Bounded, so vaults that queue faster than the
-# runner drains cannot keep this one-shot process alive forever; whatever
-# remains after the budget waits for the next trigger, as everything did
-# before.
+# Request IDs start with UTC timestamps. Drain the oldest requests across all
+# queues and defer overflow to the next trigger.
 DRAIN_PASS=0
 while :; do
   DRAIN_PASS=$((DRAIN_PASS + 1))

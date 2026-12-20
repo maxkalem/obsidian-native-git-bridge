@@ -17,15 +17,8 @@ function label(code: string): string {
 }
 
 /**
- * One line of the worktree listing, as a phrase that names BOTH columns when
- * they disagree.
- *
- * The old version read only the index column, so an `AD` entry — added to the
- * index, then removed from the worktree by `sparse-checkout reapply` — printed
- * as plain "added", twice (once here and once from the staged diff). The modal
- * then offered "Delete files locally" for a file that was not on disk at all,
- * the delete silently moved nothing, and the check kept blocking. Saying what
- * git actually reported is what leaves the state repairable.
+ * Show both status columns when index and work tree disagree so the repair
+ * target is clear.
  */
 function worktreeLabel(index: string, worktree: string): string {
   // "??" and "UU" put the SAME code in both columns; they describe one state,
@@ -97,19 +90,8 @@ export interface SparseRepairPlan {
   /** Paths to drop from the index (`git rm --cached`). */
   unstage: string[];
   /**
-   * Conflicted paths inside a protected directory, to be reset to the committed
-   * version.
-   *
-   * They used to sit in `blocked`, and that was a loop with no way out of it:
-   * the sync is blocked by the sparse gate, the merge cannot be committed while
-   * a path is unmerged, this repair refused to touch it, and resolving it is
-   * refused too — deliberately — because it is inside a protected path. So the
-   * user pressed sync, repaired, pressed sync, repaired.
-   *
-   * `git reset -- <path>` restores the entry from HEAD and drops the conflict.
-   * Nothing on disk is touched and nothing committed is lost: HEAD's version is
-   * exactly what a sparse-hidden path should have, because this device never
-   * edits those files.
+   * Reset protected conflicts to HEAD in the index only. The conflict UI cannot
+   * edit protected paths.
    */
   resolveToHead: string[];
   /** Paths the plugin refuses to touch, with why. */
@@ -133,17 +115,8 @@ export function planSparseRepair(report: SparseSafetyReport): SparseRepairPlan {
       (v) => v.source === "worktree" && v.index === "." && v.worktree !== "." && v.worktree !== "?"
     );
 
-    // Unmerged paths belong to the conflict UI, never to this repair. `AA`
-    // (both added) and `AU` (added by us) carry an "A" in the index column, so
-    // the plain "is it an addition" test below reads them as ordinary staged
-    // additions — and trashing the file plus dropping the index entry of a path
-    // that is mid-conflict destroys the merge state. Any "U" in either column,
-    // or "A" in both, is a conflict.
-    // `DD` (both deleted) is unmerged for the same reason `AA` is: git reports
-    // an unmerged path with the same letter in both columns and no `U` at all.
-    // It used to fall through to the "tracked in HEAD" branch and be declared
-    // unrepairable, which was true of the repair it was offered and false of
-    // the one it needed.
+    // Treat AA and AU as conflicts. A leading A alone does not imply an ordinary
+    // staged addition.
     const unmerged = vs.some(
       (v) =>
         v.index === "U" ||
@@ -164,11 +137,18 @@ export function planSparseRepair(report: SparseSafetyReport): SparseRepairPlan {
       plan.resolveToHead.push(path);
       continue;
     }
+    // Restore index-only changes from HEAD and hide them again. Any file change
+    // on disk, including an untracked copy, needs confirmation.
+    const diskChanged = vs.some((v) => v.worktree !== undefined && v.worktree !== ".");
+    if (tracked && !diskChanged) {
+      plan.unstage.push(path);
+      continue;
+    }
     if (tracked) {
       plan.blocked.push({
         path,
         reason:
-          "tracked in the last commit — removing it here would create the staged deletion this check blocks",
+          "tracked in the last commit: removing it here would create the staged deletion this check blocks",
       });
       continue;
     }
@@ -187,7 +167,7 @@ export function planSparseRepair(report: SparseSafetyReport): SparseRepairPlan {
     if (!onDisk && !inIndex) {
       // Neither column offers a handle: report it rather than pretend the
       // button did something. "Moved 0 files" was exactly that pretence.
-      plan.blocked.push({ path, reason: "not on disk and not in the index — resolve it in Termux" });
+      plan.blocked.push({ path, reason: "not on disk and not in the index: resolve it in Termux" });
     }
   }
   return plan;

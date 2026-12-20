@@ -1,13 +1,8 @@
 import { formatSize } from "./previousRepos";
 
 /**
- * What `git count-objects -v` reports about the object database, parsed.
- *
- * The sizes are KiB, as git prints them (`size`, `size-pack`, `size-garbage`).
- * "Garbage" is git's own word for files under `.git/objects` that are neither
- * valid loose objects nor valid packs — which is exactly where an interrupted
- * fetch's multi-gigabyte `tmp_pack_*` lands, so the field is load-bearing for
- * the cleanup report rather than a curiosity.
+ * Git reports sizes in KiB. Keep loose and packed counts separate for the
+ * cleanup estimate.
  */
 export interface ObjectStats {
   looseCount: number;
@@ -89,7 +84,7 @@ export function decideStorageOffer(opts: {
     };
   }
   // Several packs holding a lot: a repack merges them, and how much that
-  // frees is not knowable until it runs — so the number offered is the total
+  // frees is not knowable until it runs, so the number offered is the total
   // and the caller has to say it is an upper bound, never a promise.
   if (stats.packCount >= 3 && stats.packKb >= 5 * OFFER_FLOOR_KB) {
     return {
@@ -116,13 +111,8 @@ export function parsePackFiles(raw: string): PackFile[] {
 }
 
 /**
- * The lines the confirmation window shows before anything runs. Pure, so the
- * numbers a user says yes to are the numbers a test asserted.
- *
- * The headroom line states repack's real requirement: the new pack is written
- * while every old one still exists, so the peak is roughly today's size plus
- * the deduplicated size — and the deduplicated size is not knowable up front,
- * so the reachable in-pack total stands in for it as the honest estimate.
+ * Use the packed total as an estimate when individual pack sizes are
+ * unavailable.
  */
 export function maintenanceReportLines(
   s: ObjectStats,
@@ -143,7 +133,7 @@ export function maintenanceReportLines(
     // cause is unconfirmed, so warn before cleanup without attributing the loss to a
     // specific operation.
     lines.push(
-      "This repository keeps a SHALLOW history. On one device, a cleanup of a shallow repository was followed by objects going missing from its history — the cause is not established, and everything was recoverable from the remote because it had all been pushed. Push anything unpushed before running this here."
+      "This repository keeps a SHALLOW history. On one device, a cleanup of a shallow repository was followed by objects going missing from its history: the cause is not established, and everything was recoverable from the remote because it had all been pushed. Push anything unpushed before running this here."
     );
   }
   if (rescueBranches.length > 0) {

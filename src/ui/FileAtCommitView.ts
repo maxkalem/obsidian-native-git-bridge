@@ -18,13 +18,8 @@ export interface FileAtCommitActions {
 }
 
 /**
- * One file, whole, as of one commit — in an Obsidian PANE. It answers the
- * same question the "File at commit" modal used to (the whole file at one
- * commit, not a comparison), moved into a pane: a modal cannot sit beside the note being edited, and this
- * reads as reference material, not as an interruption.
- *
- * Rendering is the diff table's own markup with one number column, always
- * wrapped — the same shape the modal used, so styles.css already covers it.
+ * Open the complete file at a commit in a workspace pane. Reuse the modal's
+ * markup for styling.
  */
 export class FileAtCommitView extends ItemView {
   private atState: FileAtCommitState | null = null;

@@ -73,11 +73,8 @@ describe("the confirmation report and the verdict", () => {
   });
 
   it("warns on a SHALLOW repository, and states the correlation as a correlation", () => {
-    // A real device verified clean right after its history was shortened and,
-    // three days later with prune + repack the only object operations in
-    // between, had 490 objects referenced and absent. The mechanism is not
-    // established — neither obvious candidate reproduces on the sandbox's git
-    // 2.34, and the device runs 2.55 — so the line must not claim a cause.
+    // Report what Git measured without guessing the cause from a
+    // version-dependent result.
     const withShallow = maintenanceReportLines(before, [], true).join(" ");
     expect(withShallow).toContain("SHALLOW");
     expect(withShallow).toContain("the cause is not established");

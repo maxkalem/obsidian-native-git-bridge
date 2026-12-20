@@ -3,7 +3,14 @@ import * as fs from "node:fs";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
-import { DesktopBridge, parseGitProcesses, vaultOffset, type NodeParts } from "../src/desktop/desktopBridge";
+import {
+  DesktopBridge,
+  parseDesktopLayout,
+  parseGitProcesses,
+  vaultOffset,
+  type DesktopLayout,
+  type NodeParts,
+} from "../src/desktop/desktopBridge";
 import type { Exec } from "../src/desktop/gitExec";
 import type { DesktopOs } from "../src/desktop/gitLocator";
 import { loginCandidates } from "../src/desktop/loginProbe";
@@ -24,7 +31,7 @@ const realExec: Exec = (file, args, opts = {}) =>
 
 const node: NodeParts = { exec: realExec, fs, path, env: process.env };
 
-function req(action: string): BridgeRequest {
+function req(action: string, args: Record<string, unknown> = {}): BridgeRequest {
   return {
     protocolVersion: 1,
     id: "r-20261210T101500Z-desk01",
@@ -32,7 +39,7 @@ function req(action: string): BridgeRequest {
     action: action as BridgeAction,
     createdAt: "2026-12-10T10:15:00.000Z",
     timeoutSeconds: 60,
-    args: {},
+    args,
   };
 }
 
@@ -186,5 +193,66 @@ describe("parseGitProcesses", () => {
   it("has nothing to say about an empty or unreadable list", () => {
     expect(parseGitProcesses("win32", "", now)).toEqual([]);
     expect(parseGitProcesses("darwin", "ps: illegal option", now)).toEqual([]);
+  });
+});
+
+describe("the stored layout", () => {
+  it("reads the three choices and takes anything else for the old behaviour", () => {
+    expect(parseDesktopLayout(null)).toEqual({ kind: "auto" });
+    expect(parseDesktopLayout('{"kind":"vault"}')).toEqual({ kind: "vault" });
+    expect(parseDesktopLayout('{"kind":"above","levels":2}')).toEqual({ kind: "above", levels: 2 });
+    expect(parseDesktopLayout('{"kind":"inside","folder":"Work/project/"}')).toEqual({ kind: "inside", folder: "Work/project" });
+    expect(parseDesktopLayout('{"kind":"above","levels":9}')).toEqual({ kind: "auto" });
+    expect(parseDesktopLayout('{"kind":"inside","folder":"../out"}')).toEqual({ kind: "auto" });
+    expect(parseDesktopLayout('{"kind":"inside","folder":"/abs"}')).toEqual({ kind: "auto" });
+    expect(parseDesktopLayout("not json")).toEqual({ kind: "auto" });
+  });
+});
+
+// The wizard's three places on a computer (0.7.0), with the real git: the
+// repository is looked for where the layout says and nowhere else.
+describe.skipIf(!haveGit)(`DesktopBridge layouts on this machine (${hostOs})`, { timeout: 60_000 }, () => {
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(tmpdir(), "ngb-layout-")));
+  const outer = path.join(root, "Outer");
+  const vault = path.join(outer, "Vault");
+  fs.mkdirSync(path.join(vault, "Inner"), { recursive: true });
+  const git = (cwd: string, ...args: string[]): string =>
+    execFileSync("git", ["-c", "user.name=T", "-c", "user.email=t@example.com", ...args], { cwd, encoding: "utf8" });
+  git(outer, "init", "-q", "-b", "main");
+  fs.writeFileSync(path.join(vault, "note.md"), "n\n");
+  const at = (layout: DesktopLayout) => new DesktopBridge(hostOs, vault, () => "", node, ".obsidian/plugins/x/runtime", () => layout);
+
+  afterAll(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  it("auto finds the outer repository, as before", async () => {
+    const f = await at({ kind: "auto" }).discover();
+    expect(path.relative(f.repoDir, outer)).toBe("");
+    expect(f.vaultInRepo).toBe("Vault");
+  });
+
+  it("vault does not take the outer repository for the vault's own", async () => {
+    const f = await at({ kind: "vault" }).discover();
+    expect(f.repoDir).toBe("");
+    expect(path.relative(f.targetDir!, vault)).toBe("");
+  });
+
+  it("above 1 is the outer repository, with the vault's place in it", async () => {
+    const f = await at({ kind: "above", levels: 1 }).discover();
+    expect(path.relative(f.repoDir, outer)).toBe("");
+    expect(f.vaultInRepo).toBe("Vault");
+  });
+
+  it("inside creates the repository in its folder, and status speaks of that folder", async () => {
+    const bridge = at({ kind: "inside", folder: "Inner/Repo" });
+    expect((await bridge.discover()).repoDir).toBe("");
+    const made = await bridge.run(req("init-repo", { branch: "main" }));
+    expect(made.ok, JSON.stringify(made.error)).toBe(true);
+    expect(fs.existsSync(path.join(vault, "Inner", "Repo", ".git"))).toBe(true);
+    fs.writeFileSync(path.join(vault, "Inner", "Repo", "in.md"), "x\n");
+    const st = await bridge.run(req("status"));
+    expect(st.ok).toBe(true);
+    expect(st.data!["repoInVault"]).toBe("Inner/Repo");
+    expect(st.data!["vaultInRepo"]).toBe("");
+    expect(st.data!["branchInfo"]).toContain("? in.md");
   });
 });

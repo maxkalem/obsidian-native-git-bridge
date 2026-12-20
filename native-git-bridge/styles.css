@@ -24,17 +24,10 @@
   overflow-y: auto; overflow-x: hidden;
   box-sizing: border-box;
 }
-/* Obsidian gives `.view-content` a bottom padding on mobile so an editor's
-   text clears the on-screen keyboard; measured at 358px on a device with the
-   keyboard up. This panel has no text input at all — every field it owns lives
-   in a modal — and with `height: 100%` under border-box that padding is taken
-   OUT of the content box, so the whole layout was pushed up and a dead band
-   sat under the bottom bar.
-   It was invisible before only because the panel scrolled as one piece and the
-   band fell past the end of the scroll.
-   Written as `.view-content.ngb-status-view` rather than with `!important`:
-   that matches the specificity of the app's own `.mod-… .view-content` rule,
-   and a plugin's stylesheet is applied after the app's. */
+/*
+ * Override Obsidian's mobile editor padding so the panel can use the space above
+ * the keyboard.
+ */
 .view-content.ngb-status-view { padding-bottom: 0; }
 /* Room to scroll PAST the last line, in the panes that scroll their own
    content and have no bottom bar under it. Without it the final rows stop level
@@ -77,7 +70,7 @@
   flex: 1 1 auto; min-height: 0;
   overflow-y: auto; overflow-x: hidden;
   /* Momentum scrolling and no scroll chaining into the panel's own last-resort
-     scrollbar, or into the workspace behind it — on Android an overscroll there
+     scrollbar, or into the workspace behind it: on Android an overscroll there
      turned into a sidebar swipe. */
   overscroll-behavior: contain;
 }
@@ -105,11 +98,7 @@
   margin-bottom: 0;
   flex-wrap: nowrap;
 }
-/* The history panel has ONE control where the status panel has eight. The
-   status toolbar is `space-between` across the full width on a phone, so its
-   refresh sits hard right — and a lone button under the same rule would sit
-   hard LEFT, which is the opposite corner. Pin it where the other panel's
-   refresh is, since the two sit in the same sidebar slot. */
+/* Align the single history control with Refresh in the status toolbar. */
 .ngb-history-view .ngb-sv-footbar .ngb-sv-toolbar,
 .ngb-output-view .ngb-sv-footbar .ngb-sv-toolbar { justify-content: flex-end; }
 .ngb-sv-icon { color: var(--text-muted); }
@@ -221,6 +210,13 @@
   color: var(--text-faint); font-size: var(--font-smaller);
   flex: 0 0 auto; margin-left: var(--size-4-1);
 }
+/* Submodules: a package mark on the row, the state in words; a state that asks
+   for something (not downloaded, another version, changed inside) in the
+   accent colour. The state may truncate, the folder name keeps its room. */
+.ngb-sv-submodule-icon { display: inline-flex; flex: 0 0 auto; color: var(--text-muted); }
+.ngb-sv-submodule-icon svg { width: var(--icon-xs); height: var(--icon-xs); }
+.ngb-sv-submodule-state { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ngb-sv-submodule-attn { color: var(--text-accent); }
 /* The "N of M shown" control. In list layout it sits at the end of the group; in
    tree layout one appears inside each folder that stopped short, indented with
    the files it belongs to and therefore carrying `.ngb-sv-file` as well. Reads
@@ -290,8 +286,8 @@
      truncated, which answers nothing. */
   max-width: 80vw; white-space: normal; overflow-wrap: anywhere;
 }
-/* One line per fact. A move is three of them — where it was, an arrow, where it
-   is now — because the two paths of a rename differ in one place and running
+/* One line per fact. A move is three of them, where it was, an arrow, where it
+   is now, because the two paths of a rename differ in one place and running
    them together is what hides it. */
 .ngb-reveal-line { font-family: var(--font-monospace); font-size: var(--font-smaller); }
 .ngb-reveal-arrow {
@@ -312,6 +308,8 @@
 .ngb-sv-row-chevron { flex: 0 0 auto; display: inline-flex; align-items: center; padding-right: var(--size-2-2); cursor: pointer; }
 .ngb-sv-row-chevron svg { width: var(--icon-s, 16px); height: var(--icon-s, 16px); }
 .ngb-code-D { color: var(--text-error); }
+/* The same yellow the file explorer's M has, so one letter is one colour everywhere. */
+.ngb-code-M, .ngb-code-R { color: var(--text-warning, #e0ac00); }
 .ngb-code-A, .ngb-code-\? { color: var(--text-success, #08b94e); }
 .ngb-code-U { color: var(--text-error); font-weight: 700; }
 
@@ -485,6 +483,21 @@ body.is-mobile { --ngb-btn-gap: var(--size-4-4); }
   margin-top: var(--ngb-btn-gap);
 }
 .ngb-buttons-top { justify-content: flex-start; margin: 0 0 var(--size-4-2); }
+/* A label longer than the window wraps inside its button. The app keeps every
+   button on one line at a fixed height, so "Delete ngb-rescue-<timestamp>" ran
+   past the right edge of a 360 dp window and lost its last letters. */
+.ngb-buttons button {
+  max-width: 100%; min-width: 0;
+  height: auto; min-height: var(--input-height);
+  white-space: normal; overflow-wrap: anywhere; text-align: center;
+}
+/* The title of a window on a phone. The app holds it to one line and cuts
+   what does not fit, with the close button drawn over the cut: "A repair
+   backup branch is sti". Here it wraps, and stays clear of that button. */
+.is-phone .modal.ngb-modal .modal-title {
+  white-space: normal; overflow: visible; text-overflow: clip; overflow-wrap: anywhere;
+  max-width: calc(100% - 2 * var(--touch-size-m, 44px));
+}
 
 /* Install command block: must wrap inside narrow settings panes */
 .ngb-cmd {
@@ -559,6 +572,12 @@ body.is-mobile { --ngb-btn-gap: var(--size-4-4); }
 /* The ? in the commit window's corner (mirrors the mobile action button's
    top-left slot on the OTHER side). */
 .ngb-msg-help { position: absolute; top: var(--size-4-2); left: var(--size-4-2); }
+/* Where the title starts at the left edge it ran under the ?. It begins
+   after the button now, a button gap away. A phone centres its title and
+   is left as it was. */
+body:not(.is-phone) .modal.ngb-modal.ngb-has-help .modal-title {
+  padding-inline-start: calc(var(--icon-size, 18px) + var(--ngb-btn-gap));
+}
 /* The variables modal: token + copy on one line, the meaning under it. */
 .ngb-var-row { margin-top: var(--size-4-2); }
 .ngb-var-head { display: flex; align-items: center; gap: var(--size-4-1); }
@@ -626,12 +645,10 @@ body.is-mobile { --ngb-btn-gap: var(--size-4-4); }
    (.d2h-code-wrapper): they follow vertical scrolling with their rows and
    stick to the left edge only while scrolling horizontally. */
 
-/* Defaults. The deleted-character highlight is a solid #AA1414: the
-   translucent red it replaced washed out against the row tint on a phone and
-   the changed characters were the hardest part of the line to find. Its text
-   goes white for the same reason — dark theme text on that red is thin, light
-   theme text on it is unreadable. All four are overridable per theme from the
-   settings ("custom colours"), which writes them inline on the pane. */
+/*
+ * Use a solid deletion color so it stays legible on both themes. Custom colors
+ * override these defaults.
+ */
 .ngb-diff-view {
   --ngb-diff-del-bg: rgba(255, 71, 80, 0.25);
   --ngb-diff-del-hl: #AA1414;
@@ -654,17 +671,13 @@ body.is-mobile { --ngb-btn-gap: var(--size-4-4); }
   font-size: var(--font-smaller);
   min-width: 100%;
 }
-/* Compact sticky gutter: old + new number side by side (unchanged rows show
-   equal numbers on one line), and the +/- prefix relocated HERE by DiffView,
-   so it never scrolls or wraps with the text. One number per line — a wrapped
-   continuation has no gutter of its own because the whole table row wraps. */
+/*
+ * Keep both line numbers and the change marker in a single sticky gutter when
+ * text wraps.
+ */
 .ngb-diff-view .d2h-code-linenumber {
   position: sticky; left: 0; z-index: 1;
-  /* The measured width applies in BOTH layouts, not only the wrapped one. The
-     `@@` row indents itself by this same variable to line up with the code, and
-     that only holds if the variable is what the column actually is — left to
-     the table, the column took whatever the widest row wanted and the header
-     sat a few characters off. */
+  /* Both layouts use the measured width to align hunk headers with the code. */
   width: var(--ngb-diff-gutter-w, 6em);
   box-sizing: border-box; white-space: nowrap;
   padding: 0 0.25em;
@@ -674,12 +687,7 @@ body.is-mobile { --ngb-btn-gap: var(--size-4-4); }
   background-color: var(--background-primary);
   border-right: 1px solid var(--background-modifier-border);
 }
-/* Old number, new number, then the prefix — three columns that must stay
-   apart at any digit count. `min-width: 1.6em` alone was room for exactly two
-   digits: at three the two numbers touched and `832` next to `887` rendered as
-   `832887`, which is unreadable and looks like one six-digit number. The
-   min-width is now a floor for short files only, and the separator does the
-   work at every length. */
+/* Keep the two numbers and the prefix separate even on large files. */
 .ngb-diff-view .line-num1, .ngb-diff-view .line-num2 {
   display: inline-block; box-sizing: content-box; overflow: hidden;
   /* BOTH boxes carry the same fixed width (set by sizeGutter from the digit
@@ -698,14 +706,10 @@ body.is-mobile { --ngb-btn-gap: var(--size-4-4); }
   display: inline-block; width: 1em; text-align: center; color: var(--text-muted);
   vertical-align: top;
 }
-/* The line container collapses whitespace (nowrap) and only the content span
-   preserves the file's real spaces (pre, inline-block).
-   This began as a defence against diff2html's pretty-printed template HTML,
-   which put newlines and indentation BETWEEN the spans: `pre` on the container
-   rendered that as a phantom indent and broke the +/- prefix onto its own line.
-   The renderer now builds nodes directly and inserts no whitespace of its own,
-   so the split of responsibility is no longer forced — but it is still the
-   correct one, and only the content span should ever preserve spacing. */
+/*
+ * Preserve whitespace only inside the code span so layout spacing does not
+ * appear as file content.
+ */
 /* One hunk's controls, inside its @@ header row so they scroll with the hunk
    and can never cover a line of the diff. Interface font, not monospace: these
    are buttons, not code.
@@ -721,15 +725,7 @@ body.is-mobile { --ngb-btn-gap: var(--size-4-4); }
   gap: var(--ngb-btn-gap);
   padding: var(--size-4-1) 0.5em var(--size-4-2);
   font-family: var(--font-interface);
-  /* Pinned to the left edge of the horizontal scroller, like the number gutter
-     beside it and the conflict pane's Keep row. Without this the controls live
-     on the `@@` row, which is as wide as the widest line of code: scroll right
-     to read a long line and Stage/Unstage/Select lines are somewhere behind
-     you. Packing them to the start was the first half of that fix (a
-     `margin-left: auto` here put them off the end of the scroller entirely);
-     staying put while the code moves is the other half.
-     `width: max-content` is what gives sticky room to move — an element as wide
-     as its containing block has nowhere to shift to. */
+  /* The sticky control needs room to move within its containing block. */
   position: sticky; left: 0; z-index: 2;
   width: max-content; max-width: 100%;
   /* Opaque, or the code scrolling past shows through the buttons. The `@@` row
@@ -737,20 +733,10 @@ body.is-mobile { --ngb-btn-gap: var(--size-4-4); }
      second colour. */
   background-color: var(--background-primary);
 }
-/* The `@@` row is one cell spanning both columns (see renderHunkHeader), so it
-   starts at the pane's left edge and the bar above sticks at zero from the
-   start rather than sliding into place.
-
-   The `@@` line itself is content: it scrolls with the code, as it should. So
-   it is indented past the gutter to sit in the same column the code sits in.
-   Without that it began under the numbers and slid out from beneath the sticky
-   bar, which looked like a rendering fault rather than like a scroll. The
-   padding is on the LINE, never on the cell — the cell is what the bar sticks
-   inside, and padding there would carry the bar right along with it.
-
-   `--ngb-diff-gutter-w` is measured from the real line numbers by `sizeGutter`
-   on every render, in both layouts, so this tracks a three-digit file as
-   readily as a two-digit one. */
+/*
+ * The hunk header spans both columns. Offset its contents by the measured gutter
+ * width.
+ */
 .ngb-diff-view .ngb-hunk-start .d2h-info > .d2h-code-line {
   padding-left: calc(var(--ngb-diff-gutter-w, 6em) + 0.5em);
 }
@@ -807,12 +793,10 @@ body.is-mobile { --ngb-btn-gap: var(--size-4-4); }
    to the cell's left edge, the same place on every row, which is also the
    easiest place to hit with a thumb. */
 .ngb-diff-view .ngb-line-pick {
-  /* Inside the empty half of the number column, centred in it. It used to
-     float before both numbers, which widened the gutter by its own width and
-     shifted every number and every +/- sideways the moment picking was turned
-     on. A line that can be picked always has one number missing — an addition
-     has no old number, a deletion no new one — so the box goes in that gap and
-     nothing moves. */
+  /*
+   * Use the missing line number's slot so selecting a row cannot widen the
+   * gutter.
+   */
   display: block; margin: 0 auto;
   width: 1em; height: 1em;
   vertical-align: middle;
@@ -861,11 +845,10 @@ body.is-mobile { --ngb-btn-gap: var(--size-4-4); }
 .ngb-diff-view.ngb-diff-wrap .d2h-diff-table {
   table-layout: fixed; width: 100%; min-width: 0;
 }
-/* Width measured from the real line numbers by DiffView (--ngb-diff-gutter-w).
-   A fixed guess was too small for three-digit numbers: the gutter's content
-   overflowed the cell and the relocated +/- prefix ended up drawn past the
-   border, looking like part of the code. `overflow: hidden` is the backstop —
-   nothing may ever spill out of this column again. */
+/*
+ * DiffView measures the widest line numbers. Clip overflow if the fallback width
+ * is too small.
+ */
 .ngb-diff-view.ngb-diff-wrap .d2h-code-linenumber {
   width: var(--ngb-diff-gutter-w, 6em);
   overflow: hidden;
@@ -905,18 +888,7 @@ body.is-mobile { --ngb-btn-gap: var(--size-4-4); }
 .ngb-conf-row-icon { display: inline-flex; align-items: center; color: var(--text-error); flex: 0 0 auto; }
 .ngb-conf-row-icon svg { width: var(--icon-s, 16px); height: var(--icon-s, 16px); }
 
-/* Per-block resolution pane. Exactly one number per physical file line; chrome
-   rows (side label + button) are visually distinct from file content and, when
-   un-numbered, carry a pointer glyph in the gutter so they can never be
-   misread as wrapped continuations.
-
-   Wrapping follows the same "Wrap long lines" preference the diff pane reads.
-   It used to be forced on here, because the Keep buttons sit on rows inside the
-   file text and a horizontal scroller carries them off the right of the screen
-   — the same failure `margin-left: auto` produced in the diff table. The
-   no-wrap block near the end of this section is what made the preference safe:
-   the gutter and the chrome rows are `position: sticky` INSIDE the scroller, so
-   only the file text moves. */
+/* Number file lines only. Keep side controls pinned inside the scroller. */
 /* The pane itself never scrolls sideways whatever the preference says; the
    scroller is `.ngb-conf-list`, one level in, exactly as `.d2h-code-wrapper` is
    for the diff pane. */
@@ -986,7 +958,7 @@ body.is-mobile { --ngb-btn-gap: var(--size-4-4); }
 
 /* Chrome rows are NOT file text: own background, side border, interface font
    chip, and the button pinned to the right edge on a single non-wrapping
-   line — the label truncates, the button never covers anything. */
+   line: the label truncates, the button never covers anything. */
 .ngb-conf-marker {
   align-items: center;
   background: var(--background-secondary);
@@ -1069,7 +1041,7 @@ body.is-mobile { --ngb-btn-gap: var(--size-4-4); }
    table became unreachable. Controls pack to the start. */
 .ngb-conf-nowrap .ngb-conf-marker-body {
   /* Exactly the gutter's width plus its border. `3em` alone left the chrome
-     drifting by that one pixel before it caught — small, and visible, because
+     drifting by that one pixel before it caught: small, and visible, because
      the eye tracks a control that ought to be nailed down. */
   position: sticky; left: calc(3em + 1px); z-index: 2;
   flex: 0 0 auto; width: max-content;
@@ -1077,16 +1049,10 @@ body.is-mobile { --ngb-btn-gap: var(--size-4-4); }
 }
 .ngb-conf-nowrap .ngb-conf-keep { margin-left: 0; max-width: none; }
 
-/* The Git context menu's first item: what the menu is about. A non-interactive
-   label, so it takes the menu's own item padding; the directory sits above the
-   name in smaller, muted type.
-
-   `white-space: normal` is what makes it wrap at all. A menu item title is
-   `nowrap` in Obsidian's own stylesheet and that property INHERITS, so
-   `overflow-wrap` alone did nothing and a deep path was simply clipped at the
-   right edge — which answers exactly as little as showing no path would. Both
-   lines may run to as many rows as they need: this is the only place the file
-   is named, and the entries below it are destructive. */
+/*
+ * Keep the target name legible above destructive menu actions, even though the
+ * label is disabled.
+ */
 .ngb-menu-head {
   display: flex; flex-direction: column; line-height: 1.25;
   white-space: normal; overflow-wrap: anywhere; min-width: 0;
@@ -1105,12 +1071,7 @@ body.is-mobile { --ngb-btn-gap: var(--size-4-4); }
    the label's own class, so no other menu item anywhere changes shape. */
 .menu-item-title:has(.ngb-menu-head) { white-space: normal; overflow: visible; }
 
-/* Severity, in the two places the plugin states it as text: the message lines
-   of a result window that reports a failure, and the rows of the operation log.
-   Both classes were emitted with no rule, so an `[error]` line in a log whose
-   whole purpose is finding failures read exactly like the `[info]` lines around
-   it. Colour only — the text already says which level it is, and a background
-   here would fight the theme's own log styling. */
+/* Use text color for severity so the theme can still control the log background. */
 .ngb-status-error { color: var(--text-error); }
 .ngb-status-waiting { color: var(--text-warning, #e0ac00); }
 
@@ -1127,7 +1088,7 @@ body.is-mobile { --ngb-btn-gap: var(--size-4-4); }
 }
 .ngb-badge-conflict { color: var(--text-error); background: transparent; }
 .ngb-badge-conflict svg { width: var(--icon-s, 16px); height: var(--icon-s, 16px); }
-/* The path itself: whatever is left, and it may wrap — a modal has the height
+/* The path itself: whatever is left, and it may wrap, a modal has the height
    for it and truncating a path in a list whose whole job is naming files
    answers nothing. */
 .ngb-badge-path { overflow-wrap: anywhere; }
@@ -1154,7 +1115,7 @@ body.is-mobile { --ngb-btn-gap: var(--size-4-4); }
 .ngb-modal-action { display: inline-flex; align-items: center; gap: var(--size-2-2); }
 .ngb-modal-action-icon { display: inline-flex; align-items: center; }
 .ngb-modal-action-icon svg { width: var(--icon-s, 16px); height: var(--icon-s, 16px); }
-/* Centred, with air above: `justify-content` alone did nothing — .ngb-buttons
+/* Centred, with air above: `justify-content` alone did nothing: .ngb-buttons
    carries no rule, so the wrap was a plain block and the inline-flex button
    sat at its left edge. */
 .ngb-modal-action-bottom {
@@ -1193,10 +1154,7 @@ body.is-mobile { --ngb-btn-gap: var(--size-4-4); }
 /* ------------------------------------------------ file history view */
 
 /* The path identifies the whole view, so it stays on one line and truncates. */
-/* The identity line of a file pane: which file, and which two sides are being
-   compared. One rule for all three panes (diff, file history, conflict) — they
-   answer questions about the same thing and used to head themselves in three
-   different ways. Always ONE line: wrapping it would push the content down. */
+/* Keep file identity on one line so long paths do not displace the diff. */
 .ngb-pane-path, .ngb-filehist-path {
   font-size: var(--font-smaller); color: var(--text-muted);
   font-family: var(--font-monospace);
@@ -1224,20 +1182,9 @@ body.is-mobile { --ngb-btn-gap: var(--size-4-4); }
 .ngb-filehist-body:empty { display: none; }
 .ngb-filehist-diff { padding: 0; }
 
-/* Per-block restore now sits in the hunk's own `@@` row, styled as
-   `.ngb-hunk-btn` like every other hunk control, so this panel and the diff
-   pane put the same kind of thing in the same place. What used to be here — a
-   table row of its own above the header, right aligned, with its own
-   background — is gone: the alignment pushed the button off the horizontal
-   scroller on a diff wider than the pane, and the shape differed from the diff
-   pane's for no reason anyone could name. */
+/* Restore shares the hunk header controls and their button styles. */
 
-/* Result-window body lines that are a REPORT rather than prose: one key per
-   row with the value carrying the colour, and the occasional sentence that
-   matters more than its neighbours. The identity check used to be five even-weight paragraphs and unreadable on a
-   phone — the values were the answer and they were buried in the prose. The
-   `--text-*` variables are Obsidian's own, so the colours follow the user's
-   theme instead of asserting one. */
+/* Keep values aligned across report rows and let the theme supply the colors. */
 .ngb-res-fact { display: flex; gap: var(--size-4-2); align-items: baseline; }
 .ngb-res-fact-k { color: var(--text-muted); flex: 0 0 auto; }
 .ngb-res-fact-v { color: var(--text-normal); min-width: 0; overflow-wrap: anywhere; font-weight: 600; }
@@ -1281,9 +1228,6 @@ body.is-mobile { --ngb-btn-gap: var(--size-4-4); }
 .ngb-sign-folder.ngb-sign-conflict { color: var(--text-error); opacity: 1; }
 /* A dot that rests on predictions alone is a guess like the letter below it. */
 .ngb-sign-folder.ngb-sign-predicted { color: var(--text-accent); opacity: 0.85; }
-/* A predicted deletion below: the same accent, faded towards grey, so it
-   reads apart from a predicted edit the way the muted confirmed dot does. */
-.ngb-sign-folder.ngb-sign-deleted.ngb-sign-predicted { opacity: 0.5; }
 
 /* ---------------------------------------- the setup wizard */
 /*
@@ -1305,6 +1249,16 @@ body.is-mobile { --ngb-btn-gap: var(--size-4-4); }
 .ngb-setup-url { width: 100%; }
 .ngb-setup-nav { display: flex; gap: var(--ngb-btn-gap); justify-content: flex-end; margin-top: var(--size-4-3); flex-wrap: wrap; }
 .ngb-setup-error { margin-top: var(--size-4-2); }
+/* A phone on its side leaves the wizard about one screen of options and no
+   room below them, so "Back" and "Next" sat under the fold. On a short window
+   they stay at the bottom edge while the options scroll behind them. */
+@media (max-height: 520px) {
+  .is-mobile .ngb-setup-wizard .ngb-setup-nav {
+    position: sticky; bottom: 0; z-index: 1;
+    margin-top: 0; padding: var(--size-4-2) 0;
+    background: var(--modal-background, var(--background-primary));
+  }
+}
 
 /* A panel with no repository shows the two ways to get one and nothing else.
    The strip appears only while one of them runs. */
@@ -1327,3 +1281,78 @@ body.is-mobile { --ngb-btn-gap: var(--size-4-4); }
   display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
   gap: var(--size-4-2); margin-bottom: var(--size-4-3);
 }
+
+/* Branch graph of the history panel: one drawing in a column beside the
+   commits. The column is as wide as the lanes in play, never more than a
+   quarter of the panel, and scrolls sideways past that. */
+.ngb-hist-rows { display: flex; align-items: stretch; margin-top: var(--size-4-2); }
+.ngb-history-view .ngb-hist-rows .ngb-hist-list { margin-top: 0; flex: 1 1 auto; min-width: 0; position: relative; }
+.ngb-hist-graph { flex: 0 0 auto; max-width: 25%; overflow-x: auto; overflow-y: hidden; }
+.ngb-hist-graph-svg { display: block; }
+.ngb-lane { fill: none; stroke-width: 1.5; stroke-linecap: round; }
+.ngb-lane-dot { stroke: none; }
+.ngb-lane-0 { --ngb-lane: var(--color-blue, #3b82f6); }
+.ngb-lane-1 { --ngb-lane: var(--color-orange, #f97316); }
+.ngb-lane-2 { --ngb-lane: var(--color-green, #22c55e); }
+.ngb-lane-3 { --ngb-lane: var(--color-purple, #a855f7); }
+.ngb-lane-4 { --ngb-lane: var(--color-red, #ef4444); }
+.ngb-lane-5 { --ngb-lane: var(--color-cyan, #06b6d4); }
+path.ngb-lane { stroke: var(--ngb-lane); }
+circle.ngb-lane-dot { fill: var(--ngb-lane); }
+.ngb-hist-refs { display: flex; flex-wrap: wrap; gap: var(--size-2-1); margin-top: var(--size-2-1); }
+.ngb-hist-ref {
+  max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-size: var(--font-smallest); line-height: 1.3;
+  padding: 0 var(--size-2-2); border-radius: var(--radius-s);
+  border: 1px solid var(--background-modifier-border); color: var(--text-muted);
+}
+.ngb-hist-ref-head { color: var(--text-accent); border-color: var(--text-accent); }
+.ngb-hist-ref-tag { font-style: italic; }
+.ngb-hist-switches { display: flex; align-items: center; gap: var(--ngb-btn-gap, var(--size-4-2)); }
+/* A merge in progress: a hollow dot above the newest commit and two dashed
+   lines. The line to the branch that is checked out keeps that branch's
+   colour; the line to the commit being merged in takes the conflict colour. */
+path.ngb-lane-pending { stroke-dasharray: 3 3; }
+path.ngb-lane-theirs { stroke: var(--ngb-conflict, var(--text-error)); }
+circle.ngb-lane-merge-dot { fill: none; stroke: var(--ngb-conflict, var(--text-error)); stroke-width: 1.5; }
+.ngb-hist-merge .ngb-hist-subject, .ngb-hist-merge .ngb-hist-meta { color: var(--ngb-conflict, var(--text-error)); }
+/* The branches window. */
+.ngb-branches-heading { margin: var(--size-4-3) 0 var(--size-4-1); font-size: var(--font-ui-small); color: var(--text-muted); }
+.ngb-branch-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--ngb-btn-gap); padding: var(--size-4-1) 0; }
+/* Wide enough to read: on a phone three buttons take the row, and they go under the name instead of over it. */
+.ngb-branch-names { flex: 1 1 11em; min-width: 0; }
+.ngb-branch-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ngb-branch-actions { display: flex; flex: 0 1 auto; flex-wrap: wrap; gap: var(--ngb-btn-gap); }
+.ngb-branch-new { display: flex; flex-wrap: wrap; align-items: center; gap: var(--ngb-btn-gap); }
+.ngb-branch-input { flex: 1 1 12em; min-width: 0; }
+.ngb-sv-branch-tap { cursor: pointer; }
+
+/* Side-by-side diff: old left, new right, each half a number column and a
+   code column. Always a fixed table with wrapped lines: two halves that
+   scrolled sideways on their own would stop lining up. */
+.ngb-diff-view .d2h-diff-table.ngb-sbs { table-layout: fixed; width: 100%; min-width: 0; }
+.ngb-diff-view .ngb-sbs col.ngb-col-gutter { width: calc(var(--ngb-num-w, 1.6em) + 3.2em); }
+.ngb-diff-view .ngb-sbs .d2h-code-linenumber {
+  position: static; width: auto; overflow: hidden;
+}
+.ngb-diff-view .ngb-sbs td + td + td.d2h-code-linenumber { border-left: 1px solid var(--background-modifier-border); }
+.ngb-diff-view .ngb-sbs .line-num1, .ngb-diff-view .ngb-sbs .line-num2 { padding-right: 0.35em; }
+.ngb-diff-view .ngb-sbs .d2h-code-line { white-space: normal; }
+.ngb-diff-view .ngb-sbs .d2h-code-line-ctn {
+  display: block; white-space: pre-wrap; overflow-wrap: anywhere; max-width: 100%;
+}
+.ngb-diff-view .ngb-sbs .ngb-line-pick { margin: 0 0.3em 0 0; vertical-align: top; }
+/* A cell beside a taller neighbour starts at the top, or a short removed line
+   floats in the middle of the three rows its replacement wrapped into. */
+.ngb-diff-view .ngb-sbs td { vertical-align: top; }
+/* Inline, not inline-block: a long changed run has to wrap with the text
+   instead of dropping to a line of its own as one solid bar. */
+.ngb-diff-view .ngb-sbs .d2h-code-line del,
+.ngb-diff-view .ngb-sbs .d2h-code-line ins { display: inline; margin-top: 0; }
+/* Desktop: heavier lines and larger dots. On a wide screen the thin ones
+   were hard to follow past the commit text; a phone keeps the fine ones,
+   where the graph column has a quarter of a narrow panel. */
+body:not(.is-mobile) .ngb-lane { stroke-width: 2.5; }
+body:not(.is-mobile) circle.ngb-lane-dot { r: 4px; }
+body:not(.is-mobile) path.ngb-lane-pending { stroke-dasharray: 5 4; }
+body:not(.is-mobile) circle.ngb-lane-merge-dot { r: 4.5px; stroke-width: 2.5; }

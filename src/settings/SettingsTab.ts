@@ -105,10 +105,8 @@ export class NativeGitBridgeSettingTab extends PluginSettingTab {
         return;
       }
       case "slot": {
-        // One slot per automatic trigger picks from the SHARED template list;
-        // "+ New template…" is a sentinel that saves into the list and the
-        // slot. The slot stores the template STRING, so deleting a list row
-        // never retargets it — the kept string just says it left the list.
+        // Store each trigger's text independently so removing a shared template
+        // does not erase its message.
         if (typeof value !== "string") return;
         const slot = field as "syncOnCloseTemplate" | "autoCommitTemplate" | "syncTemplate";
         if (value === NEW_TEMPLATE) {
@@ -155,6 +153,10 @@ export class NativeGitBridgeSettingTab extends PluginSettingTab {
         return { periodicSyncMinutes: clampInt(value, 0, 100000, 0) };
       case "minAutoSyncIntervalMinutes":
         return { minAutoSyncIntervalMinutes: clampInt(value, 1, 100000, d.minAutoSyncIntervalMinutes) };
+      case "largeFileWarnMb":
+        return { largeFileWarnMb: clampInt(value, 0, 1000000, d.largeFileWarnMb) };
+      case "largeCommitWarnMb":
+        return { largeCommitWarnMb: clampInt(value, 0, 1000000, d.largeCommitWarnMb) };
       case "rowsPerGroup":
         return { rowsPerGroup: clampInt(value, 1, 100000, d.rowsPerGroup) };
       case "diffLimitKb":
@@ -196,10 +198,11 @@ export class NativeGitBridgeSettingTab extends PluginSettingTab {
     return [
       this.thisComputerBlock(),
       {
-        name: "Enable on this computer",
+        name: "Enable on this device",
         desc:
-          "Master switch, off on every new computer. While it is off the plugin starts nothing: no git, no " +
-          "automatic sync. If another Git plugin already syncs this vault, switch one of the two off.",
+          "Master switch, on by default. While it is off the plugin starts nothing: no git, no automatic sync. " +
+          "Kept on this device only and never synced with the vault. If another Git plugin already syncs " +
+          "this vault, switch one of the two off.",
         control: { type: "toggle", key: "device.enabledOnThisDevice" },
       },
       note(
@@ -249,6 +252,7 @@ export class NativeGitBridgeSettingTab extends PluginSettingTab {
             ...named(
               look,
               "Wrap long lines",
+              "Side-by-side diff",
               "Show invisible characters in diffs",
               "Compare changed lines by",
               "Keep line selection when opening another file",
@@ -367,7 +371,9 @@ export class NativeGitBridgeSettingTab extends PluginSettingTab {
         let typed = this.plugin.store.getValue(DESKTOP_GIT_PATH_KEY) ?? "";
         setting.addText((t) =>
           t
-            .setPlaceholder(Platform.isWin ? "C:\\Program Files\\Git\\cmd\\git.exe" : "/opt/homebrew/bin/git")
+            .setPlaceholder(
+              Platform.isWin ? "C:\\Program Files\\Git\\cmd\\git.exe" : Platform.isLinux ? "/usr/bin/git" : "/opt/homebrew/bin/git"
+            )
             .setValue(typed)
             .onChange((v) => {
               typed = v;
@@ -386,7 +392,7 @@ export class NativeGitBridgeSettingTab extends PluginSettingTab {
 
   getSettingDefinitions(): SettingDefinitionItem[] {
     // The bridge (companion app + Termux RUN_COMMAND) exists only on Android.
-    // Elsewhere: explain, and show no settings at all — every one of them is
+    // Elsewhere: explain, and show no settings at all, every one of them is
     // device-local, so configuring them on desktop could never do anything.
     if (this.plugin.bridgeKind === "direct") return this.desktopItems();
     if (!Platform.isAndroidApp) {
@@ -397,7 +403,7 @@ export class NativeGitBridgeSettingTab extends PluginSettingTab {
             text:
               "Native Git Bridge works on Android only: it delegates every Git operation " +
               "to the real git binary inside Termux, triggered through a companion app. " +
-              "There is nothing to configure on this device — on desktop, use git directly " +
+              "There is nothing to configure on this device: on desktop, use git directly " +
               "or the obsidian-git plugin. Settings appear when you open this tab on your " +
               "Android device (they are stored per device and never synced through the vault).",
           });
@@ -455,10 +461,8 @@ export class NativeGitBridgeSettingTab extends PluginSettingTab {
           });
         badge(`Plugin ${this.plugin.manifest.version}`, "plugin");
         const rv = this.plugin.lastRunnerVersion;
-        // "needs vN" only when the runner is actually BELOW the floor.
-        // Comparing for inequality branded every runner newer than the
-        // minimum — that is, every correct installation — with a hint that
-        // reads like a problem.
+        // Show the minimum version hint only when the installed runner falls
+        // below it.
         badge(
           rv === 0 ? `Runner: unknown` : rv < RUNNER_MIN_VERSION ? `Runner v${rv} (needs v${RUNNER_MIN_VERSION})` : `Runner v${rv}`,
           "runner"
@@ -488,7 +492,7 @@ export class NativeGitBridgeSettingTab extends PluginSettingTab {
           } else {
             // The plugin is the older half (a newer companion answered): both
             // exits of the choice. The matching APK is a copied link, never an
-            // opened one — Custom Tab downloads get discarded.
+            // opened one: Custom Tab downloads get discarded.
             button("Open latest release", true, () => this.plugin.openLatestRelease());
             if (a.kind === "newer-half") {
               button("Copy link to the matching APK", false, () => this.plugin.copyMatchingApkLink());
@@ -513,7 +517,7 @@ export class NativeGitBridgeSettingTab extends PluginSettingTab {
         desc:
           "Install Termux (F-Droid) and the Git Bridge Companion app, then paste this single command into Termux. " +
           "It finds your vault automatically, installs git/jq/openssh, links storage, enables the companion trigger, " +
-          "verifies the repo and pairs with this plugin — no manual token copying. The Companion app has a " +
+          "verifies the repo and pairs with this plugin: no manual token copying. The Companion app has a " +
           "'Set up Termux' button that copies this command and opens Termux for you.",
         // Copying alone left the user to find Termux themselves; the plugin
         // method copies, notices, and brings Termux forward (or the way to GET
@@ -531,7 +535,7 @@ export class NativeGitBridgeSettingTab extends PluginSettingTab {
         name: "Install without a network",
         desc:
           "The Termux scripts ship inside this plugin's folder, so the vault on this device already " +
-          "carries them. This command installs and updates the runner from there — no GitHub, no " +
+          "carries them. This command installs and updates the runner from there: no GitHub, no " +
           "downloads. Useful on a bad connection, and when the runner is behind after the plugin " +
           "arrived through vault sync.",
         action: () => this.plugin.copyLocalCommandAndOpenTermux(),
@@ -550,7 +554,10 @@ export class NativeGitBridgeSettingTab extends PluginSettingTab {
       },
       {
         name: "Enable on this device",
-        desc: "Master switch. Off by default on every new device.",
+        desc:
+          "Master switch, on by default. While it is off the plugin starts nothing: no git, no automatic sync. " +
+          "Kept on this device only and never synced with the vault. If another Git plugin already syncs " +
+          "this vault, switch one of the two off.",
         control: { type: "toggle", key: "device.enabledOnThisDevice" },
       },
       {
@@ -705,7 +712,7 @@ export class NativeGitBridgeSettingTab extends PluginSettingTab {
           items: excls.map((p) => ({ name: p })),
           onDelete: (index) => {
             const p = excls[index];
-            if (p !== undefined) void this.plugin.cmdSparseExclude(p, false).then(() => this.update());
+            if (p !== undefined) void this.plugin.cmdSparseShowAgain(p).then(() => this.update());
           },
           addItem: {
             name: "Hide a path on this device",
@@ -721,7 +728,7 @@ export class NativeGitBridgeSettingTab extends PluginSettingTab {
 
   private gitignorePage(): SettingDefinitionPage {
     // The cached file, as it rode along with the last status (runner v18) or
-    // came back from the last change — no round trip to open the page. The
+    // came back from the last change: no round trip to open the page. The
     // "Reload from Termux" row is for a file changed outside the plugin.
     const entries = parseIgnoreEntries(this.plugin.currentGitignoreLines().join("\n"));
     const reload = this.reloadWording();
@@ -972,7 +979,7 @@ export class NativeGitBridgeSettingTab extends PluginSettingTab {
         name: "Spell the change out in the status panel",
         desc:
           "Show 'modified', 'conflicted' or 'deleted' beside a file name. On by default. " +
-          "Mobile only — on desktop the tooltip carries it — and the change letter at the " +
+          "Mobile only, on desktop the tooltip carries it, and the change letter at the " +
           "end of the row states it either way, so turning this off gives long names more room. " +
           "Cosmetic and shared across devices (stored in data.json).",
         control: { type: "toggle", key: "shared.showChangeWords" },
@@ -1005,6 +1012,15 @@ export class NativeGitBridgeSettingTab extends PluginSettingTab {
         control: { type: "toggle", key: "shared.wrapDiffLines" },
       },
       {
+        name: "Side-by-side diff",
+        desc:
+          "Show a diff in two columns, the old version on the left and the new one on the right. " +
+          "Used only in a pane at least 640 pixels wide: a narrower pane, such as a phone sidebar, " +
+          "keeps the single-column layout. Long lines wrap inside their column. " +
+          "Cosmetic and shared across devices (stored in data.json).",
+        control: { type: "toggle", key: "shared.sideBySideDiff" },
+      },
+      {
         name: "Show invisible characters in diffs",
         desc:
           "Render whitespace as glyphs in the diff pane: · space, → tab, ␍ CR. " +
@@ -1026,7 +1042,7 @@ export class NativeGitBridgeSettingTab extends PluginSettingTab {
         desc:
           "The diff pane is reused for every diff. Off: opening another file " +
           "leaves line-selection mode, so a diff never arrives already in it. " +
-          "On: the mode stays. The ticked lines are dropped either way — they " +
+          "On: the mode stays. The ticked lines are dropped either way: they " +
           "point at lines of the diff that was on screen.",
         control: { type: "toggle", key: "shared.keepLineSelection" },
       },
@@ -1065,7 +1081,7 @@ export class NativeGitBridgeSettingTab extends PluginSettingTab {
         name: "Auto-refresh status (seconds)",
         desc:
           "While the status panel is open, run a status this often to pick up " +
-          "outside changes. 0 disables it. Each refresh wakes Termux — " +
+          "outside changes. 0 disables it. Each refresh wakes Termux: " +
           "consider battery before choosing a small interval. Device-local.",
         control: { type: "number", key: "device.statusRefreshSeconds", min: 0, step: 1, placeholder: "0" },
       },
@@ -1073,20 +1089,15 @@ export class NativeGitBridgeSettingTab extends PluginSettingTab {
   }
 
   private footprintItems(): SettingDefinition[] {
-    // Both toggles REFLECT the repository's actual state, reported by the
-    // runner with every status; they move only after a change is confirmed and
-    // the runner answers ok. Before the first status of the session the state
-    // is simply unknown — the toggles still press, and the command reads the
-    // state itself before asking anything (ensureFootprintState). They used to
-    // be disabled until some other action happened to fetch a status, which on
-    // a fresh launch read as buttons that do not work.
+    // Read the actual repository state on first use. Change toggles only after
+    // the runner confirms the operation.
     const fp = this.plugin.footprintState();
     const fpNote = !this.plugin.footprintAvailable()
       ? "Needs runner v14 on this device. Update the runner in Termux, then run Status once."
       : fp === null && this.plugin.bridgeKind === "direct"
         ? "The repository's state has not been read yet this session. A toggle checks it first, then asks to confirm."
         : fp === null
-        ? "The repository's state has not been read yet this session — a toggle checks it first, then asks to confirm."
+        ? "The repository's state has not been read yet this session: a toggle checks it first, then asks to confirm."
         : "";
     return [
       ...(fpNote === "" ? [] : [note(fpNote)]),
@@ -1095,7 +1106,7 @@ export class NativeGitBridgeSettingTab extends PluginSettingTab {
         desc:
           "Keep only the newest commits on this device; the remote and your other " +
           "devices keep everything. The history panels here reach only what " +
-          "stays, and enabling this also clears this device's reflog — without " +
+          "stays, and enabling this also clears this device's reflog, without " +
           "that the old commits stay pinned and nothing is freed. Turning it " +
           "off downloads the full history back. Space returns after Clean up " +
           "repository storage.",
@@ -1110,7 +1121,7 @@ export class NativeGitBridgeSettingTab extends PluginSettingTab {
         name: "Partial clone (blob:none)",
         desc:
           "Fetch file content on demand instead of holding all of it. With sparse " +
-          "checkout the hidden files' content is never downloaded at all — but " +
+          "checkout the hidden files' content is never downloaded at all, but " +
           "'Show again' and old file versions then need the network. Turning it " +
           "off downloads everything back first. Run Clean up repository storage " +
           "after enabling to shed content that is already downloaded.",
@@ -1179,6 +1190,16 @@ export class NativeGitBridgeSettingTab extends PluginSettingTab {
         desc: "Send commits to the remote: Push and the push step of Sync.",
         control: { type: "toggle", key: "device.allowPush" },
       },
+      {
+        name: "Ask before committing a file larger than (MB, 0 = never)",
+        desc: "GitHub refuses any file above 100 MB, and a push the remote refuses leaves a commit here that cannot be sent. Commit and Sync ask first; an automatic sync does not commit such a file and says which one it is.",
+        control: { type: "number", key: "device.largeFileWarnMb", min: 0, step: 1 },
+      },
+      {
+        name: "Ask before committing more than (MB in all, 0 = never)",
+        desc: "The size of everything staged for one commit. Hosts drop a push of a few gigabytes; GitHub's limit is 2 GB.",
+        control: { type: "number", key: "device.largeCommitWarnMb", min: 0, step: 1 },
+      },
     ];
   }
 
@@ -1189,7 +1210,7 @@ export class NativeGitBridgeSettingTab extends PluginSettingTab {
         name: "When Obsidian opens",
         desc:
           "Pull brings work in and changes nothing you have not seen. Sync also commits and pushes, " +
-          "so on every launch it publishes whatever is lying around — including the workspace file " +
+          "so on every launch it publishes whatever is lying around: including the workspace file " +
           "Obsidian rewrites just by being opened. Nothing is the default.",
         control: {
           type: "dropdown",
@@ -1204,7 +1225,7 @@ export class NativeGitBridgeSettingTab extends PluginSettingTab {
       },
       {
         name: "Periodic sync while Obsidian is open (minutes, 0 = off)",
-        desc: "Every tick first asks what the plugin already knows — edits since the last sync, uncommitted changes, commits the remote does not have. A tick with nothing local to send is skipped without contacting Termux.",
+        desc: "Every tick first asks what the plugin already knows: edits since the last sync, uncommitted changes, commits the remote does not have. A tick with nothing local to send is skipped without contacting Termux.",
         control: { type: "number", key: "device.periodicSyncMinutes", min: 0, step: 1 },
       },
       {
@@ -1220,6 +1241,11 @@ export class NativeGitBridgeSettingTab extends PluginSettingTab {
       {
         name: "Skip automatic sync when battery is low (best effort)",
         control: { type: "toggle", key: "device.skipOnLowBattery" },
+      },
+      {
+        name: "Reload the plugin by itself when it is updated",
+        desc: "The plugin checks every few minutes whether its files in the vault are a different build from the one running: an update from Community plugins, or a pull that brought this plugin from another device. Off: a notice with a Reload button. On: it reloads by itself as soon as no git operation is running.",
+        control: { type: "toggle", key: "device.reloadWhenUpdatedOnDisk" },
       },
     ];
   }
@@ -1240,8 +1266,8 @@ export class NativeGitBridgeSettingTab extends PluginSettingTab {
           `How long to wait for the runner before giving up. Default ${DEFAULT_DEVICE_SETTINGS.opTimeoutSeconds}. ` +
           `Fetch, pull, push and sync never get less than ${MIN_NETWORK_TIMEOUT_SECONDS}s whatever is set here, ` +
           "and cloning has its own much larger budget: those wait for a network, not for git. " +
-          "Giving up does not stop the runner — it finishes what it started, and a result that lands " +
-          "later is picked up — so a short value buys nothing but alarming windows.",
+          "Giving up does not stop the runner: it finishes what it started, and a result that lands " +
+          "later is picked up, so a short value buys nothing but alarming windows.",
         // Let deviceWrite validate the number so an invalid entry gets feedback
         // instead of silently retaining the old value.
         control: { type: "number", key: "device.opTimeoutSeconds", step: 1 },
@@ -1297,6 +1323,8 @@ const NUMERIC_DEVICE_FIELDS = new Set([
   "recentCommitMessagesMax",
   "periodicSyncMinutes",
   "minAutoSyncIntervalMinutes",
+  "largeFileWarnMb",
+  "largeCommitWarnMb",
   "rowsPerGroup",
   "diffLimitKb",
 ]);
@@ -1323,12 +1351,7 @@ function note(text: string): SettingDefinition {
   };
 }
 
-/**
- * A block of our own DOM in the place of a setting row — the version badges,
- * a command box. The Setting's info/control layout is emptied and the block
- * fills the row; `.ngb-setting-block` drops the flex layout the row would
- * otherwise impose.
- */
+/** Use a full-width block for content that cannot fit the standard setting row. */
 function block(name: string, draw: (el: HTMLElement) => void): SettingDefinition {
   return {
     name,

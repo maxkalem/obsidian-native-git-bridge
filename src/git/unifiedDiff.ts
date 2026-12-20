@@ -78,15 +78,8 @@ export function parseUnifiedDiff(diff: string, unit: InlineDiffUnit = "word"): D
   let oldNo = 0;
   let newNo = 0;
   /**
-   * Lines of the current hunk still to come, per side, taken from the counts in
-   * its `@@` header.
-   *
-   * Needed because inside a hunk body the FIRST CHARACTER is the marker and
-   * everything after it is content — always. A note line `-- signature` arrives
-   * as `--- signature` when it is removed, and `++ list` as `+++ list` when it
-   * is added, and matching those against the `--- `/`+++ ` file headers dropped
-   * them from the rendered diff. Front matter is the same story: `---` removed
-   * is `----`, which is harmless, but `--- ` with a trailing space is not.
+   * Track remaining lines on both sides of the hunk. A deletion beginning with
+   * two dashes can resemble a file header.
    */
   let oldLeft = 0;
   let newLeft = 0;

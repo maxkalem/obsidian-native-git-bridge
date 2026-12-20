@@ -1,7 +1,10 @@
 import type { Exec } from "./gitExec";
 import type { DesktopOs } from "./gitLocator";
 
-/** Probe helpers through Git so credentials never enter the plugin process. */
+/**
+ * Probe each credential helper with a noninteractive git ls-remote. Only the exit status
+ * matters. Avoid git credential fill because it prints credentials.
+ */
 export interface LoginSource {
   id: string;
   /** For the user: what this is, in a few words. */
@@ -11,6 +14,8 @@ export interface LoginSource {
    * is already configured to do".
    */
   helper: string | null;
+  /** The program behind the helper, where it was found by path (gh, Git Credential Manager). */
+  program?: string;
 }
 
 export const CONFIGURED_LOGIN: LoginSource = {
@@ -19,7 +24,10 @@ export const CONFIGURED_LOGIN: LoginSource = {
   helper: null,
 };
 
-/** Probe absolute paths directly. Git resolves helpers given by name. */
+/**
+ * Git resolves bare helper names. Check absolute paths and reject shell metacharacters
+ * because Git passes helper paths to sh.
+ */
 export async function loginCandidates(
   os: DesktopOs,
   exists: (absolutePath: string) => Promise<boolean>,
@@ -46,7 +54,7 @@ export async function loginCandidates(
       "/usr/local/bin/git-credential-manager",
       "/usr/bin/git-credential-manager",
     ]);
-    if (gcm !== null) out.push({ id: "manager", label: "Git Credential Manager", helper: gcm });
+    if (gcm !== null) out.push({ id: "manager", label: "Git Credential Manager", helper: gcm, program: gcm });
   }
   if (os === "linux") {
     out.push({ id: "libsecret", label: "the desktop keyring", helper: "libsecret" });
@@ -56,7 +64,7 @@ export async function loginCandidates(
       ? []
       : ["/opt/homebrew/bin/gh", "/usr/local/bin/gh", "/usr/bin/gh", home !== "" ? `${home}/.local/bin/gh` : ""]
   );
-  if (gh !== null) out.push({ id: "gh", label: "GitHub CLI", helper: `!${gh} auth git-credential` });
+  if (gh !== null) out.push({ id: "gh", label: "GitHub CLI", helper: `!${gh} auth git-credential`, program: gh });
   return out;
 }
 
@@ -71,14 +79,14 @@ export function helperArgs(source: LoginSource | null): string[] {
 }
 
 /**
- * Disable both environment and configured askpass programs for unattended
- * requests.
+ * Disable core.askPass explicitly on Windows, where an empty GIT_ASKPASS may be treated
+ * as unset.
  */
 export const NO_ASKPASS_ARGS: readonly string[] = ["-c", "core.askPass="];
 
 /**
- * Disable interactive prompts. Apply probe-only restrictions only during
- * discovery.
+ * Suppress terminal and askpass prompts. Disable interactive Git Credential Manager
+ * sign-in only during probes.
  */
 export function silentEnv(forProbe: boolean): Record<string, string> {
   const env: Record<string, string> = {
@@ -121,4 +129,85 @@ export async function probeLogin(
     if (res.code === 0) return { source, tried };
   }
   return { source: null, tried };
+}
+
+export interface LoginRoute {
+  kind: "gh" | "gcm" | "token";
+  command: string;
+  how: string;
+}
+
+/** The host in git's "could not read Password for 'https://user@host'" line, lowercased, or "". */
+export function hostFromCredentialError(text: string): string {
+  const m = /for '(?:[a-z+]+:\/\/)?(?:[^@'\/]*@)?([^\/':]+)/i.exec(text);
+  return m === null ? "" : (m[1] ?? "").toLowerCase();
+}
+
+function shQuote(s: string): string {
+  return `'${s.replace(/'/g, `'\\''`)}'`;
+}
+
+/**
+ * Prefer GitHub CLI for github.com, then Git Credential Manager. Otherwise use a terminal
+ * prompt and the system credential store.
+ */
+export function loginRoute(
+  os: DesktopOs,
+  repoDir: string,
+  host: string,
+  found: readonly LoginSource[],
+  /**
+   * Use the same Git executable as the plugin. The terminal may resolve git to another
+   * installation.
+   */
+  gitPath = ""
+): LoginRoute {
+  const gitSh = gitPath === "" ? "git" : shQuote(gitPath);
+  const gitPs = gitPath === "" ? "git" : `& "${gitPath.replace(/"/g, '""')}"`;
+  const gh = found.find((c) => c.id === "gh")?.program;
+  if (gh !== undefined && host === "github.com") {
+    return {
+      kind: "gh",
+      command: `${shQuote(gh)} auth login --hostname github.com --git-protocol https --web`,
+      how: "GitHub CLI signs you in through the browser (OAuth) and keeps the login; the plugin then uses it.",
+    };
+  }
+  const gcm = os === "win32" ? "manager" : found.find((c) => c.id === "manager")?.program;
+  if (gcm !== undefined) {
+    const command =
+      os === "win32"
+        ? `${gitPs} -C "${repoDir.replace(/"/g, '""')}" -c credential.helper=manager fetch`
+        : // Unquoted on purpose: git runs an absolute helper path as it is, and a quote would make it not
+          // absolute. The probe only offers a path with no character a shell acts on.
+          `${gitSh} -C ${shQuote(repoDir)} -c credential.helper=${gcm} fetch`;
+    return {
+      kind: "gcm",
+      command,
+      how: "Git Credential Manager opens the browser to sign in (OAuth) and keeps the login; the plugin then uses it.",
+    };
+  }
+  const helper = os === "darwin" ? "osxkeychain" : "libsecret";
+  return {
+    kind: "token",
+    command: `${gitSh} -C ${shQuote(repoDir)} -c credential.helper=${helper} fetch`,
+    how:
+      "git asks for a password there (on GitHub a personal access token, made under Settings, Developer settings) and " +
+      (os === "darwin" ? "the macOS keychain" : "the desktop keyring") +
+      " keeps it. To sign in through the browser (OAuth) instead, install GitHub CLI" +
+      (os === "darwin" ? " (brew install gh)" : "") +
+      " or Git Credential Manager and press Fetch again: this window then copies their command.",
+  };
+}
+
+const LOGIN_LABELS: Record<string, string> = {
+  configured: CONFIGURED_LOGIN.label,
+  osxkeychain: "the macOS keychain",
+  manager: "Git Credential Manager",
+  libsecret: "the desktop keyring",
+  gh: "GitHub CLI",
+};
+
+/** "git's own configuration, the macOS keychain": the places the probe asked, for the user. */
+export function loginPlacesTried(ids: readonly string[]): string {
+  return ids.map((id) => LOGIN_LABELS[id] ?? id).join(", ");
 }

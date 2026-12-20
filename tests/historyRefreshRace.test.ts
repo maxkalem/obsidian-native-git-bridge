@@ -4,21 +4,8 @@ import { HistoryView, type HistoryViewActions } from "../src/ui/HistoryView";
 import type { RepoLogEntry } from "../src/git/historyParsers";
 
 /**
- * Refreshing the repository history while a page is still in flight.
- *
- * `refresh()` clears the list and calls `loadMore`, which returns immediately
- * because `loading` is still true. What happened then was not simply "an empty
- * panel with a spinner": the earlier request eventually landed in the OLD
- * invocation, which pushed its page into the freshly cleared `entries`, drew it
- * into the rebuilt list and advanced `skip` by its length. The user was shown
- * the page from BEFORE the refresh as the result of the refresh, and if the
- * in-flight load had been a later page, `skip` was left describing a first page
- * it was not.
- *
- * The rule this establishes is also the one the branch graph needs: a scope
- * change while a request is in flight must not start a second request. So the
- * fix does not race the two — it discards the stale page and reloads once the
- * runner has answered.
+ * A refresh during pagination must discard the stale page and reload after the
+ * pending request finishes.
  */
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -65,6 +52,16 @@ function actions(over: Partial<HistoryViewActions> = {}): HistoryViewActions {
     progressDetail: () => "",
     treeView: () => false,
     toggleTree: () => undefined,
+    graph: {
+      on: () => false,
+      allBranches: () => false,
+      remotes: () => false,
+      toggle: () => undefined,
+      toggleAllBranches: () => undefined,
+      toggleRemotes: () => undefined,
+      merge: () => null,
+      openBranches: () => undefined,
+    },
     openStatusPanel: () => undefined,
     openOutput: () => undefined,
     rowsPerGroup: () => 30,
@@ -161,7 +158,7 @@ describe("history panel, refresh while a page is in flight", () => {
     await settle();
 
     // The identity, not just the count: before the fix exactly one row was
-    // drawn here too — the stale one — so a length assertion passed while the
+    // drawn here too, the stale one, so a length assertion passed while the
     // panel showed the wrong commit.
     expect(__findAllByClass(view.contentEl, "ngb-hist-commit")).toHaveLength(1);
     expect(

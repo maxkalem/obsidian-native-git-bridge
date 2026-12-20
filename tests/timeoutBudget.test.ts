@@ -6,16 +6,8 @@ import {
 } from "../src/constants";
 
 /**
- * One setting governed every action, and it was the network ones that paid.
- *
- * Seen on the device with the timeout at 10 s: a local `status` took 7 s and
- * staging one file took 8, so those scraped through, while every fetch, pull,
- * push and sync timed out — and what the user was shown was not "this took too
- * long" but a bridge check reporting the runtime folder healthy, which it was.
- * The runner had the request the whole time and finished it.
- *
- * A floor, not an override: raising the setting has to raise these too, and
- * cloning keeps its own much larger number.
+ * Keep a minimum budget for network actions and a separate, longer timeout for
+ * clones.
  */
 describe("timeoutSecondsFor", () => {
   it("gives a local action exactly what the setting says", () => {

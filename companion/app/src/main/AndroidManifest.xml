@@ -49,7 +49,7 @@
              caller's. Without it Android launched this activity INTO
              Obsidian's task, and a trigger fired as Obsidian left the
              foreground (window blur) would have pulled that whole task back
-             to the front — the user presses Home and watches the app return.
+             to the front: the user presses Home and watches the app return.
              Its own task shows for a moment over whatever is on screen,
              finishes, and leaves nothing behind (excludeFromRecents,
              noHistory). -->

@@ -63,6 +63,17 @@ describe("base64 helpers", () => {
 describe("parseRepoLog", () => {
   const RS = "\x1e";
   const FS = "\x1f";
+  it("reads parents and ref names from an extended record and keeps a separator inside the subject", () => {
+    const h = (c: string) => c.repeat(40);
+    const raw =
+      `${RS}${h("a")}${FS}2026-08-01T10:00:00Z${FS}Alice${FS}${h("b")} ${h("c")}${FS}HEAD -> main, tag: v1${FS}merge${FS}odd\n` +
+      `${RS}${h("b")}${FS}2026-07-01T10:00:00Z${FS}Bob${FS}${FS}${FS}root\n\nA\ta.md\n`;
+    const es = parseRepoLog(raw, true);
+    expect(es[0]).toMatchObject({ parents: [h("b"), h("c")], refs: "HEAD -> main, tag: v1", subject: `merge${FS}odd` });
+    expect(es[1]).toMatchObject({ parents: [], refs: "", subject: "root", files: [{ code: "A", path: "a.md" }] });
+    // The same text read as a plain log has no graph fields at all.
+    expect(parseRepoLog(raw)[1]!.parents).toBeUndefined();
+  });
   it("parses commits with their full changed-file list", () => {
     const raw =
       `${RS}aaaa111122223333aaaa111122223333aaaa1111${FS}2026-08-01T10:00:00+02:00${FS}Alice${FS}two files\n\n` +

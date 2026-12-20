@@ -38,22 +38,19 @@ export type BridgeAction =
   | "resolve-conflict"
   | "discard-all"
   | "reset-all"
-  // Runner v11: the beginning of the story — a vault that is not a repository
+  // Runner v11: the beginning of the story, a vault that is not a repository
   // yet, or one without a remote.
   | "init-repo"
   | "set-remote"
   | "clone-into-vault"
   | "adopt-remote"
-  // The rebase state machine. Only the two exits are implemented: nothing in
-  // the plugin STARTS a rebase yet. They exist because an unfinished rebase can
-  // arrive from Termux, and until now the panel had no way out of one — the
-  // same dead end that unfinished merges were in.
+  // The plugin can finish or abort a rebase started elsewhere.
   | "abort-rebase"
   | "continue-rebase"
   /**
    * Clear protected sparse paths out of the INDEX. The one thing the runner
    * will do to a protected path, and only for paths that HEAD does not
-   * contain — see the runner for why that constraint is what makes it safe.
+   * contain: see the runner for why that constraint is what makes it safe.
    */
   | "unstage-protected"
   /**
@@ -68,18 +65,24 @@ export type BridgeAction =
    * tracked file, and this is what makes the rule able to.
    */
   | "untrack-file"
-  // Storage maintenance (v14): the object database only ever grows — every
-  // refetch ADDS a full pack and an interrupted download leaves a
-  // multi-gigabyte tmp file. Scan reports, prune drops what nothing reaches,
-  // repack dedupes. Sequenced by the plugin like the repair steps.
+  // Refetching can grow the object store. Run maintenance as separate requests
+  // so progress stays visible.
   | "maintenance-scan"
   | "maintenance-prune"
   | "maintenance-repack"
   // Repository footprint (v14): device decisions, transactional from the
-  // settings — the toggle reflects the repository's actual state and moves
+  // settings: the toggle reflects the repository's actual state and moves
   // only after the action answers ok.
   | "repo-shallow"
   | "repo-unshallow"
+  // The repair of a shortened history that cut the branch off from its
+  // upstream (runner v18): deepen until the two meet again.
+  | "repair-deepen"
+  // Submodules (runner v18): add one, check them out at the recorded
+  // commits, commit inside one and stage its new link.
+  | "submodule-add"
+  | "submodule-update"
+  | "submodule-commit"
   | "repo-partial-enable"
   | "repo-partial-disable"
   /**
@@ -88,16 +91,12 @@ export type BridgeAction =
    * companion trigger that delivers the request is the fresh Termux start.
    */
   | "repair-stale-lock"
-  // Re-seed the include-everything base of a non-cone sparse definition and
-  // drop git's own emptying default pattern, "!" + "/*" + "/" (v16) — the exit
-  // for a pattern file that hides everything below the top level, a state the
-  // verified write refuses to create but cannot fix once a repository arrives
-  // in it. (Line comments on purpose: the pattern itself would close a block
-  // comment.)
+  // Restore the non-cone include base and remove the default rule that hides
+  // every subdirectory.
   | "repair-sparse-definition"
   /**
-   * Remove the GLOBAL git identity, value-free (v16). Refused — on both
-   * sides — while the repository has no local identity: with no local one the
+   * Remove the GLOBAL git identity, value-free (v16). Refused: on both
+   * sides, while the repository has no local identity: with no local one the
    * global identity is the only thing letting commits happen anywhere.
    */
   | "identity-drop-global"
@@ -108,6 +107,15 @@ export type BridgeAction =
    */
   | "cred-helper-local-reset"
   | "gitignore-list"
+  /** Which of `args.paths` an ignore rule keeps out of a commit (v18). Read-only. */
+  | "check-ignore"
+  /** Local and remote-tracking branches (v18). Read-only. */
+  | "branch-list"
+  /** Local branch work (v18): never touches the remote. */
+  | "branch-create"
+  | "branch-switch"
+  | "branch-delete"
+  | "branch-merge"
   | "gitignore-add"
   | "hide-outside-vault"
   | "gitignore-remove"
@@ -131,14 +139,7 @@ export type BridgeAction =
    */
   | "repair-triage";
 
-/**
- * Runner version each late-added action first appeared in. The pre-flight gate
- * compares against THESE, not RUNNER_MIN_VERSION: the minimum moves with every
- * runner change, but e.g. a v4 runner still executes the v4 config-management
- * actions perfectly well. Actions absent here exist since the first supported
- * runner. An old runner would answer a bare BAD_REQUEST ("action not allowed"),
- * which reads like a plugin bug — the gate names the real cause up front.
- */
+/** Check each action against its own minimum runner version before sending it. */
 export const ACTION_MIN_RUNNER: ReadonlyMap<BridgeAction, number> = new Map([
   ["sparse-exclude-add", 4],
   ["sparse-exclude-remove", 4],
@@ -176,15 +177,29 @@ export const ACTION_MIN_RUNNER: ReadonlyMap<BridgeAction, number> = new Map([
   ["cred-helper-local-reset", 16],
   ["repair-triage", 16],
   ["gitignore-list", 18],
+  ["check-ignore", 18],
+  ["branch-list", 18],
+  ["branch-create", 18],
+  ["branch-switch", 18],
+  ["branch-delete", 18],
+  ["branch-merge", 18],
   ["gitignore-add", 18],
   ["gitignore-remove", 18],
   ["hide-outside-vault", 18],
   ["remote-branches", 18],
   ["push-check", 18],
+  ["repair-deepen", 18],
+  ["submodule-add", 18],
+  ["submodule-update", 18],
+  ["submodule-commit", 18],
 ]);
 
 /** Actions that may modify repository state; serialized behind the operation lock. */
 export const MUTATING_ACTIONS: ReadonlySet<string> = new Set([
+  "branch-create",
+  "branch-switch",
+  "branch-delete",
+  "branch-merge",
   "sparse-reapply",
   "pull",
   "commit",
@@ -218,6 +233,10 @@ export const MUTATING_ACTIONS: ReadonlySet<string> = new Set([
   "maintenance-repack",
   "repo-shallow",
   "repo-unshallow",
+  "repair-deepen",
+  "submodule-add",
+  "submodule-update",
+  "submodule-commit",
   "repo-partial-enable",
   "repo-partial-disable",
   "repair-stale-lock",
@@ -225,7 +244,7 @@ export const MUTATING_ACTIONS: ReadonlySet<string> = new Set([
   "identity-drop-global",
   "cred-helper-local-reset",
   // .gitignore is a TRACKED file, so a change to it travels to every other
-  // device — a mutation in every sense the operation lock exists for.
+  // device: a mutation in every sense the operation lock exists for.
   "gitignore-add",
   "gitignore-remove",
   // Rewrites the sparse definition and reapplies it, like sparse-exclude-add.
@@ -241,10 +260,8 @@ export interface BridgeRequest {
   timeoutSeconds: number;
   args: Record<string, unknown>;
   /**
-   * Which paired vault this request belongs to (runner v10+). It is an opaque
-   * id the runner LOOKS UP; a repository path is never sent. Omitted while this
-   * vault has not learned its profile yet (an older pairing), in which case the
-   * request directory it lands in decides — and the token still has to match.
+   * Runner v10+ resolves the opaque profile ID locally. Older requests still
+   * require a matching token in the receiving queue.
    */
   profileId?: string;
 }
@@ -262,6 +279,7 @@ export interface BridgeRequest {
 export type KnownBridgeErrorCode =
   | "AUTH"
   | "BAD_REQUEST"
+  | "BRANCH_NOT_MERGED"
   | "GIT_FAILED"
   | "CANCELLED"
   | "SAFETY_BLOCKED"
@@ -279,7 +297,12 @@ export type KnownBridgeErrorCode =
    * A download for this remote was started and did not finish (v18). The
    * plugin offers to continue it (`args.resume`) or start over (`args.fresh`).
    */
-  | "CLONE_UNFINISHED";
+  | "CLONE_UNFINISHED"
+  /**
+   * What is staged is over the size limits the request named, and the
+   * request did not carry `allowLarge`. Nothing was committed.
+   */
+  | "LARGE_COMMIT";
 
 /**
  * `(string & {})` keeps the literals visible to autocompletion while still
@@ -315,6 +338,11 @@ export interface GitFileEntry {
   index: string;
   /** worktree status char, "." when unchanged */
   worktree: string;
+  /**
+   * Set when the entry is a submodule (porcelain v2 `sub` field `S<c><m><u>`):
+   * whether its commit moved, and whether files inside it changed or are new.
+   */
+  submodule?: { commitChanged: boolean; changedInside: boolean; newInside: boolean };
 }
 
 export interface GitStatusSummary {

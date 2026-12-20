@@ -75,7 +75,7 @@ export function redact(s: string): string {
       .replace(/(\w+:\/\/)([^/\s@]+)@/g, (m, scheme: string, userinfo: string) =>
         userinfo === "git" ? m : `${scheme}***@`
       )
-      // And tokens that appear with no URL around them — an `Authorization`
+      // And tokens that appear with no URL around them: an `Authorization`
       // header echoed by a failing helper, a token pasted into a command. The
       // prefixes are the ones the hosts actually issue.
       .replace(/\b(gh[pousr]_|github_pat_|glpat-)[A-Za-z0-9_-]{8,}/g, "$1***")

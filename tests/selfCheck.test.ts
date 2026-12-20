@@ -37,11 +37,8 @@ describe("runSelfCheck", () => {
   });
 
   /**
-   * A timeout with a healthy folder and an empty queue is not a fault, and the
-   * window has to say so in its first line. It used to open with "Runtime
-   * folder looks healthy" and then offer 'Copy command & open Termux' — a
-   * verdict that nothing is wrong, under a button that says reinstall the
-   * runner. The user reads buttons as instructions.
+   * A timeout with an empty queue and healthy runtime directory is insufficient
+   * reason to recommend reinstalling.
    */
   it("names the timeout as the cause when nothing is stuck", async () => {
     const r = await runSelfCheck(
@@ -50,7 +47,7 @@ describe("runSelfCheck", () => {
       true
     );
     expect(r.ok).toBe(true);
-    expect(r.headline).toBe("Timed out — nothing is broken");
+    expect(r.headline).toBe("Timed out: nothing is broken");
     expect(r.verdict).toContain("Operation timeout");
   });
 

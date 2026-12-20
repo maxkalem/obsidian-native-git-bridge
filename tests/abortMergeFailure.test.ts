@@ -3,20 +3,8 @@ import { abortMergeFailure, failureDetail } from "../src/main";
 import type { BridgeResult } from "../src/types";
 
 /**
- * `git merge --abort` is `git reset --merge`: it has to put the working tree
- * back, and it cannot do that while the sparse checkout has drifted from the
- * index — entries under an excluded path with no file on disk. It fails with a
- * bare "git merge --abort failed", and the repository stays mid-merge with
- * every pull refusing.
- *
- * Observed on the device, in the operation log: two aborts failed, a
- * `sparse-reapply` succeeded, and the next abort went through on the first try.
- * Nothing in the message said any of that, so the way out was found by trying
- * five other things first.
- *
- * The window names the cause and offers the reapply. It does not RUN it: the
- * reapply rewrites which files are materialised, and this plugin does not
- * repair destructively on its own.
+ * Aborting a merge must restore the work tree. A failed abort must not trigger a
+ * destructive fallback.
  */
 
 function failed(code: string, message = "git merge --abort failed."): BridgeResult {
@@ -34,7 +22,7 @@ describe("abort-merge failure", () => {
   it("explains the sparse cause and offers the repair when git itself refused", () => {
     const plan = abortMergeFailure(failed("GIT_FAILED"));
     expect(plan.offerReapply).toBe(true);
-    // git's own words first — the explanation is a second opinion, not a
+    // git's own words first: the explanation is a second opinion, not a
     // replacement for what actually happened.
     expect(plan.lines[0]).toBe("git merge --abort failed.");
     expect(plan.lines.join(" ")).toContain("sparse");

@@ -1,4 +1,5 @@
-import { PROTOCOL_VERSION, RUNNER_SHIPPED_VERSION } from "../constants";
+import { EMPTY_TREE_HASH, PROGRESS_DIR, PROTOCOL_VERSION, RUNNER_SHIPPED_VERSION } from "../constants";
+import { collapseProgress } from "../ops/progressStream";
 import { redactRemoteUrl } from "../git/remoteUrl";
 import { redact } from "../ops/OperationLog";
 import type { BridgeErrorInfo, BridgeRequest, BridgeResult } from "../types";
@@ -37,8 +38,14 @@ export const DIRECT_ACTIONS: ReadonlySet<string> = new Set([
   "exclude-remove",
   "exclude-list",
   "gitignore-list",
+  "check-ignore",
   "gitignore-add",
   "gitignore-remove",
+  "branch-list",
+  "branch-create",
+  "branch-switch",
+  "branch-delete",
+  "branch-merge",
   "untrack-file",
   "verify-sparse-safety",
   "sparse-reapply",
@@ -62,6 +69,10 @@ export const DIRECT_ACTIONS: ReadonlySet<string> = new Set([
   "maintenance-repack",
   "repo-shallow",
   "repo-unshallow",
+  "repair-deepen",
+  "submodule-add",
+  "submodule-update",
+  "submodule-commit",
   "repo-partial-enable",
   "repo-partial-disable",
   "repair-triage",
@@ -88,6 +99,16 @@ export interface DirectDeps {
    * this computer and must never be committed.
    */
   runtimeInRepo: string;
+  /**
+   * The repository's folder inside the vault, forward slashes (the `inside`
+   * layout a device chose); "" when the repository is the vault or above it.
+   */
+  repoInVault?: string;
+  /**
+   * Where a repository that does not exist yet is created or cloned, when
+   * the device's layout puts it somewhere other than the vault; "" for the vault.
+   */
+  targetDir?: string;
   /** The vault's folder, absolute. A repository that does not exist yet is created here. */
   vaultDir: string;
   /** The plugin's queue folder, absolute; empty when not known. A clone is downloaded inside it first. */
@@ -110,6 +131,11 @@ export interface DirectDeps {
    * are none or it cannot be told. Asked only when a lock has to be judged.
    */
   gitProcesses?: () => Promise<string[]>;
+  /**
+   * Takes git's progress output as it arrives. Set by `runDirect` for the
+   * request in hand; absent where there is no queue folder to write it to.
+   */
+  progress?: (text: string) => void;
   /** The login source to run network commands with; null leaves git to its configuration. */
   login: () => Promise<LoginSource | null>;
   /**
@@ -133,6 +159,7 @@ export interface DirectDeps {
 /** The status fields, in the runner's order. The contract test reads this list. */
 export const STATUS_FIELDS = [
   "branchInfo",
+  "submoduleStatus",
   "vaultInRepo",
   "repoInVault",
   "gitignoreList",
@@ -185,6 +212,21 @@ function fail(code: string, message: string, res?: ExecResult): ActionError {
   );
 }
 
+/**
+ * A partial clone can fetch on a local operation. Retain stderr when classifying
+ * a failed lazy fetch.
+ */
+export function explainPromisorFailure(info: BridgeErrorInfo): BridgeErrorInfo {
+  if (!/from promisor remote/.test(info.stderr ?? "")) return info;
+  return {
+    ...info,
+    message:
+      "This needs the network: this copy of the repository downloads part of its history only when it is needed, " +
+      "and the remote cannot be reached now. Nothing was changed. Try again when the device is online." +
+      ` (${info.message})`,
+  };
+}
+
 export async function runDirect(req: BridgeRequest, deps: DirectDeps): Promise<BridgeResult> {
   const startedAt = deps.now().toISOString();
   const base = {
@@ -197,6 +239,9 @@ export async function runDirect(req: BridgeRequest, deps: DirectDeps): Promise<B
     // that gate out of the way: there is no older desktop backend to meet.
     runnerVersion: RUNNER_SHIPPED_VERSION,
   };
+  // From here on the request's own copy: derived copies keep the sink, and
+  // the nested-repository list below is keyed by this very object.
+  deps = { ...deps, progress: progressSink(req, deps) };
   try {
     const data = await dispatch(req, deps);
     const nested = nestedLeftOut.get(deps);
@@ -216,7 +261,7 @@ export async function runDirect(req: BridgeRequest, deps: DirectDeps): Promise<B
       exitCode: err.exitCode,
       finishedAt: deps.now().toISOString(),
       data: await withStatusAfterFailure(req, deps, err),
-      error: err.info,
+      error: explainPromisorFailure(err.info),
     };
   }
 }
@@ -239,6 +284,8 @@ const READ_ONLY_ACTIONS: ReadonlySet<string> = new Set([
   "push-check",
   "exclude-list",
   "gitignore-list",
+  "check-ignore",
+  "branch-list",
   "verify-sparse-safety",
   "diagnostics",
   "remote-branches",
@@ -276,7 +323,10 @@ async function dispatch(req: BridgeRequest, deps: DirectDeps): Promise<Record<st
   if (BOOTSTRAP_ACTIONS.has(req.action)) {
     // These three work in the vault's folder whether or not it is a
     // repository yet, so git is started there.
-    const here: DirectDeps = { ...deps, repoDir: deps.repoDir !== "" ? deps.repoDir : deps.vaultDir };
+    const here: DirectDeps = {
+      ...deps,
+      repoDir: deps.repoDir !== "" ? deps.repoDir : (deps.targetDir ?? "") !== "" ? deps.targetDir! : deps.vaultDir,
+    };
     if (here.repoDir === "") throw fail("REPO_MISSING", "The vault's folder is not known.");
     if (req.action === "init-repo") return actionInitRepo(req, deps, here);
     if (req.action === "remote-branches") return actionRemoteBranches(req, here);
@@ -334,6 +384,12 @@ async function dispatch(req: BridgeRequest, deps: DirectDeps): Promise<Record<st
   if (req.action === "exclude-remove") return actionExcludeRemove(req, deps);
   if (req.action === "exclude-list") return { excludeList: await readRuleFile(deps, await excludeFile(deps)) };
   if (req.action === "gitignore-list") return { gitignoreList: await readRuleFile(deps, gitignoreFile(deps)) };
+  if (req.action === "check-ignore") return actionCheckIgnore(req, deps);
+  if (req.action === "branch-list") return branchList(deps);
+  if (req.action === "branch-create") return actionBranchCreate(req, deps);
+  if (req.action === "branch-switch") return actionBranchSwitch(req, deps);
+  if (req.action === "branch-delete") return actionBranchDelete(req, deps);
+  if (req.action === "branch-merge") return actionBranchMerge(req, deps);
   if (req.action === "gitignore-add") return actionGitignoreChange(req, deps, true);
   if (req.action === "gitignore-remove") return actionGitignoreChange(req, deps, false);
   if (req.action === "untrack-file") return actionUntrackFile(req, deps);
@@ -356,6 +412,10 @@ async function dispatch(req: BridgeRequest, deps: DirectDeps): Promise<Record<st
   if (req.action === "maintenance-repack") return actionMaintenanceRepack(deps);
   if (req.action === "repo-shallow") return actionRepoShallow(req, deps);
   if (req.action === "repo-unshallow") return actionRepoUnshallow(deps);
+  if (req.action === "repair-deepen") return actionRepairDeepen(deps);
+  if (req.action === "submodule-add") return actionSubmoduleAdd(req, deps);
+  if (req.action === "submodule-update") return actionSubmoduleUpdate(req, deps);
+  if (req.action === "submodule-commit") return actionSubmoduleCommit(req, deps);
   if (req.action === "repo-partial-enable") return actionRepoPartialEnable(deps);
   if (req.action === "repo-partial-disable") return actionRepoPartialDisable(deps);
   if (req.action === "repair-triage") return actionRepairTriage(deps);
@@ -416,7 +476,7 @@ async function actionStageFile(req: BridgeRequest, deps: DirectDeps): Promise<Re
   refuseIfProtected(path, protectedPaths);
   const excludes = protectedExcludesUnder(path, protectedPaths);
   if (mode === "all") {
-    const res = await git(deps, ["add", "--", path, ...excludes]);
+    const res = await addExcluding(deps, [], [path, ...excludes]);
     if (res.code !== 0) throw fail("GIT_FAILED", "git add failed.", res);
   } else if (mode === "update") {
     // Tracked changes only: a folder row of the Changes group must not pick
@@ -433,7 +493,12 @@ async function actionStageFile(req: BridgeRequest, deps: DirectDeps): Promise<Re
 async function actionUnstageFile(req: BridgeRequest, deps: DirectDeps): Promise<Record<string, string>> {
   const path = pathArg(req);
   const protectedPaths = protectedPathsOf(req);
-  refuseIfProtected(path, protectedPaths);
+  // Unstaging a protected path only puts the last commit's entry back into
+  // the index, the safe direction (clearProtectedIndex).
+  if (protectedPaths.some((p) => isUnder(path, p))) {
+    const cleared = await clearProtectedIndex(deps, await stagedUnderProtected(deps, [path]));
+    return { ...(await collectStatusFields(deps)), ...protectedUnstageFields(cleared) };
+  }
   const spec = [path, ...protectedExcludesUnder(path, protectedPaths)];
   let res = await git(deps, ["restore", "--staged", "--", ...spec]);
   if (res.code !== 0) {
@@ -441,7 +506,9 @@ async function actionUnstageFile(req: BridgeRequest, deps: DirectDeps): Promise<
     res = await git(deps, ["rm", "--cached", "-q", "--", ...spec]);
     if (res.code !== 0) throw fail("GIT_FAILED", "git restore --staged failed.", res);
   }
-  return collectStatusFields(deps);
+  const under = protectedPaths.filter((p) => path === "." || p.startsWith(path + "/"));
+  const cleared = await clearProtectedIndex(deps, await stagedUnderProtected(deps, under));
+  return { ...(await collectStatusFields(deps)), ...protectedUnstageFields(cleared) };
 }
 
 async function actionStageAll(req: BridgeRequest, deps: DirectDeps): Promise<Record<string, string>> {
@@ -454,13 +521,98 @@ async function actionStageAll(req: BridgeRequest, deps: DirectDeps): Promise<Rec
 }
 
 async function actionUnstageAll(req: BridgeRequest, deps: DirectDeps): Promise<Record<string, string>> {
-  const spec = [".", ...protectedPathsOf(req).map((p) => `:(exclude)${p}`)];
+  const protectedPaths = protectedPathsOf(req);
+  // The protected paths first: index plumbing that reads no blob, so it still
+  // runs when the rest needs the network in a partial clone.
+  const cleared = await clearProtectedIndex(deps, await stagedUnderProtected(deps, protectedPaths));
+  const spec = [".", ...protectedPaths.map((p) => `:(exclude)${p}`)];
   let res = await git(deps, ["restore", "--staged", "--", ...spec]);
   if (res.code !== 0) {
     res = await git(deps, ["reset", "-q", "--", ...spec]);
     if (res.code !== 0) throw fail("GIT_FAILED", "Unstaging failed.", res);
   }
-  return collectStatusFields(deps);
+  return { ...(await collectStatusFields(deps)), ...protectedUnstageFields(cleared) };
+}
+
+/** Staged entries under the given paths: where the index differs from HEAD. Trees only, no blob. */
+async function stagedUnderProtected(deps: DirectDeps, bases: readonly string[]): Promise<string[]> {
+  if (bases.length === 0) return [];
+  const hasHead = (await git(deps, ["rev-parse", "--verify", "--quiet", "HEAD"])).code === 0;
+  const res = hasHead
+    ? await git(deps, ["diff-index", "--cached", "--name-only", "-z", "--no-renames", "HEAD", "--", ...bases])
+    : await git(deps, ["ls-files", "--cached", "-z", "--", ...bases]);
+  return splitNul(res.stdout);
+}
+
+interface ProtectedCleared {
+  removed: string[];
+  restored: string[];
+  unmerged: string[];
+}
+
+/** First record of `-z` output whose path (after the tab) is exactly `path`. */
+function exactRecord(z: string, path: string): string | undefined {
+  return splitNul(z).find((r) => r.slice(r.indexOf("\t") + 1) === path);
+}
+
+/**
+ * Restore protected index entries from HEAD. Drop staged additions without
+ * removing the files on disk.
+ */
+async function clearProtectedIndex(deps: DirectDeps, paths: readonly string[]): Promise<ProtectedCleared> {
+  const done: ProtectedCleared = { removed: [], restored: [], unmerged: [] };
+  if (paths.length === 0) return done;
+  const hasHead = (await git(deps, ["rev-parse", "--verify", "--quiet", "HEAD"])).code === 0;
+  const cacheinfo: string[] = [];
+  const skip: string[] = [];
+  for (const path of paths) {
+    if (exactRecord((await git(deps, ["ls-files", "-u", "-z", "--", path])).stdout, path) !== undefined) {
+      done.unmerged.push(path);
+      continue;
+    }
+    const head = hasHead ? exactRecord((await git(deps, ["ls-tree", "-z", "HEAD", "--", path])).stdout, path) : undefined;
+    const idx = exactRecord((await git(deps, ["ls-files", "-s", "-z", "--", path])).stdout, path);
+    if (head === undefined) {
+      if (idx !== undefined) done.removed.push(path);
+      continue;
+    }
+    const [headMode, , headOid] = head.slice(0, head.indexOf("\t")).split(" ");
+    if (idx !== undefined) {
+      const [idxMode, idxOid] = idx.slice(0, idx.indexOf("\t")).split(" ");
+      if (idxMode === headMode && idxOid === headOid) continue;
+    }
+    done.restored.push(path);
+    cacheinfo.push("--cacheinfo", `${headMode},${headOid},${path}`);
+    if ((await deps.kindOf(deps.resolve(deps.repoDir, path))) === "none") skip.push(path);
+  }
+  if (done.removed.length > 0) {
+    const res = await git(deps, ["update-index", "--force-remove", "--", ...done.removed]);
+    if (res.code !== 0) throw fail("GIT_FAILED", "git update-index --force-remove failed.", res);
+  }
+  if (cacheinfo.length > 0) {
+    const res = await git(deps, ["update-index", "--add", ...cacheinfo]);
+    if (res.code !== 0) throw fail("GIT_FAILED", "Putting the committed version back into the index failed.", res);
+    if (skip.length > 0) await git(deps, ["update-index", "--skip-worktree", "--", ...skip]);
+  }
+  if (done.unmerged.length > 0) {
+    const res = await git(deps, ["reset", "-q", "--", ...done.unmerged]);
+    if (res.code !== 0) {
+      throw fail("GIT_FAILED", "git reset (restore the committed version of a conflicted protected path) failed.", res);
+    }
+  }
+  return done;
+}
+
+function protectedUnstageFields(c: ProtectedCleared): Record<string, string> {
+  return {
+    unstagedProtected: c.removed.join("\n"),
+    unstagedProtectedCount: String(c.removed.length),
+    restoredProtected: c.restored.join("\n"),
+    restoredProtectedCount: String(c.restored.length),
+    protectedUnstagedTotal: String(c.removed.length + c.restored.length),
+    resolvedProtected: c.unmerged.join("\n"),
+    resolvedProtectedCount: String(c.unmerged.length),
+  };
 }
 
 function boundedInt(v: unknown, fallback: number, min: number, max: number, maxDigits: number): number {
@@ -470,18 +622,68 @@ function boundedInt(v: unknown, fallback: number, min: number, max: number, maxD
 }
 
 const LOG_FORMAT = "--format=%x1e%H%x1f%cI%x1f%an%x1f%s";
+const EXTENDED_LOG_FORMAT = "--format=%x1e%H%x1f%cI%x1f%an%x1f%P%x1f%D%x1f%s";
 
 /** `file-log` (one path, renames followed) and `repo-log`, in the record format the history panels parse. */
 async function actionLog(req: BridgeRequest, deps: DirectDeps, forFile: boolean): Promise<Record<string, string>> {
   const path = forFile ? pathArg(req) : "";
   const limit = boundedInt(req.args["limit"], 30, 1, 100, 3);
   const skip = boundedInt(req.args["skip"], 0, 0, 999999, 6);
-  const args = forFile
-    ? ["log", "--follow", "--raw", "--numstat", `--max-count=${limit}`, `--skip=${skip}`, LOG_FORMAT, "--", path]
-    : ["log", "--name-status", "--find-renames", `--max-count=${limit}`, `--skip=${skip}`, LOG_FORMAT];
   // A repository nobody has committed to yet has no history, which is an
   // empty list and not a failure: git itself answers that case with an error.
   const born = (await git(deps, ["rev-parse", "--verify", "-q", "HEAD"])).code === 0;
+  // The branch graph asks for more: parents and ref names, an order that
+  // keeps a branch together, and the branches the panel's two switches name.
+  // Both switches are read as fixed values and never reach git as text.
+  if (!forFile && req.args["extended"] === true) {
+    const scope = req.args["scope"] === "all" ? "all" : "current";
+    const remotes = req.args["remotes"] === true;
+    const revs = ["HEAD"];
+    const deco = ["--decorate-refs=HEAD", "--decorate-refs=refs/heads/", "--decorate-refs=refs/tags/"];
+    if (scope === "all") revs.push("--branches");
+    if (remotes) {
+      deco.push("--decorate-refs=refs/remotes/");
+      if (scope === "all") revs.push("--remotes");
+      else if ((await git(deps, ["rev-parse", "-q", "--verify", "@{upstream}^{commit}"])).code === 0) {
+        revs.push("@{upstream}");
+      }
+    }
+    // A merge that stopped halfway: the commit being merged in joins the list
+    // whatever the switches say, and both ends are named, so the panel can
+    // draw the merge that does not exist yet.
+    const mergeHead = born ? await out(deps, ["rev-parse", "-q", "--verify", "MERGE_HEAD^{commit}"]) : "";
+    const head = mergeHead !== "" ? await out(deps, ["rev-parse", "-q", "--verify", "HEAD^{commit}"]) : "";
+    if (mergeHead !== "") revs.push(mergeHead);
+    const res = born
+      ? await git(deps, [
+          "log",
+          "--topo-order",
+          "--name-status",
+          "--find-renames",
+          `--max-count=${limit}`,
+          `--skip=${skip}`,
+          ...deco,
+          EXTENDED_LOG_FORMAT,
+          ...revs,
+          "--",
+        ])
+      : { code: 0, stdout: "", stderr: "" };
+    if (res.code !== 0) throw fail("GIT_FAILED", "git log failed.", res);
+    return {
+      log: stripTrailingNewlines(res.stdout),
+      limit: String(limit),
+      skip: String(skip),
+      ...(born ? { extended: "1", scope, remotes: String(remotes), mergeHead, head } : {}),
+      // How many files the merge still has in conflict: the history panel says
+      // it on the merge row, and it may be open when no status has been read.
+      ...(mergeHead !== ""
+        ? { mergeConflicts: String((await conflictedFiles(deps)).split("\n").filter((l) => l !== "").length) }
+        : {}),
+    };
+  }
+  const args = forFile
+    ? ["log", "--follow", "--raw", "--numstat", `--max-count=${limit}`, `--skip=${skip}`, LOG_FORMAT, "--", path]
+    : ["log", "--name-status", "--find-renames", `--max-count=${limit}`, `--skip=${skip}`, LOG_FORMAT];
   const res = born ? await git(deps, args) : { code: 0, stdout: "", stderr: "" };
   if (res.code !== 0) throw fail("GIT_FAILED", "git log failed.", res);
   const log = stripTrailingNewlines(res.stdout);
@@ -566,8 +768,15 @@ export function trimDiffToHunks(
 
 async function actionDiffFile(req: BridgeRequest, deps: DirectDeps): Promise<Record<string, string>> {
   const path = pathArg(req);
-  const from = strArg(req, "from");
+  const askedFrom = strArg(req, "from");
+  let from = askedFrom;
   const to = strArg(req, "to", "WORKTREE");
+  // A repository with no commit yet has no HEAD, and git stops with "bad
+  // revision 'HEAD'". The empty tree stands in for it, so a file staged
+  // before the first commit shows as all added.
+  if (from === "HEAD" && (await git(deps, ["rev-parse", "--verify", "-q", "HEAD^{commit}"])).code !== 0) {
+    from = EMPTY_TREE_HASH;
+  }
   let args: string[];
   // Two pseudo-refs. A staged row is HEAD against the index, an unstaged row
   // the index against the working tree; showing HEAD against the working
@@ -601,7 +810,7 @@ async function actionDiffFile(req: BridgeRequest, deps: DirectDeps): Promise<Rec
     hunksTotal: String(trimmed.total),
     diffBytesTotal: String(trimmed.totalBytes),
     diffBytesLimit: String(limit),
-    from,
+    from: askedFrom,
     to,
     path,
   };
@@ -1091,8 +1300,6 @@ async function actionUnstageProtected(req: BridgeRequest, deps: DirectDeps): Pro
   const raw = req.args["paths"];
   const paths = Array.isArray(raw) ? raw.filter((p): p is string => typeof p === "string" && p !== "") : [];
   if (paths.length === 0) throw fail("BAD_REQUEST", "No paths provided.");
-  const accepted: string[] = [];
-  const unmerged: string[] = [];
   for (const path of paths) {
     if (!validRelPath(path)) throw fail("BAD_REQUEST", "Invalid file path.");
     if (!protectedPaths.some((p) => isUnder(path, p))) {
@@ -1101,37 +1308,9 @@ async function actionUnstageProtected(req: BridgeRequest, deps: DirectDeps): Pro
         `Not a protected sparse path: ${path}. This action only clears protected paths out of the index.`
       );
     }
-    const entries = splitNul((await git(deps, ["ls-files", "--cached", "-z", "--", path])).stdout);
-    if (!entries.includes(path)) continue;
-    if ((await out(deps, ["ls-files", "-u", "--", path])) !== "") {
-      unmerged.push(path);
-      continue;
-    }
-    if (await existsAtCommit(deps, "HEAD", path)) {
-      throw fail(
-        "SAFETY_BLOCKED",
-        `${path} is tracked in HEAD. Removing it from the index here would stage a deletion of committed content; resolve that one with git in a terminal.`
-      );
-    }
-    accepted.push(path);
   }
-  if (accepted.length > 0) {
-    const res = await git(deps, ["update-index", "--force-remove", "--", ...accepted]);
-    if (res.code !== 0) throw fail("GIT_FAILED", "git update-index --force-remove failed.", res);
-  }
-  if (unmerged.length > 0) {
-    const res = await git(deps, ["reset", "-q", "--", ...unmerged]);
-    if (res.code !== 0) {
-      throw fail("GIT_FAILED", "git reset (restore the committed version of a conflicted protected path) failed.", res);
-    }
-  }
-  return {
-    ...(await collectStatusFields(deps)),
-    unstagedProtected: accepted.join("\n"),
-    unstagedProtectedCount: String(accepted.length),
-    resolvedProtected: unmerged.join("\n"),
-    resolvedProtectedCount: String(unmerged.length),
-  };
+  const cleared = await clearProtectedIndex(deps, paths);
+  return { ...(await collectStatusFields(deps)), ...protectedUnstageFields(cleared) };
 }
 
 // ---- leaving local-only states: commits that cannot be pushed, a rebase -------
@@ -1714,6 +1893,14 @@ async function actionCloneIntoVault(req: BridgeRequest, deps: DirectDeps, here: 
   }
   let stagedExisting = false;
   if (stageExisting) stagedExisting = (await stageAllExceptProtected(here, protectedPaths)).code === 0;
+  // A repository with submodules is only whole with them; a failure does not
+  // undo the clone (the runner's clone, step for step).
+  let submodulesReady = "";
+  if (unwritten === "" && (await hasGitmodules(here))) {
+    const res = await gitNet(here, ["submodule", "update", "--init", "--recursive"], CLONE_TIMEOUT_SECONDS);
+    submodulesReady = String(res.code === 0);
+    if (res.code === 0) for (const p of await submodulePaths(here)) await attachSubmoduleBranch(here, p);
+  }
   const data = {
     ...(await collectStatusFields(here)),
     cloned: "true",
@@ -1722,6 +1909,7 @@ async function actionCloneIntoVault(req: BridgeRequest, deps: DirectDeps, here: 
     configDirTracked: String(configDirTracked),
     previousGit,
     stagedExisting: String(stagedExisting),
+    submodulesReady,
   };
   if (unwritten !== "") {
     throw new ActionError({
@@ -1875,7 +2063,9 @@ async function actionRepoPartialEnable(deps: DirectDeps): Promise<Record<string,
     // usage unchanged.
     const before = await packedKb(deps);
     const repacked = (await git(deps, ["repack", "-a", "-d", "--filter=blob:none"])).code === 0;
-    shed = repacked && (await packedKb(deps)) < before;
+    // Smaller packs alone do not prove it: several packs folded into one are
+    // smaller too. Something has to be gone that the remote now promises.
+    shed = repacked && (await packedKb(deps)) < before && (await missingObjects(deps)) > 0;
   }
   if (version >= 249) prefetched = (await gitNet(deps, ["backfill", "--sparse"], CLONE_TIMEOUT_SECONDS)).code === 0;
   return { ...(await collectStatusFields(deps)), partialShed: String(shed), partialPrefetched: String(prefetched) };
@@ -1977,6 +2167,22 @@ async function actionRepairScan(deps: DirectDeps): Promise<Record<string, string
     }
   }
 
+  // A partial clone can treat missing objects as promised. Account for that when
+  // assessing repair results.
+  const refetched: string[] = [];
+  const pending: string[] = [];
+  const promisor =
+    (await out(deps, ["config", "--get", "remote.origin.promisor"])) === "true" ||
+    (await out(deps, ["config", "--get", "extensions.partialclone"])) !== "";
+  if (promisor) {
+    for (const rel of emptied) {
+      const m = /^([0-9a-f]{2})\/([0-9a-f]+)$/.exec(rel);
+      if (m === null) continue;
+      const oid = `${m[1] ?? ""}${m[2] ?? ""}`;
+      ((await gitNet(deps, ["cat-file", "-e", oid], 120)).code === 0 ? refetched : pending).push(oid);
+    }
+  }
+
   const hasUpstream = (await git(deps, ["rev-parse", "--verify", "--quiet", "@{upstream}"])).code === 0;
   const ahead = hasUpstream ? Number(await out(deps, ["rev-list", "--count", "@{upstream}..HEAD"])) || 0 : 0;
   const verified = await repairVerify(deps);
@@ -1984,6 +2190,8 @@ async function actionRepairScan(deps: DirectDeps): Promise<Record<string, string
     ...verified,
     removedObjects: emptied.join("\n"),
     removedCount: String(emptied.length),
+    removedRefetched: refetched.join("\n"),
+    removedPending: pending.join("\n"),
     commitGraphDropped: String(graphDropped),
     aheadCount: String(ahead),
     hasUpstream: String(hasUpstream),
@@ -2135,7 +2343,39 @@ async function actionRepairTriage(deps: DirectDeps): Promise<Record<string, stri
     liveProcesses: running.join("\n"),
     liveGit: String(running.length > 0),
     previousGitDirs: previous.join("\n"),
+    historyCut: await historyCut(deps),
   };
+}
+
+/**
+ * Only merge-base exit 1 establishes a missing common ancestor. Other failures
+ * leave the result unknown.
+ */
+async function historyCut(deps: DirectDeps): Promise<string> {
+  if ((await out(deps, ["rev-parse", "--is-shallow-repository"])) !== "true") return "false";
+  if ((await git(deps, ["rev-parse", "--verify", "--quiet", "HEAD"])).code !== 0) return "false";
+  if (!(await hasUpstream(deps))) return "false";
+  const res = await git(deps, ["merge-base", "HEAD", "@{upstream}"]);
+  return res.code === 0 ? "false" : res.code === 1 ? "true" : "";
+}
+
+/**
+ * Deepen the shortened history in doubling steps until the branch and its
+ * upstream meet again; seven rounds at most, 12,700 commits. Nothing local is
+ * touched and the reflog stays: this keeps more history, never less.
+ */
+async function actionRepairDeepen(deps: DirectDeps): Promise<Record<string, string>> {
+  let cut = await historyCut(deps);
+  let step = 100;
+  let total = 0;
+  for (let round = 0; cut === "true" && round < 7; round++) {
+    const res = await gitNet(deps, ["fetch", `--deepen=${step}`, "origin"], CLONE_TIMEOUT_SECONDS);
+    if (res.code !== 0) throw fail("GIT_FAILED", "git fetch --deepen failed.", res);
+    total += step;
+    cut = await historyCut(deps);
+    step *= 2;
+  }
+  return { ...(await collectStatusFields(deps)), historyCut: cut, deepenedBy: String(total) };
 }
 
 /**
@@ -2237,8 +2477,30 @@ async function safetyGate(deps: DirectDeps, protectedPaths: readonly string[]): 
  * Skip protected paths and the queue. Remove previously tracked queue files from
  * the index only.
  */
+/**
+ * If ignored exclusions break git add, retry with literal file names. Propagate
+ * errors from the retry.
+ */
+async function addExcluding(deps: DirectDeps, flags: readonly string[], spec: readonly string[]): Promise<ExecResult> {
+  const first = await git(deps, ["add", ...flags, "--", ...spec]);
+  if (first.code === 0) return first;
+  const listed = await git(deps, [
+    "ls-files", "--others", "--exclude-standard", "--modified", "--deleted", "-z", "--", ...spec,
+  ]);
+  if (listed.code !== 0) return first;
+  if (listed.stdout === "") return listed;
+  return deps.exec(
+    deps.gitPath,
+    [
+      "-c", "core.quotePath=false", "-c", "core.pager=cat", "--literal-pathspecs",
+      "add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul",
+    ],
+    { cwd: deps.repoDir, env: silentEnv(false), stdin: listed.stdout }
+  );
+}
+
 async function stageAllExceptProtected(deps: DirectDeps, protectedPaths: readonly string[]): Promise<ExecResult> {
-  const added = await git(deps, ["add", "-A", "--", ".", ...protectedPaths.map((p) => `:(exclude)${p}`)]);
+  const added = await addExcluding(deps, ["-A"], [".", ...protectedPaths.map((p) => `:(exclude)${p}`)]);
   if (added.code === 0) await keepNestedReposOut(deps);
   const runtime = deps.runtimeInRepo;
   if (added.code !== 0 || !validRelPath(runtime)) return added;
@@ -2276,6 +2538,177 @@ async function keepNestedReposOut(deps: DirectDeps): Promise<string[]> {
   for (const p of nested) await addRuleLine(deps, file, `/${p}/`, "the exclude file");
   nestedLeftOut.set(deps, [...(nestedLeftOut.get(deps) ?? []), ...nested]);
   return nested;
+}
+
+// ---- submodules (v18): the runner's section, step for step ------------------
+
+async function hasGitmodules(deps: DirectDeps): Promise<boolean> {
+  return (await deps.kindOf(deps.resolve(deps.repoDir, ".gitmodules"))) === "file";
+}
+
+/** The paths `.gitmodules` names, in its order. */
+async function submodulePaths(deps: DirectDeps): Promise<string[]> {
+  if (!(await hasGitmodules(deps))) return [];
+  return (await out(deps, ["config", "-f", ".gitmodules", "--get-regexp", "^submodule\\..*\\.path$"]))
+    .split(/\r?\n/)
+    .filter((l) => l !== "")
+    .map((l) => l.slice(l.indexOf(" ") + 1));
+}
+
+function inSub(deps: DirectDeps, path: string): DirectDeps {
+  return { ...deps, repoDir: deps.resolve(deps.repoDir, path) };
+}
+
+/** The branch a submodule's commits go to: its own, the one `.gitmodules` names, or its remote's default. */
+async function submoduleBranch(deps: DirectDeps, path: string): Promise<string> {
+  const sub = inSub(deps, path);
+  const own = await out(sub, ["symbolic-ref", "--short", "-q", "HEAD"]);
+  if (own !== "") return own;
+  const names = (await out(deps, ["config", "-f", ".gitmodules", "--get-regexp", "^submodule\\..*\\.path$"]))
+    .split(/\r?\n/)
+    .filter((l) => l.slice(l.indexOf(" ") + 1) === path)
+    .map((l) => l.slice(0, l.indexOf(" ")).replace(/^submodule\./, "").replace(/\.path$/, ""));
+  if (names[0] !== undefined) {
+    const named = await out(deps, ["config", "-f", ".gitmodules", "--get", `submodule.${names[0]}.branch`]);
+    if (named !== "") return named;
+  }
+  return (await out(sub, ["symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD"])).replace(/^origin\//, "");
+}
+
+/** After `submodule update`: back on the branch when the recorded commit is its remote tip. */
+async function attachSubmoduleBranch(deps: DirectDeps, path: string): Promise<void> {
+  const sub = inSub(deps, path);
+  if ((await git(sub, ["symbolic-ref", "-q", "HEAD"])).code === 0) return;
+  const b = await submoduleBranch(deps, path);
+  if (b === "" || !validBranchName(b)) return;
+  const head = await out(sub, ["rev-parse", "-q", "--verify", "HEAD"]);
+  const tip = await out(sub, ["rev-parse", "-q", "--verify", `refs/remotes/origin/${b}`]);
+  if (head === "" || head !== tip) return;
+  const local = await out(sub, ["rev-parse", "-q", "--verify", `refs/heads/${b}`]);
+  if (local === "") await git(sub, ["switch", "-q", "-c", b, "--track", `origin/${b}`]);
+  else if (local === head) await git(sub, ["switch", "-q", b]);
+}
+
+async function requireSubmodule(deps: DirectDeps, path: string): Promise<void> {
+  if (path === "" || !(await submodulePaths(deps)).includes(path)) {
+    throw fail("BAD_REQUEST", `${path} is not a submodule of this repository.`);
+  }
+}
+
+async function actionSubmoduleAdd(req: BridgeRequest, deps: DirectDeps): Promise<Record<string, string>> {
+  const url = strArg(req, "url");
+  const path = strArg(req, "path");
+  const branch = strArg(req, "branch");
+  if (!validRemoteUrl(url)) throw fail("BAD_REQUEST", INVALID_URL);
+  if (!validRelPath(path)) throw fail("BAD_REQUEST", "Invalid folder for the submodule.");
+  if (branch !== "" && !validBranchName(branch)) throw fail("BAD_REQUEST", "Invalid branch name.");
+  const target = deps.resolve(deps.repoDir, path);
+  if ((await deps.kindOf(target)) !== null && (await deps.listFiles(target)).length > 0) {
+    throw fail("BAD_REQUEST", `The folder ${path} already exists and is not empty; a submodule needs an empty or new folder.`);
+  }
+  // A local repository typed by the user is allowed; an update never
+  // overrides git's refusal for an address someone else wrote.
+  const pre = url.startsWith("file:///") ? ["-c", "protocol.file.allow=always"] : [];
+  const res = await gitNet(
+    deps,
+    [...pre, "submodule", "add", ...(branch !== "" ? ["-b", branch] : []), "--", url, path],
+    CLONE_TIMEOUT_SECONDS
+  );
+  if (res.code !== 0) throw fail("GIT_FAILED", "git submodule add failed.", res);
+  return { ...(await collectStatusFields(deps)), submoduleAdded: path };
+}
+
+async function actionSubmoduleUpdate(req: BridgeRequest, deps: DirectDeps): Promise<Record<string, string>> {
+  const path = strArg(req, "path");
+  if (!(await hasGitmodules(deps))) throw fail("BAD_REQUEST", "This repository has no submodules.");
+  if (path !== "") await requireSubmodule(deps, path);
+  const res = await gitNet(
+    deps,
+    ["submodule", "update", "--init", "--recursive", ...(path !== "" ? ["--", path] : [])],
+    CLONE_TIMEOUT_SECONDS
+  );
+  if (res.code !== 0) throw fail("GIT_FAILED", "git submodule update failed.", res);
+  for (const p of await submodulePaths(deps)) if (path === "" || p === path) await attachSubmoduleBranch(deps, p);
+  return collectStatusFields(deps);
+}
+
+/**
+ * Commit what changed inside one submodule, then stage its new link here.
+ * The identity is this repository's, passed to that one commit only.
+ */
+async function actionSubmoduleCommit(req: BridgeRequest, deps: DirectDeps): Promise<Record<string, string>> {
+  const path = strArg(req, "path");
+  const message = strArg(req, "message");
+  await requireSubmodule(deps, path);
+  if (message.trim() === "") throw fail("BAD_REQUEST", "Commit message is empty.");
+  if (message.length > 1000) throw fail("BAD_REQUEST", "Commit message is longer than 1000 characters.");
+  if ((await deps.kindOf(deps.resolve(deps.resolve(deps.repoDir, path), ".git"))) === null) {
+    throw fail("BAD_REQUEST", `The submodule ${path} is not checked out here yet; update it first.`);
+  }
+  const head = await commitInSubmodule(deps, path, message);
+  const staged = await git(deps, ["add", "--", path]);
+  if (staged.code !== 0) throw fail("GIT_FAILED", "Staging the submodule's new link failed.", staged);
+  return { ...(await collectStatusFields(deps)), submoduleCommitted: String(head !== ""), submoduleHead: head };
+}
+
+/**
+ * `add -A` and a commit inside one submodule; its new HEAD, or "" when there
+ * was nothing to commit. The identity is this repository's, passed to that
+ * one commit only.
+ */
+async function commitInSubmodule(deps: DirectDeps, path: string, message: string): Promise<string> {
+  const sub = inSub(deps, path);
+  const added = await git(sub, ["add", "-A"]);
+  if (added.code !== 0) throw fail("GIT_FAILED", `git add inside the submodule ${path} failed.`, added);
+  if ((await git(sub, ["diff", "--cached", "--quiet"])).code === 0) return "";
+  const name = await out(deps, ["config", "--get", "user.name"]);
+  const email = await out(deps, ["config", "--get", "user.email"]);
+  const ident = name !== "" && email !== "" ? ["-c", `user.name=${name}`, "-c", `user.email=${email}`] : [];
+  const res = await git(sub, [...ident, "commit", "-q", "-m", message]);
+  if (res.code !== 0) {
+    throw fail("GIT_FAILED", `git commit inside the submodule ${path} failed (is a git identity set for this repository?).`, res);
+  }
+  return out(sub, ["rev-parse", "HEAD"]);
+}
+
+/**
+ * Commit and sync take notes edited inside a submodule with them: committed
+ * into the submodule first, with the same message, so the vault's own
+ * `add -A` stages the new link. The paths committed in.
+ */
+async function commitInsideSubmodules(deps: DirectDeps, message: string): Promise<string[]> {
+  const done: string[] = [];
+  for (const p of await submodulePaths(deps)) {
+    const sub = inSub(deps, p);
+    if ((await deps.kindOf(deps.resolve(sub.repoDir, ".git"))) === null) continue;
+    if ((await out(sub, ["status", "--porcelain"])) === "") continue;
+    if ((await commitInSubmodule(deps, p, message)) !== "") done.push(p);
+  }
+  return done;
+}
+
+/**
+ * Before this repository is pushed, every checked-out submodule whose
+ * commits are on no remote branch pushes them first; a failure stops the
+ * push here, so a pushed link never names a commit nobody else can fetch.
+ */
+async function pushSubmoduleCommits(deps: DirectDeps, timeoutSeconds: number): Promise<string[]> {
+  const pushed: string[] = [];
+  for (const p of await submodulePaths(deps)) {
+    const sub = inSub(deps, p);
+    if ((await deps.kindOf(deps.resolve(sub.repoDir, ".git"))) === null) continue;
+    if ((await out(sub, ["rev-list", "-n1", "HEAD", "--not", "--remotes"])) === "") continue;
+    const b = await submoduleBranch(deps, p);
+    if (b === "" || !validBranchName(b)) {
+      throw fail("GIT_FAILED", `The submodule ${p} has commits its remote does not have, and no branch to push them to; this repository was not pushed.`);
+    }
+    const res = await gitNet(sub, ["push", "origin", `HEAD:refs/heads/${b}`], timeoutSeconds);
+    if (res.code !== 0) {
+      throw fail("GIT_FAILED", `Pushing the submodule ${p} failed, so this repository was not pushed: its link would name a commit nobody else can fetch.`, res);
+    }
+    pushed.push(p);
+  }
+  return pushed;
 }
 
 /**
@@ -2363,6 +2796,38 @@ async function aheadBehind(deps: DirectDeps): Promise<{ ahead: number; behind: n
   return m ? { behind: Number(m[1]), ahead: Number(m[2]) } : { behind: 0, ahead: 0 };
 }
 
+/** The checked-out branch, or "" on a detached HEAD. Unlike `currentBranch`, never throws. */
+function branchOrEmpty(deps: DirectDeps): Promise<string> {
+  return out(deps, ["symbolic-ref", "--short", "-q", "HEAD"]);
+}
+
+async function hasUpstream(deps: DirectDeps): Promise<boolean> {
+  return (await git(deps, ["rev-parse", "--verify", "--quiet", "@{upstream}"])).code === 0;
+}
+
+/**
+ * Check again for tracking after the first push. A new local branch can
+ * legitimately have no upstream.
+ */
+async function adoptUpstreamIfPublished(deps: DirectDeps): Promise<boolean> {
+  if (await hasUpstream(deps)) return true;
+  const branch = await branchOrEmpty(deps);
+  if (branch === "") return false;
+  if ((await git(deps, ["show-ref", "--verify", "-q", `refs/remotes/origin/${branch}`])).code !== 0) return false;
+  return (await git(deps, ["branch", `--set-upstream-to=origin/${branch}`, branch])).code === 0;
+}
+
+/**
+ * An automatic sync asks for this: a branch made on this device and never
+ * pushed stays on the device until a person presses Sync or Push. The first
+ * branch of an empty remote is not held back: nothing would ever publish it.
+ */
+async function keepsBranchLocal(req: BridgeRequest, deps: DirectDeps): Promise<boolean> {
+  if (req.args["keepUnpublished"] !== true) return false;
+  if (await hasUpstream(deps)) return false;
+  return (await out(deps, ["for-each-ref", "--count=1", "refs/remotes/origin"])) !== "";
+}
+
 function messageOf(req: BridgeRequest): string {
   const m = req.args["message"];
   return typeof m === "string" ? m : "";
@@ -2376,6 +2841,17 @@ async function actionPull(req: BridgeRequest, deps: DirectDeps): Promise<Record<
     throw fail("CONFLICT", "A merge is already in progress. Resolve or abort it first.").with({
       conflicts: await conflictedFiles(deps),
     });
+  }
+  if (!(await hasUpstream(deps)) && (await branchOrEmpty(deps)) !== "") {
+    const fetched = await gitNet(deps, ["fetch", "--prune"], req.timeoutSeconds);
+    if (fetched.code !== 0) throw fail("GIT_FAILED", "git fetch failed.", fetched);
+    if (!(await adoptUpstreamIfPublished(deps))) {
+      return {
+        ...(await collectStatusFields(deps)),
+        pullOutput: "This branch is not on the remote yet, so there is nothing to pull. A push publishes it.",
+        unpublished: "true",
+      };
+    }
   }
   const res = await gitNet(deps, ["pull", "--no-rebase", "--no-edit"], req.timeoutSeconds);
   const pullOutput = redact(stripTrailingNewlines(res.stdout));
@@ -2396,6 +2872,234 @@ async function actionPull(req: BridgeRequest, deps: DirectDeps): Promise<Record<
   return { ...(await collectStatusFields(deps)), pullOutput };
 }
 
+/**
+ * Which of the given paths an ignore rule keeps out of a commit. A tracked
+ * path is never named: an ignore rule does not apply to it.
+ */
+async function actionCheckIgnore(req: BridgeRequest, deps: DirectDeps): Promise<Record<string, string>> {
+  const raw = req.args["paths"];
+  const paths = (Array.isArray(raw) ? raw : []).filter(
+    (p): p is string =>
+      typeof p === "string" && p !== "" && !p.includes("\0") && !p.startsWith("/") && !/(^|\/)\.\.(\/|$)/.test(p)
+  );
+  if (paths.length === 0) return { ignoredPaths: "" };
+  const res = await deps.exec(
+    deps.gitPath,
+    ["-c", "core.quotePath=false", "-c", "core.pager=cat", "check-ignore", "-z", "--stdin"],
+    { cwd: deps.repoDir, env: silentEnv(false), stdin: paths.join("\0") + "\0" }
+  );
+  // 0 = some are ignored, 1 = none is; anything else is a failure.
+  if (res.code !== 0 && res.code !== 1) throw fail("GIT_FAILED", "git check-ignore failed.", res);
+  return { ignoredPaths: res.stdout.split("\0").filter((p) => p !== "").join("\n") };
+}
+
+// ---- branches: list, create, switch, delete --------------------------------
+// Local work only. Nothing here talks to the remote, nothing deletes a branch
+// on it, and nothing forces a push.
+
+const BRANCH_FORMAT =
+  "--format=%(refname)%09%(objectname:short)%09%(upstream:short)%09%(HEAD)%09%(committerdate:iso-strict)";
+const SWITCH_REFUSED =
+  "Git keeps a file you changed here when the other branch has a different version of it: commit or discard that change first.";
+
+async function branchList(deps: DirectDeps): Promise<Record<string, string>> {
+  const res = await git(deps, ["for-each-ref", BRANCH_FORMAT, "refs/heads", "refs/remotes"]);
+  if (res.code !== 0) throw fail("GIT_FAILED", "Could not list the branches.", res);
+  return {
+    branchList: stripTrailingNewlines(res.stdout),
+    currentBranch: await out(deps, ["symbolic-ref", "-q", "--short", "HEAD"]),
+  };
+}
+
+/** After a change: the new list and a fresh status in one answer. */
+async function branchesWithStatus(deps: DirectDeps): Promise<Record<string, string>> {
+  return { ...(await collectStatusFields(deps)), ...(await branchList(deps)) };
+}
+
+async function branchExists(deps: DirectDeps, ref: string): Promise<boolean> {
+  return (await git(deps, ["show-ref", "--verify", "-q", ref])).code === 0;
+}
+
+async function refuseBranchChangeMidOperation(deps: DirectDeps): Promise<void> {
+  if ((await rebaseInProgress(deps)) || (await mergeInProgress(deps))) {
+    // With the files, so the window this opens lists what is left to resolve.
+    throw fail("CONFLICT", "A merge or rebase is in progress. Finish or abort it before changing branches.").with({
+      conflicts: await conflictedFiles(deps),
+    });
+  }
+}
+
+function branchNameArg(req: BridgeRequest): string {
+  const name = strArg(req, "name");
+  if (!validBranchName(name)) throw fail("BAD_REQUEST", "Invalid branch name.");
+  return name;
+}
+
+async function actionBranchCreate(req: BridgeRequest, deps: DirectDeps): Promise<Record<string, string>> {
+  const name = branchNameArg(req);
+  const from = strArg(req, "from", "HEAD");
+  if (!validCommitish(from)) throw fail("BAD_REQUEST", "Invalid commit reference.");
+  if ((await git(deps, ["rev-parse", "--verify", "-q", "HEAD"])).code !== 0) {
+    throw fail("BAD_REQUEST", "This repository has no commit yet, so there is nothing to branch from.");
+  }
+  if (await branchExists(deps, `refs/heads/${name}`)) {
+    throw fail("BAD_REQUEST", `A branch named '${name}' already exists.`);
+  }
+  let res;
+  if (req.args["switch"] === true) {
+    await refuseBranchChangeMidOperation(deps);
+    res = await git(deps, ["switch", "-c", name, from]);
+  } else {
+    res = await git(deps, ["branch", "--", name, from]);
+  }
+  if (res.code !== 0) throw fail("GIT_FAILED", `Could not create the branch '${name}'.`, res);
+  return branchesWithStatus(deps);
+}
+
+/**
+ * `name` is a local branch. When it does not exist yet and `track` names a
+ * branch of the remote ("origin/x"), the local one is created to follow it.
+ */
+async function actionBranchSwitch(req: BridgeRequest, deps: DirectDeps): Promise<Record<string, string>> {
+  const name = branchNameArg(req);
+  const track = strArg(req, "track");
+  await refuseBranchChangeMidOperation(deps);
+  let res;
+  if (await branchExists(deps, `refs/heads/${name}`)) {
+    res = await git(deps, ["switch", name]);
+  } else {
+    if (!validBranchName(track) || !(await branchExists(deps, `refs/remotes/${track}`))) {
+      throw fail("BAD_REQUEST", `There is no branch named '${name}'.`);
+    }
+    res = await git(deps, ["switch", "-c", name, "--track", track]);
+  }
+  if (res.code !== 0) throw fail("GIT_FAILED", `Could not switch to '${name}'. ${SWITCH_REFUSED}`, res);
+  return branchesWithStatus(deps);
+}
+
+/**
+ * Deletes a LOCAL branch. Without `force` git refuses a branch whose commits
+ * are on no other branch, and that refusal comes back as BRANCH_NOT_MERGED so
+ * the plugin can ask once more before anything is lost.
+ */
+async function actionBranchDelete(req: BridgeRequest, deps: DirectDeps): Promise<Record<string, string>> {
+  const name = branchNameArg(req);
+  if (!(await branchExists(deps, `refs/heads/${name}`))) {
+    throw fail("BAD_REQUEST", `There is no branch named '${name}'.`);
+  }
+  if ((await out(deps, ["symbolic-ref", "-q", "--short", "HEAD"])) === name) {
+    throw fail("BAD_REQUEST", `'${name}' is the branch you are on. Switch to another branch first.`);
+  }
+  const res = await git(deps, ["branch", req.args["force"] === true ? "-D" : "-d", "--", name]);
+  if (res.code !== 0) {
+    if (res.stderr.includes("not fully merged")) {
+      throw fail("BRANCH_NOT_MERGED", `'${name}' has commits that are on no other branch.`, res);
+    }
+    throw fail("GIT_FAILED", `Could not delete the branch '${name}'.`, res);
+  }
+  return branchesWithStatus(deps);
+}
+
+/**
+ * Merge a local branch without fetching or pushing. Leave the merge open on
+ * conflicts.
+ */
+async function actionBranchMerge(req: BridgeRequest, deps: DirectDeps): Promise<Record<string, string>> {
+  const protectedPaths = protectedPathsOf(req);
+  await requireIdentity(deps);
+  const name = branchNameArg(req);
+  const track = strArg(req, "track");
+  await refuseBranchChangeMidOperation(deps);
+  const current = await branchOrEmpty(deps);
+  if (current === "") throw fail("GIT_FAILED", "Detached HEAD; switch to a branch before merging into it.");
+  if (current === name) throw fail("BAD_REQUEST", `'${name}' is the branch you are on.`);
+  let target: string;
+  if (await branchExists(deps, `refs/heads/${name}`)) target = `refs/heads/${name}`;
+  else if (validBranchName(track) && (await branchExists(deps, `refs/remotes/${track}`))) target = `refs/remotes/${track}`;
+  else throw fail("BAD_REQUEST", `There is no branch named '${name}'.`);
+  await safetyGate(deps, protectedPaths);
+  const res = await git(deps, ["merge", "--no-edit", target]);
+  const mergeOutput = redact(stripTrailingNewlines(res.stdout));
+  if (res.code !== 0) {
+    const conflicts = await conflictedFiles(deps);
+    if (conflicts !== "") {
+      throw fail(
+        "CONFLICT",
+        `Merging '${name}' produced conflicts. Resolve them and commit, or abort the merge.`,
+        res
+      ).with({ conflicts, pullOutput: mergeOutput });
+    }
+    throw fail(
+      "GIT_FAILED",
+      `Could not merge '${name}'. Git keeps a file you changed here when the merge would change it too: commit or discard that change first.`,
+      res
+    );
+  }
+  await reapplySparseIfEnabled(deps, "after the merge");
+  await safetyGate(deps, protectedPaths);
+  return { ...(await branchesWithStatus(deps)), mergeOutput };
+}
+
+function byteLimit(req: BridgeRequest, key: string): number {
+  const v = req.args[key];
+  return typeof v === "number" && Number.isFinite(v) && v > 0 ? Math.floor(v) : 0;
+}
+
+/** Check staged size only when the request supplies a limit. */
+async function largeGate(req: BridgeRequest, deps: DirectDeps): Promise<void> {
+  if (req.args["allowLarge"] === true) return;
+  const fileLimit = byteLimit(req, "largeFileBytes");
+  const totalLimit = byteLimit(req, "largeTotalBytes");
+  if (fileLimit === 0 && totalLimit === 0) return;
+  // A merge being concluded stages the other side's files: the remote has
+  // them already, so their size says nothing about the push.
+  if (await mergeInProgress(deps)) return;
+  const raw = await git(deps, ["diff", "--cached", "--raw", "-z", "--no-renames", "--no-abbrev", "--diff-filter=AM"]);
+  if (raw.code !== 0) return;
+  const parts = raw.stdout.split("\0");
+  const ids: string[] = [];
+  const paths: string[] = [];
+  for (let i = 0; i + 1 < parts.length; i += 2) {
+    // ":<old mode> <new mode> <old id> <new id> <letter>"
+    const meta = (parts[i] ?? "").split(" ");
+    if (meta[1] === "160000") continue; // a submodule pointer, not content
+    ids.push(meta[3] ?? "");
+    paths.push(parts[i + 1] ?? "");
+  }
+  if (ids.length === 0) return;
+  const sizes = await deps.exec(
+    deps.gitPath,
+    ["-c", "core.quotePath=false", "-c", "core.pager=cat", "cat-file", "--batch-check=%(objectsize)"],
+    { cwd: deps.repoDir, env: silentEnv(false), stdin: ids.join("\n") + "\n" }
+  );
+  if (sizes.code !== 0) return;
+  let total = 0;
+  let largest = 0;
+  let largestPath = "";
+  sizes.stdout.split(/\r?\n/).forEach((line, i) => {
+    const size = /^\d+$/.test(line) ? Number(line) : 0;
+    total += size;
+    if (size > largest && i < paths.length) {
+      largest = size;
+      largestPath = paths[i] ?? "";
+    }
+  });
+  const over = (fileLimit > 0 && largest > fileLimit) || (totalLimit > 0 && total > totalLimit);
+  if (!over) return;
+  throw new ActionError({
+    code: "LARGE_COMMIT",
+    message:
+      "What is staged is larger than this device commits without asking. Nothing was committed; the files stay staged.",
+    stdout: "",
+    stderr: "",
+  }).with({
+    largestPath,
+    largestBytes: String(largest),
+    stagedBytes: String(total),
+    stagedFiles: String(ids.length),
+  });
+}
+
 async function actionCommit(req: BridgeRequest, deps: DirectDeps): Promise<Record<string, string>> {
   const protectedPaths = protectedPathsOf(req);
   await requireIdentity(deps);
@@ -2404,6 +3108,7 @@ async function actionCommit(req: BridgeRequest, deps: DirectDeps): Promise<Recor
     throw fail("BAD_REQUEST", "Commit message missing or longer than 1000 characters.");
   }
   await safetyGate(deps, protectedPaths);
+  const submodulesCommitted = await commitInsideSubmodules(deps, message);
   const staged = await stageAllExceptProtected(deps, protectedPaths);
   if (staged.code !== 0) throw fail("GIT_FAILED", "git add failed.", staged);
   // Again, after staging: what counts is what is in the index now.
@@ -2412,13 +3117,20 @@ async function actionCommit(req: BridgeRequest, deps: DirectDeps): Promise<Recor
   let newHead = "";
   let commitOutput = "";
   if (await stagedChangesExist(deps)) {
+    await largeGate(req, deps);
     const res = await git(deps, ["commit", "-m", message]);
     if (res.code !== 0) throw fail("GIT_FAILED", "git commit failed.", res);
     committed = true;
     commitOutput = stripTrailingNewlines(res.stdout);
     newHead = await out(deps, ["rev-parse", "HEAD"]);
   }
-  return { ...(await collectStatusFields(deps)), committed: String(committed), newHead, commitOutput };
+  return {
+    ...(await collectStatusFields(deps)),
+    committed: String(committed),
+    newHead,
+    commitOutput,
+    submodulesCommitted: submodulesCommitted.join("\n"),
+  };
 }
 
 async function currentBranch(deps: DirectDeps): Promise<string> {
@@ -2431,10 +3143,14 @@ async function actionPush(req: BridgeRequest, deps: DirectDeps): Promise<Record<
   const protectedPaths = protectedPathsOf(req);
   await safetyGate(deps, protectedPaths);
   const branch = await currentBranch(deps);
+  if (await keepsBranchLocal(req, deps)) {
+    return { ...(await collectStatusFields(deps)), pushOutput: "", unpublished: "true" };
+  }
+  const submodulesPushed = await pushSubmoduleCommits(deps, req.timeoutSeconds);
   const res = await gitNet(deps, ["push", "-u", "origin", branch], req.timeoutSeconds);
   if (res.code !== 0) throw fail("GIT_FAILED", "git push failed.", res);
   const pushOutput = redact(stripTrailingNewlines(res.stdout) + stripTrailingNewlines(res.stderr));
-  return { ...(await collectStatusFields(deps)), pushOutput };
+  return { ...(await collectStatusFields(deps)), pushOutput, submodulesPushed: submodulesPushed.join("\n") };
 }
 
 /**
@@ -2480,6 +3196,9 @@ async function actionSync(req: BridgeRequest, deps: DirectDeps): Promise<Record<
   const fetched = await gitNet(deps, ["fetch", "--prune"], req.timeoutSeconds);
   if (fetched.code !== 0) throw fail("GIT_FAILED", "git fetch failed during sync.", fetched);
   steps.push("fetched");
+  // A branch made here and not pushed yet: follow the remote's branch of the
+  // same name if the fetch brought one, otherwise publish it below.
+  const unpublished = !(await adoptUpstreamIfPublished(deps)) && (await branchOrEmpty(deps)) !== "";
 
   if ((await aheadBehind(deps)).behind > 0) {
     // Commit first only if local edits would block the incoming merge. Always
@@ -2490,6 +3209,7 @@ async function actionSync(req: BridgeRequest, deps: DirectDeps): Promise<Record<
       if (staged.code !== 0) throw fail("GIT_FAILED", "git add failed before the merge.", staged);
       await safetyGate(deps, protectedPaths);
       if (await stagedChangesExist(deps)) {
+        await largeGate(req, deps);
         const res = await git(deps, ["commit", "-m", message]);
         if (res.code !== 0) throw fail("GIT_FAILED", "git commit failed before the merge.", res);
         steps.push("committed-before-merge");
@@ -2522,6 +3242,9 @@ async function actionSync(req: BridgeRequest, deps: DirectDeps): Promise<Record<
     await safetyGate(deps, protectedPaths);
   }
 
+  // Notes edited inside a submodule are committed there first, so the add
+  // below stages the submodule's new link.
+  if ((await commitInsideSubmodules(deps, message)).length > 0) steps.push("submodules-committed");
   const staged = await stageAllExceptProtected(deps, protectedPaths);
   if (staged.code !== 0) throw fail("GIT_FAILED", "git add failed during sync.", staged);
   await safetyGate(deps, protectedPaths);
@@ -2529,6 +3252,7 @@ async function actionSync(req: BridgeRequest, deps: DirectDeps): Promise<Record<
 
   let committed = false;
   if (await stagedChangesExist(deps)) {
+    await largeGate(req, deps);
     const res = await git(deps, ["commit", "-m", message]);
     if (res.code !== 0) throw fail("GIT_FAILED", "git commit failed during sync.", res);
     committed = true;
@@ -2536,8 +3260,11 @@ async function actionSync(req: BridgeRequest, deps: DirectDeps): Promise<Record<
   }
 
   let pushed = false;
-  if (committed || (await aheadBehind(deps)).ahead > 0) {
+  const keptLocal = unpublished && (await keepsBranchLocal(req, deps));
+  if (keptLocal) steps.push("kept-local");
+  else if (committed || unpublished || (await aheadBehind(deps)).ahead > 0) {
     const branch = await currentBranch(deps);
+    await pushSubmoduleCommits(deps, req.timeoutSeconds);
     const res = await gitNet(deps, ["push", "-u", "origin", branch], req.timeoutSeconds);
     if (res.code !== 0) throw fail("GIT_FAILED", "git push failed during sync (local commit kept).", res);
     pushed = true;
@@ -2549,6 +3276,7 @@ async function actionSync(req: BridgeRequest, deps: DirectDeps): Promise<Record<
     steps: stepsField(),
     committed: String(committed),
     pushed: String(pushed),
+    ...(keptLocal ? { unpublished: "true" } : {}),
   };
 }
 
@@ -2564,14 +3292,66 @@ function git(deps: DirectDeps, args: readonly string[]): Promise<ExecResult> {
   });
 }
 
-/** A command that talks to the remote: the found login, no prompt, a hard time limit. */
+/** The commands that report a transfer's progress when asked to. */
+const PROGRESS_COMMANDS: ReadonlySet<string> = new Set(["fetch", "pull", "push", "clone"]);
+
+/**
+ * Share Android's progress format. Redact credentials before writing and keep
+ * the latest update each second.
+ */
+function progressSink(req: BridgeRequest, deps: DirectDeps): ((text: string) => void) | undefined {
+  if (deps.runtimeDir === "" || !/^[A-Za-z0-9._-]+$/.test(req.id)) return undefined;
+  const file = `${deps.runtimeDir}/${PROGRESS_DIR}/${req.id}.txt`;
+  let raw = "";
+  let written = 0;
+  let writing = false;
+  return (chunk) => {
+    raw = (raw + chunk).slice(-PROGRESS_KEEP_CHARS);
+    const now = deps.now().getTime();
+    if (writing || now - written < 1000) return;
+    written = now;
+    writing = true;
+    // A meter step ends with the carriage return that the next step starts
+    // from. Left in place, the collapse would take the line for erased.
+    const text = redact(collapseProgress(raw.replace(/\r+$/, "")));
+    void deps.writeText(file, text).then(
+      () => (writing = false),
+      () => (writing = false)
+    );
+  };
+}
+const PROGRESS_KEEP_CHARS = 16 * 1024;
+
+/**
+ * Use the discovered login without prompting. For transfers, measure idle time
+ * while progress is available.
+ */
 async function gitNet(deps: DirectDeps, args: readonly string[], timeoutSeconds: number): Promise<ExecResult> {
   const login = await deps.login();
-  return deps.exec(
+  const seconds = Math.max(1, timeoutSeconds);
+  let at = 0;
+  while (args[at] === "-c" || args[at] === "-C") at += 2;
+  const reports = PROGRESS_COMMANDS.has(args[at] ?? "");
+  const sent = reports ? [...args.slice(0, at + 1), "--progress", ...args.slice(at + 1)] : args;
+  // Measure refetch progress by pack growth because Git can unpack small
+  // transfers without reporting progress.
+  const meter = reports && !args.includes("--refetch") ? ["-c", "fetch.unpackLimit=1"] : [];
+  const res = await deps.exec(
     deps.gitPath,
-    ["-c", "core.quotePath=false", "-c", "core.pager=cat", ...NO_ASKPASS_ARGS, ...helperArgs(login), ...args],
-    { cwd: deps.repoDir, env: silentEnv(false), timeoutMs: Math.max(1, timeoutSeconds) * 1000 }
+    ["-c", "core.quotePath=false", "-c", "core.pager=cat", ...meter, ...NO_ASKPASS_ARGS, ...helperArgs(login), ...sent],
+    reports
+      ? {
+          cwd: deps.repoDir,
+          env: silentEnv(false),
+          timeoutMs: Math.max(seconds, CLONE_TIMEOUT_SECONDS) * 1000,
+          idleTimeoutMs: seconds * 1000,
+          onStderr: deps.progress,
+        }
+      : { cwd: deps.repoDir, env: silentEnv(false), timeoutMs: seconds * 1000 }
   );
+  // The meter arrives as carriage-return steps; only the last of each line
+  // belongs in an error message or in what a push reports.
+  return reports ? { ...res, stderr: collapseProgress(res.stderr) } : res;
 }
 
 /** Standard output of a command whose failure simply means "nothing to report". */
@@ -2687,14 +3467,16 @@ async function collectStatusFields(deps: DirectDeps): Promise<Record<string, str
   const excludeList = excludePath === "" ? "" : stripTrailingNewlines((await deps.readText(excludePath)) ?? "");
   const shallow = shallowPath !== "" && (await deps.kindOf(shallowPath)) === "file";
   const rescueBranches = await out(deps, ["for-each-ref", "--format=%(refname:short)", "refs/heads/ngb-rescue-*"]);
+  // Submodules (v18): only when `.gitmodules` exists, as the runner does.
+  const submoduleStatus = (await hasGitmodules(deps)) ? await out(deps, ["submodule", "status"]) : "";
 
   return {
     branchInfo,
+    submoduleStatus,
     vaultInRepo: deps.vaultInRepo,
-    // A repository kept in a folder below the vault is an Android pairing
-    // arrangement. On a desktop the repository is found by walking up from
-    // the vault, so it is never below it.
-    repoInVault: "",
+    // A repository kept in a folder below the vault: the `inside` layout the
+    // setup wizard offers on every platform (0.7.0).
+    repoInVault: deps.repoInVault ?? "",
     gitignoreList,
     excludeList,
     shallow: String(shallow),

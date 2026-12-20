@@ -32,13 +32,8 @@ term_cols() {
 }
 NGB_COLS="$(term_cols)"
 
-# Colors, only when stdout is a terminal (a piped run — the e2e suite, a log —
-# gets plain text). Colour only the status word —
-# whole-line green made entire sections read as one green wall. Positive
-# words (OK, PASSED, enabled…) are wrapped in $NGB_GREEN…$NGB_OFF inline at
-# the call site; profile ids get $NGB_YELLOW and the pairing token $NGB_BOLD.
-# Whole-line red stays for warnings and errors ($NGB_TINT via saybad): a
-# failure is the one case where the entire line is the point.
+# Keep piped output plain. Tint only the status word except for warnings and
+# errors.
 if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
   NGB_GREEN="$(printf '\033[32m')"
   NGB_RED="$(printf '\033[31m')"
@@ -120,20 +115,8 @@ sayr() { printf '%s\n' "$*"; }
 # able to read, and it is usually the longest.
 fail() { saybad "ERROR: $*" >&2; exit 1; }
 
-# apt/pkg output, reshaped for a phone screen.
-# What changes and why:
-# - pkg's mirror probes ("[*] (weight) url: ok") put the verdict LAST, where a
-#   narrow screen wraps it out of sight; the verdict now leads, colored, then
-#   the URL. The "[*]" is pkg's list bullet and the number its rotation
-#   weight — neither helps a person, both are dropped.
-# - "Get:" lines lead with the size, then the package and version.
-# - Index/dpkg boilerplate (Reading package lists, Unpacking, "The following
-#   packages…" lists) is dropped: it names no decision and fills the screen.
-# - apt's whole-system summary ("0 upgraded … 77 not upgraded") reads as
-#   "nothing was installed" when it is really counting packages this installer
-#   deliberately leaves alone; it is replaced with the honest count.
-# - Warnings and errors pass through, in red. Everything unrecognized passes
-#   through untouched, so a real failure is never filtered away.
+# Put mirror status first on narrow screens. Pass unknown output through so
+# package errors stay visible.
 apt_filter() {
   awk -v G="$NGB_GREEN" -v R="$NGB_RED" -v N="$NGB_OFF" '
     { sub(/\r$/, "") }
@@ -200,22 +183,9 @@ ask_line() { # $1 prompt -> stdout answer
   fi
 }
 
-# Find Obsidian vaults on shared storage that belong to a git repository, and
-# say which one. Prints one `vault<TAB>repository` line per vault: the same
-# directory twice in the usual arrangement, an ANCESTOR when the vault sits
-# inside a code repository (git finds that one by walking up from the vault).
-# A repository BELOW a vault cannot be detected — nothing says which folder
-# it would be — and is named on the command line instead.
-#
-# A vault may also carry the plugin's SETUP INTENT (`runtime/setup.json`,
-# written when the selection in Obsidian was "the repository is N folders above
-# this vault"). Such a vault is listed with that ancestor as its repository
-# whether or not a repository exists there yet: pairing a folder that is not
-# a repository is exactly what lets the plugin create or clone it afterwards.
-# The intent is honoured by THIS script only, on a run the user started, and
-# only after both folders were printed and confirmed — the runner never reads
-# it, so nothing on shared storage can point the unattended half at a folder
-# the user did not approve.
+# Print vault<TAB>repository for each match. A nested repository needs an
+# explicit path. Only the interactive installer may honor runtime/setup.json,
+# after both paths are confirmed.
 detect_vaults() {
   local roots="/storage/emulated/0 $HOME/storage/shared /sdcard"
   local r d v top above
@@ -237,8 +207,8 @@ detect_vaults() {
 }
 
 # The plugin's setup intent for a vault: how many folders above the vault the
-# repository is (1..8), or nothing. Read defensively — the file lies on shared
-# storage — and never acted on without the confirmation below.
+# repository is (1..8), or nothing. Read defensively: the file lies on shared
+# storage, and never acted on without the confirmation below.
 intent_file_for() { # $1 vault
   printf '%s/.obsidian/plugins/native-git-bridge/runtime/setup.json' "$1"
 }
@@ -323,13 +293,8 @@ intent_hide_outside() { # $1 vault -> "true" or ""
   [ "$(jq -r '.hideOutside // false' "$f" 2>/dev/null || true)" = "true" ] && printf 'true' || printf ''
 }
 
-# Queue the requests the intent asked for, in the order the plugin would have
-# sent them: clone first, then hide everything outside the vault. Built with
-# jq so a URL can never break the JSON; ids embed a timestamp one second
-# apart, which is what orders them in the runner's queue. A request file is
-# exactly what the plugin writes, so the runner treats them the same way —
-# validating the URL, landing the clone collision-safe, and answering into
-# results/ for the plugin to see later.
+# Queue the clone before the sparse rules. Use jq for quoting and leave URL
+# validation and collision handling to the runner.
 queue_intent_requests() { # $1 runtime dir, $2 token, $3 clone URL or "", $4 "true" to hide outside, $5 branch or "", $6 "true" to create instead of clone
   local rt="$1" token="$2" url="$3" hide="$4" branch="${5:-}" create="${6:-}" now id1 id2
   mkdir -p "$rt/requests"
@@ -446,10 +411,7 @@ roots_nest() { # $1 repo, $2 vault
   return 1
 }
 
-# The `.git/info/exclude` line for a directory inside the repository, or
-# nothing when it lies outside it — a runtime directory above the work tree
-# needs no exclusion, and the hard-coded `.obsidian/…` default this used to
-# write named nothing there (the runner had the same bug; ADR-003).
+# Only paths inside the work tree belong in .git/info/exclude (ADR-003).
 exclude_line_for() { # $1 repo, $2 dir inside it -> "rel/" or ""
   local r d
   r="$(realpath "$1" 2>/dev/null || printf '%s' "${1%/}")"
@@ -467,14 +429,8 @@ install_args "$@" || fail "Usage: bash install.sh [/path/to/repository] [--vault
 sayr "$NGB_SEP"
 say "Native Git Bridge installer"
 
-# 1. Verify we are inside Termux — and WHICH Termux. The Play Store app was
-# frozen at 0.101 in 2020 and its package repository with it: nothing modern
-# installs there and the failure mode is quiet (a years-old git, no upgrades,
-# everything "works" until a feature needs a version the repo cannot give).
-# Markers, in order of certainty: TERMUX_VERSION is exported by the app since
-# 0.107, so an environment WITHOUT it is a frozen-era build; newer builds also
-# name their store in TERMUX_APK_RELEASE. A frozen REPOSITORY is caught
-# functionally in step 2, whatever the app says.
+# Check the Termux build first. Step 2 tests whether its package repository is
+# usable.
 case "${PREFIX:-}" in
   */com.termux/*) : ;;
   *) fail "This installer must run inside Termux (PREFIX=${PREFIX:-unset})." ;;
@@ -494,19 +450,8 @@ else
   esac
 fi
 
-# 2. Packages: install what is missing, UPGRADE what can be upgraded. `pkg
-# install` alone only ensures a package exists — with a stale apt index it
-# kept a years-old git through two runner reinstalls in one day on a real
-# device — so the index is refreshed first (that is what makes `apt install`
-# an upgrade), and the version git ACTUALLY ends up at is reported and judged
-# rather than assumed. The plugin's partial-clone shedding needs
-# `repack --filter` (git 2.42+); prefetching the visible files afterwards
-# (`git backfill --sparse`) needs 2.49+.
-# apt's own output is shown rather than swallowed — the refresh is a network
-# step that can sit for minutes retrying a dead mirror, and a silent line
-# reads as a hang — but it flows through apt_filter, which reshapes it for a
-# phone screen. pipefail inside the subshell: without it the filter's own
-# exit status would mask a failed pkg run.
+# Refresh the package index before installing. Use pipefail so the output filter
+# cannot hide a failed upgrade.
 section "Packages"
 say "-- Refreshing the package index (network; a dead mirror can take a while)..."
 ( set -o pipefail; pkg update -y 2>&1 | apt_filter ) \
@@ -514,8 +459,7 @@ say "-- Refreshing the package index (network; a dead mirror can take a while)..
 GIT_BEFORE="$(git --version 2>/dev/null | awk '{print $3}')"
 say "-- Installing/upgrading git, jq, openssh..."
 ( set -o pipefail; pkg install -y git jq openssh 2>&1 | apt_filter ) || fail "pkg install failed"
-# Upgrade Git to the newest available version without upgrading unrelated
-# packages.
+# Upgrade Git alone unless a tool fails to start after the upgrade.
 git_pkg_version() { # $1 = Installed | Candidate
   apt-cache policy git 2>/dev/null | awk -v want="$1:" '$1 == want { print $2; exit }'
 }
@@ -542,6 +486,39 @@ GIT_NEWEST=unknown
 if [ -n "$(git_pkg_version Candidate)" ] && [ "$(git_pkg_version Candidate)" != "(none)" ]; then
   if ensure_newest_git; then GIT_NEWEST=yes; else GIT_NEWEST=no; fi
 fi
+# A partial Termux upgrade can leave Git linked against missing libraries.
+# Upgrade the whole installation only on a linker failure.
+links_ok() { # "$@" = a command that only has to start
+  local out
+  out="$("$@" 2>&1 </dev/null)" || true
+  case "$out" in
+    *"CANNOT LINK EXECUTABLE"*|*"cannot locate symbol"*) return 1 ;;
+  esac
+  return 0
+}
+tools_start() {
+  local helper
+  links_ok git --version || return 1
+  # https goes through a program of its own, with its own libraries.
+  helper="$(git --exec-path 2>/dev/null)/git-remote-https"
+  if [ -x "$helper" ]; then links_ok "$helper" || return 1; fi
+  links_ok ssh -V || return 1
+  links_ok jq --version || return 1
+  return 0
+}
+if ! tools_start; then
+  saybad "!! git, ssh or jq no longer starts: a package was upgraded without the"
+  saybad "   libraries it needs. Termux packages have to be upgraded together, so"
+  saybad "   every installed package is upgraded now (this can take a few minutes)."
+  ( set -o pipefail
+    DEBIAN_FRONTEND=noninteractive pkg upgrade -y \
+      -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold 2>&1 | apt_filter ) || true
+  if tools_start; then
+    say "-- All packages upgraded; git starts again."
+  else
+    fail "git still does not start after a full upgrade. Run 'pkg upgrade' in Termux, read what it reports, then run this installer again."
+  fi
+fi
 GIT_VERSION="$(git --version 2>/dev/null | awk '{print $3}')"
 if [ "$GIT_NEWEST" = "yes" ]; then
   say "-- git is the newest version this Termux offers."
@@ -555,7 +532,7 @@ GIT_MAJ="${GIT_VERSION%%.*}"; GIT_REST="${GIT_VERSION#*.}"; GIT_MIN="${GIT_REST%
 case "$GIT_MAJ$GIT_MIN" in ''|*[!0-9]*) GIT_MAJ=0; GIT_MIN=0 ;; esac
 if [ "$GIT_MAJ" -lt 2 ] || { [ "$GIT_MAJ" -eq 2 ] && [ "$GIT_MIN" -lt 42 ]; }; then
   # The index was JUST refreshed and this is still the best git on offer, so
-  # the repository itself is outdated — the functional Play-Store marker,
+  # the repository itself is outdated: the functional Play-Store marker,
   # whatever the app's environment claimed above.
   saybad "!! git is older than 2.42 and this is the newest this Termux can install:"
   saybad "   the package repository itself is outdated (a Play Store build, or a"
@@ -582,13 +559,8 @@ if [ ! -d "$HOME/storage" ]; then
   fi
 fi
 
-# 4. Allow the companion app to trigger the runner (RUN_COMMAND intent), and
-# install the runner itself. BOTH happen before any vault is looked for: they
-# depend on nothing vault-shaped, and the old order meant a brand-new device
-# (no vault yet) failed out of the installer with the property never enabled
-# and no runner installed — the ChromeOS first-run hit exactly that. The
-# property only permits apps that ALSO hold the RUN_COMMAND permission, which
-# the user grants per-app in Android settings.
+# Install the runner before vault discovery. Android still requires the
+# companion to hold RUN_COMMAND permission.
 section "Runner"
 TP="$HOME/.termux/termux.properties"
 mkdir -p "$HOME/.termux"
@@ -610,21 +582,14 @@ RUNNER_SRC="$SCRIPT_DIR/native-git-bridge-runner.sh"
 cp "$RUNNER_SRC" "$CONF_DIR/runner.sh"
 chmod 700 "$CONF_DIR/runner.sh"
 say "-- Runner ${NGB_GREEN}successfully${NGB_OFF} installed to $CONF_DIR/runner.sh."
-# Migrate an existing single-repo config before looking for a profile: the
-# runner does it on its first run, so one implementation covers both paths.
-# NGB_SCAN_ROOTS="" keeps this run from scanning shared storage - it is here to
-# migrate, and a scan of a full phone would look like a hang.
-#
-# The run also drains anything already queued — a pending sync or pull is a
-# network operation that can take minutes — so it runs in interactive mode:
-# the runner narrates each step to this terminal instead of looking hung
-# (the same reason apt's output is shown above).
-say "-- First runner pass (config migration; drains any queued requests — live output follows)..."
+# Let the runner migrate the old profile without scanning shared storage. Show
+# progress because it may also process queued network requests.
+say "-- First runner pass (config migration; drains any queued requests: live output follows)..."
 NGB_SCAN_ROOTS="" "$CONF_DIR/runner.sh" interactive || true
 
 # 5. Repository and vault paths: the arguments, otherwise auto-detect vaults
 # on shared storage (a folder holding .obsidian that belongs to a git
-# repository — the folder itself, or one above it).
+# repository: the folder itself, or one above it).
 section "Vault"
 VAULT_DIR=""
 # A vault named rather than pathed: the plugin's own install command, which
@@ -719,10 +684,8 @@ fi
 # One name for "this run follows what the plugin asked for", whichever layout.
 INTENT_VAULT_DIR=""
 if [ -n "$INTENT_ABOVE" ] || [ -n "$INTENT_VAULT" ]; then INTENT_VAULT_DIR="$VAULT_DIR"; fi
-# The vault: named, detected, or the repository itself. It has to be an
-# Obsidian vault — the runtime directory goes under its .obsidian, and that is
-# where the plugin will look for answers — and it has to nest with the
-# repository one way or the other.
+# The vault must contain .obsidian and either contain the repository or lie
+# inside it.
 [ -n "$VAULT_ARG" ] && VAULT_DIR="$VAULT_ARG"
 [ -n "$VAULT_DIR" ] || VAULT_DIR="$REPO_DIR"
 [ -d "$VAULT_DIR" ] || fail "Vault directory does not exist: $VAULT_DIR"
@@ -806,11 +769,8 @@ for f in "$PROFILES_DIR"/*.conf; do
   fi
 done
 
-# The runtime directory is the VAULT's, never derived from the repository:
-# with the repository above the vault the two differ, and the plugin reads
-# answers only from its own vault (ADR-003). A re-run that names the
-# repository alone keeps the runtime directory the profile already has —
-# that is how the profile remembers where the vault is.
+# Resolve runtime paths from the vault. Keep the existing profile's runtime
+# directory when pairing again (ADR-003).
 RUNTIME_DIR="$VAULT_DIR/.obsidian/plugins/native-git-bridge/runtime"
 if [ -n "$PROFILE_FILE" ]; then
   PROFILE_ID="$(profile_value "$PROFILE_FILE" NGB_PROFILE_ID)"
@@ -965,7 +925,7 @@ case "$REMOTE_URL" in
     if confirm "Move the token into this repository's own credential file (chmod 600) and clean the URL?"; then
       CREDS="${REMOTE_URL#https://}"; CREDS="${CREDS%%@*}"
       # Token-as-username (no colon): the URL authenticated with an empty
-      # password, so the stored line must say so — see normalize_cred_file.
+      # password, so the stored line must say so: see normalize_cred_file.
       case "$CREDS" in *:*) : ;; *) CREDS="$CREDS:" ;; esac
       HOSTPATH="${REMOTE_URL#https://*@}"
       HOSTONLY="${HOSTPATH%%/*}"

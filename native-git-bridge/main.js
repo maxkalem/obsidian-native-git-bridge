@@ -1,6 +1,6 @@
 /*
 Obsidian Native Git Bridge - bundled output.
-Build: 261215.0013440
+Build: 261220.0354787
 */
 "use strict";
 var __defProp = Object.defineProperty;
@@ -32,12 +32,27 @@ __export(main_exports, {
   streamAction: () => streamAction
 });
 module.exports = __toCommonJS(main_exports);
-var import_obsidian17 = require("obsidian");
+var import_obsidian20 = require("obsidian");
+
+// src/ops/selfUpdate.ts
+var BANNER_CHARS = 400;
+function readBuildStamp(mainJs) {
+  const m = /\bBuild: (\d{6}\.\d{7})\b/.exec(mainJs.slice(0, BANNER_CHARS));
+  return m ? m[1] : null;
+}
+function compareBuilds(running, onDisk) {
+  if (onDisk === null || !/^\d{6}\.\d{7}$/.test(running)) return { kind: "unknown" };
+  if (onDisk === running) return { kind: "same" };
+  return { kind: "differs", running, onDisk, newer: onDisk > running };
+}
+function mayReloadNow(state) {
+  return state.requestsInFlight === 0 && !state.operationActive;
+}
 
 // src/constants.ts
 var PLUGIN_ID = "native-git-bridge";
 var PROTOCOL_VERSION = 1;
-var BUILD_STAMP = true ? "261215.0013440" : "dev";
+var BUILD_STAMP = true ? "261220.0354787" : "dev";
 var RUNNER_MIN_VERSION = 12;
 var RUNNER_SHIPPED_VERSION = 18;
 var COMPANION_MIN_VERSION = "0.4.1";
@@ -50,6 +65,10 @@ var CANCEL_DIR = "cancel";
 var DONE_DIR = "done";
 var PROGRESS_DIR = "progress";
 var POLL_INTERVAL_MS = 400;
+var PROGRESS_LOOK_MS = 5e3;
+var SELF_UPDATE_CHECK_SECONDS = 300;
+var NETWORK_WAIT_CAP_SECONDS = 3600;
+var DIRECT_WAIT_GRACE_MS = 1e4;
 var DEFAULT_TIMEOUT_SECONDS = 90;
 var ACTION_TIMEOUT_SECONDS = {
   // Allow an hour for a full clone. A real
@@ -67,10 +86,8 @@ var ACTION_TIMEOUT_SECONDS = {
   "repair-fetch-missing": 900,
   "repair-refetch": 900,
   "repair-reset-upstream": 300,
-  // Storage maintenance. The repack rewrites every reachable object into one
-  // pack, which on a multi-gigabyte object database is tens of minutes of CPU
-  // on a phone — the longest budget in the file, and honestly so. Prune is
-  // I/O-bound and cheap next to it; the scan is one count-objects.
+  // Repacking rewrites reachable objects and needs a larger budget than a
+  // count-objects scan.
   "maintenance-scan": 300,
   "maintenance-prune": 600,
   "maintenance-repack": 3600,
@@ -79,6 +96,11 @@ var ACTION_TIMEOUT_SECONDS = {
   // wholesale; partial-enable may shed and prefetch, both long on a real vault.
   "repo-shallow": 900,
   "repo-unshallow": 1800,
+  // Up to seven deepening fetches, each of commits only on a partial clone.
+  "repair-deepen": 1800,
+  // A submodule is a clone of its own, and an update may fetch several.
+  "submodule-add": 1800,
+  "submodule-update": 1800,
   "repo-partial-enable": 1800,
   "repo-partial-disable": 1800
 };
@@ -129,8 +151,9 @@ function releaseTagUrl(version) {
 var TERMUX_SITE_URL = "https://termux.dev";
 var TERMUX_FDROID_URL = "https://f-droid.org/packages/com.termux/";
 var COMPANION_GET_TERMUX_URI = "nativegitbridge://get-termux";
-var RUNNER_OUTDATED_HINT = "The Termux runner script is outdated. Updating the plugin does not update it \u2014 re-run the install command in Termux (Settings -> Native Git Bridge -> Copy command & open Termux, or the 'Set up Termux' button in the companion app).";
+var RUNNER_OUTDATED_HINT = "The Termux runner script is outdated. Updating the plugin does not update it: re-run the install command in Termux (Settings -> Native Git Bridge -> Copy command & open Termux, or the 'Set up Termux' button in the companion app).";
 var DESKTOP_GIT_PATH_KEY = "desktop-git-path";
+var DESKTOP_LAYOUT_KEY = "desktop-repo-layout";
 var PUSH_DENIED_KEY = "push-denied-remote";
 var PUSH_OK_KEY = "push-ok-remote";
 
@@ -172,13 +195,27 @@ var ACTION_MIN_RUNNER = /* @__PURE__ */ new Map([
   ["cred-helper-local-reset", 16],
   ["repair-triage", 16],
   ["gitignore-list", 18],
+  ["check-ignore", 18],
+  ["branch-list", 18],
+  ["branch-create", 18],
+  ["branch-switch", 18],
+  ["branch-delete", 18],
+  ["branch-merge", 18],
   ["gitignore-add", 18],
   ["gitignore-remove", 18],
   ["hide-outside-vault", 18],
   ["remote-branches", 18],
-  ["push-check", 18]
+  ["push-check", 18],
+  ["repair-deepen", 18],
+  ["submodule-add", 18],
+  ["submodule-update", 18],
+  ["submodule-commit", 18]
 ]);
 var MUTATING_ACTIONS = /* @__PURE__ */ new Set([
+  "branch-create",
+  "branch-switch",
+  "branch-delete",
+  "branch-merge",
   "sparse-reapply",
   "pull",
   "commit",
@@ -212,6 +249,10 @@ var MUTATING_ACTIONS = /* @__PURE__ */ new Set([
   "maintenance-repack",
   "repo-shallow",
   "repo-unshallow",
+  "repair-deepen",
+  "submodule-add",
+  "submodule-update",
+  "submodule-commit",
   "repo-partial-enable",
   "repo-partial-disable",
   "repair-stale-lock",
@@ -219,7 +260,7 @@ var MUTATING_ACTIONS = /* @__PURE__ */ new Set([
   "identity-drop-global",
   "cred-helper-local-reset",
   // .gitignore is a TRACKED file, so a change to it travels to every other
-  // device — a mutation in every sense the operation lock exists for.
+  // device: a mutation in every sense the operation lock exists for.
   "gitignore-add",
   "gitignore-remove",
   // Rewrites the sparse definition and reapplies it, like sparse-exclude-add.
@@ -245,7 +286,7 @@ var TEMPLATE_VARIABLES = [
   }
 ];
 function formatCommitDate(fmt, d) {
-  const p2 = (n) => String(n).padStart(2, "0");
+  const p2 = (n2) => String(n2).padStart(2, "0");
   return fmt.replace(/YYYY/g, String(d.getFullYear())).replace(/YY/g, p2(d.getFullYear() % 100)).replace(/MM/g, p2(d.getMonth() + 1)).replace(/DD/g, p2(d.getDate())).replace(/HH/g, p2(d.getHours())).replace(/mm/g, p2(d.getMinutes())).replace(/ss/g, p2(d.getSeconds()));
 }
 function renderCommitTemplate(template, fmt, now = /* @__PURE__ */ new Date()) {
@@ -267,7 +308,10 @@ var DIFF_LIMIT_ABSOLUTE_MAX_KB = 4096;
 var CURRENT_SCHEMA_VERSION = 1;
 var DEFAULT_DEVICE_SETTINGS = {
   schemaVersion: CURRENT_SCHEMA_VERSION,
-  enabledOnThisDevice: false,
+  // On from the start. Kept in this device's
+  // own storage like every field here, so one device switching it off does
+  // not switch it off anywhere else.
+  enabledOnThisDevice: true,
   termuxIntegrationEnabled: false,
   repoPathHint: "",
   vaultInRepo: "",
@@ -280,13 +324,17 @@ var DEFAULT_DEVICE_SETTINGS = {
   opTimeoutSeconds: DEFAULT_TIMEOUT_SECONDS,
   onOpenAction: "nothing",
   autoSyncOnClose: false,
-  // 15 by default — and a tick with nothing
+  // 15 by default, and a tick with nothing
   // local to send is declined before it reaches Termux (`localWorkPending`),
   // which is what makes a default other than 0 affordable.
   periodicSyncMinutes: 15,
   minAutoSyncIntervalMinutes: 15,
+  // GitHub refuses a file above 100 MB and a push above 2 GB.
+  largeFileWarnMb: 100,
+  largeCommitWarnMb: 2e3,
   wifiOnly: false,
   skipOnLowBattery: false,
+  reloadWhenUpdatedOnDisk: false,
   companionUriTemplate: "nativegitbridge://run?id={id}",
   showSuccessModals: false,
   notificationMode: "notice",
@@ -489,6 +537,56 @@ function addCopyButton(parent, getText, label2 = "Copy", noticeText = "Copied to
   return btn;
 }
 
+// src/git/submodules.ts
+function parseSubmoduleStatus(text) {
+  if (text === void 0 || text.trim() === "") return [];
+  const out2 = [];
+  for (const raw of text.split(/\r?\n/)) {
+    if (raw.length < 3) continue;
+    const flag = raw[0];
+    const rest = raw.slice(1);
+    const sp = rest.indexOf(" ");
+    if (sp <= 0) continue;
+    const commit = rest.slice(0, sp);
+    if (!/^[0-9a-f]{7,64}$/.test(commit)) continue;
+    let path = rest.slice(sp + 1).replace(/ \([^()]*\)$/, "");
+    if (path === "") continue;
+    path = path.replace(/\/+$/, "");
+    const state = flag === "-" ? "not-checked-out" : flag === "+" ? "other-commit" : flag === "U" ? "conflict" : "current";
+    out2.push({ path, state, commit, changedInside: false, newInside: false });
+  }
+  return out2;
+}
+function parseSubField(sub) {
+  if (sub === void 0 || sub.length !== 4 || sub[0] !== "S") return void 0;
+  return { commitChanged: sub[1] === "C", changedInside: sub[2] === "M", newInside: sub[3] === "U" };
+}
+function withEntryFlags(subs, entries) {
+  const flags = /* @__PURE__ */ new Map();
+  for (const e of entries) if (e.submodule) flags.set(e.path.replace(/\/+$/, ""), e.submodule);
+  return subs.map((s) => {
+    const f = flags.get(s.path);
+    return f ? { ...s, changedInside: f.changedInside, newInside: f.newInside } : s;
+  });
+}
+function submoduleAt(subs, path) {
+  if (!subs || subs.length === 0) return void 0;
+  const p = path.replace(/\/+$/, "");
+  return subs.find((s) => s.path === p);
+}
+function describeSubmodule(s) {
+  const parts = [];
+  if (s.state === "not-checked-out") parts.push("not downloaded yet");
+  else if (s.state === "other-commit") parts.push("at a different version than the vault records");
+  else if (s.state === "conflict") parts.push("in a merge conflict");
+  if (s.changedInside) parts.push("notes changed inside");
+  if (s.newInside) parts.push("new notes inside");
+  return parts.length === 0 ? "up to date" : parts.join(", ");
+}
+function needsUpdate(s) {
+  return s.state === "not-checked-out" || s.state === "other-commit";
+}
+
 // src/git/parsers.ts
 function unquoteGitPath(raw) {
   if (raw.length < 2 || !raw.startsWith('"') || !raw.endsWith('"')) return raw;
@@ -503,8 +601,8 @@ function unquoteGitPath(raw) {
       i++;
       continue;
     }
-    const n = inner[i + 1];
-    if (n === void 0) break;
+    const n2 = inner[i + 1];
+    if (n2 === void 0) break;
     const simple = {
       a: 7,
       b: 8,
@@ -516,12 +614,12 @@ function unquoteGitPath(raw) {
       "\\": 92,
       '"': 34
     };
-    if (simple[n] !== void 0) {
-      bytes.push(simple[n]);
+    if (simple[n2] !== void 0) {
+      bytes.push(simple[n2]);
       i += 2;
       continue;
     }
-    if (n >= "0" && n <= "7") {
+    if (n2 >= "0" && n2 <= "7") {
       let oct = "";
       let j = i + 1;
       while (j < inner.length && oct.length < 3) {
@@ -534,7 +632,7 @@ function unquoteGitPath(raw) {
       i = j;
       continue;
     }
-    for (const b of enc.encode(n)) bytes.push(b);
+    for (const b of enc.encode(n2)) bytes.push(b);
     i += 2;
   }
   return new TextDecoder("utf-8", { fatal: false }).decode(new Uint8Array(bytes));
@@ -574,7 +672,8 @@ function parseStatusPorcelainV2(text) {
         pushEntry(s, {
           path: unquoteGitPath(parts[8]),
           index: xy[0] ?? ".",
-          worktree: xy[1] ?? "."
+          worktree: xy[1] ?? ".",
+          ...subOf(parts[2])
         });
       }
     } else if (line.startsWith("2 ")) {
@@ -586,7 +685,8 @@ function parseStatusPorcelainV2(text) {
           path: unquoteGitPath(p ?? ""),
           origPath: orig !== void 0 ? unquoteGitPath(orig) : void 0,
           index: xy[0] ?? ".",
-          worktree: xy[1] ?? "."
+          worktree: xy[1] ?? ".",
+          ...subOf(parts[2])
         });
       }
     } else if (line.startsWith("u ")) {
@@ -596,7 +696,8 @@ function parseStatusPorcelainV2(text) {
         s.conflicted.push({
           path: unquoteGitPath(parts[10]),
           index: xy[0] ?? ".",
-          worktree: xy[1] ?? "."
+          worktree: xy[1] ?? ".",
+          ...subOf(parts[2])
         });
       }
     } else if (line.startsWith("? ")) {
@@ -619,14 +720,18 @@ function groupUntrackedChildren(childrenText, untracked) {
   }
   return out2;
 }
+function subOf(sub) {
+  const f = parseSubField(sub);
+  return f ? { submodule: f } : {};
+}
 function pushEntry(s, e) {
   if (e.index !== ".") s.staged.push(e);
   if (e.worktree !== ".") s.unstaged.push(e);
 }
-function splitN(line, sep, n) {
+function splitN(line, sep, n2) {
   const out2 = [];
   let rest = line;
-  for (let k = 0; k < n; k++) {
+  for (let k = 0; k < n2; k++) {
     const idx = rest.indexOf(sep);
     if (idx < 0) break;
     out2.push(rest.slice(0, idx));
@@ -682,11 +787,11 @@ function parseNameStatus(text) {
   return entries;
 }
 function countSkipWorktree(text) {
-  let n = 0;
+  let n2 = 0;
   for (const line of text.split("\n")) {
-    if (line.startsWith("S ")) n++;
+    if (line.startsWith("S ")) n2++;
   }
-  return n;
+  return n2;
 }
 function sparseExclusionPaths(patterns) {
   const out2 = [];
@@ -713,8 +818,8 @@ function parseSparseState(fields) {
 }
 function resolveSkipCount(count, lsFilesV) {
   if (count !== void 0 && count.trim() !== "") {
-    const n = parseInt(count.trim(), 10);
-    if (!Number.isNaN(n)) return n;
+    const n2 = parseInt(count.trim(), 10);
+    if (!Number.isNaN(n2)) return n2;
   }
   return countSkipWorktree(lsFilesV ?? "");
 }
@@ -796,10 +901,15 @@ function planSparseRepair(report) {
       plan.resolveToHead.push(path);
       continue;
     }
+    const diskChanged = vs.some((v) => v.worktree !== void 0 && v.worktree !== ".");
+    if (tracked && !diskChanged) {
+      plan.unstage.push(path);
+      continue;
+    }
     if (tracked) {
       plan.blocked.push({
         path,
-        reason: "tracked in the last commit \u2014 removing it here would create the staged deletion this check blocks"
+        reason: "tracked in the last commit: removing it here would create the staged deletion this check blocks"
       });
       continue;
     }
@@ -809,7 +919,7 @@ function planSparseRepair(report) {
     if (onDisk) plan.trash.push(path);
     if (inIndex) plan.unstage.push(path);
     if (!onDisk && !inIndex) {
-      plan.blocked.push({ path, reason: "not on disk and not in the index \u2014 resolve it in Termux" });
+      plan.blocked.push({ path, reason: "not on disk and not in the index: resolve it in Termux" });
     }
   }
   return plan;
@@ -1009,7 +1119,7 @@ var SparseSafetyModal = class extends import_obsidian2.Modal {
       c.createDiv({ cls: "ngb-warning", text: this.warningText });
       const ul = c.createEl("ul", { cls: "ngb-file-list" });
       for (const v of this.report.violations) {
-        ul.createEl("li", { text: `${v.path} \u2014 ${v.status} (${v.source})` });
+        ul.createEl("li", { text: `${v.path} - ${v.status} (${v.source})` });
       }
       c.createEl("p", {
         cls: "ngb-settings-note",
@@ -1069,7 +1179,7 @@ var SparseSafetyModal = class extends import_obsidian2.Modal {
     }
     if (plan.unstage.length > 0) {
       notes.push(
-        `${plan.unstage.length} entr${plan.unstage.length === 1 ? "y is" : "ies are"} removed from the index only \u2014 those are staged additions with no file on disk, which deleting alone cannot clear. Nothing committed is touched.`
+        `${plan.unstage.length} entr${plan.unstage.length === 1 ? "y is" : "ies are"} removed from the index only: those are staged additions with no file on disk, which deleting alone cannot clear. Nothing committed is touched.`
       );
     }
     if (dirs.length > 0) {
@@ -1097,7 +1207,7 @@ var SparseSafetyModal = class extends import_obsidian2.Modal {
       text: `${plan.blocked.length} path${plan.blocked.length === 1 ? "" : "s"} cannot be repaired from here:`
     });
     const ul = d.createEl("ul", { cls: "ngb-file-list" });
-    for (const b of plan.blocked.slice(0, 12)) ul.createEl("li", { text: `${b.path} \u2014 ${b.reason}` });
+    for (const b of plan.blocked.slice(0, 12)) ul.createEl("li", { text: `${b.path} - ${b.reason}` });
     if (plan.blocked.length > 12) {
       ul.createEl("li", { text: `\u2026and ${plan.blocked.length - 12} more` });
     }
@@ -1123,7 +1233,7 @@ var StatusModal = class extends import_obsidian2.Modal {
     const s = this.data.status;
     if (s) {
       row("Branch", s.detached ? "(detached)" : s.branch ?? "?");
-      row("Upstream", s.upstream ?? "\u2014");
+      row("Upstream", s.upstream ?? "-");
       row("Ahead / behind", `${s.ahead} / ${s.behind}`);
       row("Staged", String(s.staged.length));
       row("Unstaged", String(s.unstaged.length));
@@ -1141,7 +1251,7 @@ var StatusModal = class extends import_obsidian2.Modal {
     const sp = this.data.sparse;
     if (sp) {
       row("Sparse checkout", sp.enabled ? "enabled" : "disabled");
-      row("Sparse mode", sp.coneMode === void 0 ? "\u2014" : sp.coneMode ? "cone" : "non-cone");
+      row("Sparse mode", sp.coneMode === void 0 ? "-" : sp.coneMode ? "cone" : "non-cone");
       row("Sparse patterns", String(sp.patterns.length));
       row("Skip-worktree entries", String(sp.skipWorktreeCount));
     }
@@ -1197,6 +1307,7 @@ var CommitMessageModal = class extends import_obsidian3.Modal {
     }
     if (this.opts.showVariablesHelp === true) {
       const help = this.modalEl.createEl("button", { cls: "clickable-icon ngb-msg-help" });
+      this.modalEl.addClass("ngb-has-help");
       help.setAttribute("aria-label", "Which variables can a message use?");
       (0, import_obsidian3.setIcon)(help, "help-circle");
       help.addEventListener("click", () => new TemplateVarsModal(this.app).open());
@@ -1342,7 +1453,7 @@ var ConflictModal = class extends import_obsidian3.Modal {
   }
   onOpen() {
     this.modalEl.addClass("ngb-modal");
-    this.titleEl.setText("Merge conflicts \u2014 sync stopped");
+    this.titleEl.setText("Merge conflicts: sync stopped");
     const c = this.contentEl;
     c.createDiv({
       cls: "ngb-warning",
@@ -1649,6 +1760,10 @@ var NativeGitBridgeSettingTab = class extends import_obsidian4.PluginSettingTab 
         return { periodicSyncMinutes: clampInt(value, 0, 1e5, 0) };
       case "minAutoSyncIntervalMinutes":
         return { minAutoSyncIntervalMinutes: clampInt(value, 1, 1e5, d.minAutoSyncIntervalMinutes) };
+      case "largeFileWarnMb":
+        return { largeFileWarnMb: clampInt(value, 0, 1e6, d.largeFileWarnMb) };
+      case "largeCommitWarnMb":
+        return { largeCommitWarnMb: clampInt(value, 0, 1e6, d.largeCommitWarnMb) };
       case "rowsPerGroup":
         return { rowsPerGroup: clampInt(value, 1, 1e5, d.rowsPerGroup) };
       case "diffLimitKb":
@@ -1670,7 +1785,7 @@ var NativeGitBridgeSettingTab = class extends import_obsidian4.PluginSettingTab 
    * Termux.
    */
   desktopItems() {
-    const named = (items, ...names) => names.flatMap((n) => items.filter((i) => "name" in i && i.name === n));
+    const named = (items, ...names) => names.flatMap((n2) => items.filter((i) => "name" in i && i.name === n2));
     const reworded = (items, desc) => items.map((i) => ({ ...i, desc }));
     const page = (name, desc, items) => ({
       type: "page",
@@ -1685,8 +1800,8 @@ var NativeGitBridgeSettingTab = class extends import_obsidian4.PluginSettingTab 
     return [
       this.thisComputerBlock(),
       {
-        name: "Enable on this computer",
-        desc: "Master switch, off on every new computer. While it is off the plugin starts nothing: no git, no automatic sync. If another Git plugin already syncs this vault, switch one of the two off.",
+        name: "Enable on this device",
+        desc: "Master switch, on by default. While it is off the plugin starts nothing: no git, no automatic sync. Kept on this device only and never synced with the vault. If another Git plugin already syncs this vault, switch one of the two off.",
         control: { type: "toggle", key: "device.enabledOnThisDevice" }
       },
       note(
@@ -1732,6 +1847,7 @@ var NativeGitBridgeSettingTab = class extends import_obsidian4.PluginSettingTab 
             ...named(
               look,
               "Wrap long lines",
+              "Side-by-side diff",
               "Show invisible characters in diffs",
               "Compare changed lines by",
               "Keep line selection when opening another file",
@@ -1830,7 +1946,9 @@ var NativeGitBridgeSettingTab = class extends import_obsidian4.PluginSettingTab 
       render: (setting) => {
         let typed = this.plugin.store.getValue(DESKTOP_GIT_PATH_KEY) ?? "";
         setting.addText(
-          (t) => t.setPlaceholder(import_obsidian4.Platform.isWin ? "C:\\Program Files\\Git\\cmd\\git.exe" : "/opt/homebrew/bin/git").setValue(typed).onChange((v) => {
+          (t) => t.setPlaceholder(
+            import_obsidian4.Platform.isWin ? "C:\\Program Files\\Git\\cmd\\git.exe" : import_obsidian4.Platform.isLinux ? "/usr/bin/git" : "/opt/homebrew/bin/git"
+          ).setValue(typed).onChange((v) => {
             typed = v;
           })
         );
@@ -1851,7 +1969,7 @@ var NativeGitBridgeSettingTab = class extends import_obsidian4.PluginSettingTab 
         block("Android only", (el) => {
           el.createDiv({
             cls: "ngb-warning",
-            text: "Native Git Bridge works on Android only: it delegates every Git operation to the real git binary inside Termux, triggered through a companion app. There is nothing to configure on this device \u2014 on desktop, use git directly or the obsidian-git plugin. Settings appear when you open this tab on your Android device (they are stored per device and never synced through the vault)."
+            text: "Native Git Bridge works on Android only: it delegates every Git operation to the real git binary inside Termux, triggered through a companion app. There is nothing to configure on this device: on desktop, use git directly or the obsidian-git plugin. Settings appear when you open this tab on your Android device (they are stored per device and never synced through the vault)."
           });
         })
       ];
@@ -1946,7 +2064,7 @@ var NativeGitBridgeSettingTab = class extends import_obsidian4.PluginSettingTab 
       }),
       {
         name: "Install command",
-        desc: "Install Termux (F-Droid) and the Git Bridge Companion app, then paste this single command into Termux. It finds your vault automatically, installs git/jq/openssh, links storage, enables the companion trigger, verifies the repo and pairs with this plugin \u2014 no manual token copying. The Companion app has a 'Set up Termux' button that copies this command and opens Termux for you.",
+        desc: "Install Termux (F-Droid) and the Git Bridge Companion app, then paste this single command into Termux. It finds your vault automatically, installs git/jq/openssh, links storage, enables the companion trigger, verifies the repo and pairs with this plugin: no manual token copying. The Companion app has a 'Set up Termux' button that copies this command and opens Termux for you.",
         // Copying alone left the user to find Termux themselves; the plugin
         // method copies, notices, and brings Termux forward (or the way to GET
         // it when the companion reports it missing).
@@ -1961,7 +2079,7 @@ var NativeGitBridgeSettingTab = class extends import_obsidian4.PluginSettingTab 
       }),
       {
         name: "Install without a network",
-        desc: "The Termux scripts ship inside this plugin's folder, so the vault on this device already carries them. This command installs and updates the runner from there \u2014 no GitHub, no downloads. Useful on a bad connection, and when the runner is behind after the plugin arrived through vault sync.",
+        desc: "The Termux scripts ship inside this plugin's folder, so the vault on this device already carries them. This command installs and updates the runner from there: no GitHub, no downloads. Useful on a bad connection, and when the runner is behind after the plugin arrived through vault sync.",
         action: () => this.plugin.copyLocalCommandAndOpenTermux()
       },
       {
@@ -1976,7 +2094,7 @@ var NativeGitBridgeSettingTab = class extends import_obsidian4.PluginSettingTab 
       },
       {
         name: "Enable on this device",
-        desc: "Master switch. Off by default on every new device.",
+        desc: "Master switch, on by default. While it is off the plugin starts nothing: no git, no automatic sync. Kept on this device only and never synced with the vault. If another Git plugin already syncs this vault, switch one of the two off.",
         control: { type: "toggle", key: "device.enabledOnThisDevice" }
       },
       {
@@ -2022,7 +2140,7 @@ var NativeGitBridgeSettingTab = class extends import_obsidian4.PluginSettingTab 
           void (async () => {
             const repos = await this.plugin.listPreviousRepos();
             if (repos.length === 0) return;
-            const total = repos.reduce((n, r) => n + r.sizeKb, 0);
+            const total = repos.reduce((n2, r) => n2 + r.sizeKb, 0);
             setting.setDesc(
               `${repos.length === 1 ? "One earlier repository was" : `${repos.length} earlier repositories were`} set aside by a re-clone and still use ${formatSize(total)}. Their history is intact; deleting is final.`
             );
@@ -2111,7 +2229,7 @@ var NativeGitBridgeSettingTab = class extends import_obsidian4.PluginSettingTab 
           items: excls.map((p) => ({ name: p })),
           onDelete: (index) => {
             const p = excls[index];
-            if (p !== void 0) void this.plugin.cmdSparseExclude(p, false).then(() => this.update());
+            if (p !== void 0) void this.plugin.cmdSparseShowAgain(p).then(() => this.update());
           },
           addItem: {
             name: "Hide a path on this device",
@@ -2231,7 +2349,7 @@ var NativeGitBridgeSettingTab = class extends import_obsidian4.PluginSettingTab 
         control: {
           type: "dropdown",
           key: "device.rowsPerGroup",
-          options: Object.fromEntries(ROWS_PER_GROUP_CHOICES.map((n) => [String(n), String(n)]))
+          options: Object.fromEntries(ROWS_PER_GROUP_CHOICES.map((n2) => [String(n2), String(n2)]))
         }
       },
       {
@@ -2337,7 +2455,7 @@ var NativeGitBridgeSettingTab = class extends import_obsidian4.PluginSettingTab 
       },
       {
         name: "Spell the change out in the status panel",
-        desc: "Show 'modified', 'conflicted' or 'deleted' beside a file name. On by default. Mobile only \u2014 on desktop the tooltip carries it \u2014 and the change letter at the end of the row states it either way, so turning this off gives long names more room. Cosmetic and shared across devices (stored in data.json).",
+        desc: "Show 'modified', 'conflicted' or 'deleted' beside a file name. On by default. Mobile only, on desktop the tooltip carries it, and the change letter at the end of the row states it either way, so turning this off gives long names more room. Cosmetic and shared across devices (stored in data.json).",
         control: { type: "toggle", key: "shared.showChangeWords" }
       },
       {
@@ -2356,6 +2474,11 @@ var NativeGitBridgeSettingTab = class extends import_obsidian4.PluginSettingTab 
         control: { type: "toggle", key: "shared.wrapDiffLines" }
       },
       {
+        name: "Side-by-side diff",
+        desc: "Show a diff in two columns, the old version on the left and the new one on the right. Used only in a pane at least 640 pixels wide: a narrower pane, such as a phone sidebar, keeps the single-column layout. Long lines wrap inside their column. Cosmetic and shared across devices (stored in data.json).",
+        control: { type: "toggle", key: "shared.sideBySideDiff" }
+      },
+      {
         name: "Show invisible characters in diffs",
         desc: "Render whitespace as glyphs in the diff pane: \xB7 space, \u2192 tab, \u240D CR. Makes leading/trailing whitespace visible. Note: copying from the diff then copies the glyphs, not the original whitespace.",
         control: { type: "toggle", key: "shared.showInvisibles" }
@@ -2367,7 +2490,7 @@ var NativeGitBridgeSettingTab = class extends import_obsidian4.PluginSettingTab 
       },
       {
         name: "Keep line selection when opening another file",
-        desc: "The diff pane is reused for every diff. Off: opening another file leaves line-selection mode, so a diff never arrives already in it. On: the mode stays. The ticked lines are dropped either way \u2014 they point at lines of the diff that was on screen.",
+        desc: "The diff pane is reused for every diff. Off: opening another file leaves line-selection mode, so a diff never arrives already in it. On: the mode stays. The ticked lines are dropped either way: they point at lines of the diff that was on screen.",
         control: { type: "toggle", key: "shared.keepLineSelection" }
       },
       {
@@ -2393,19 +2516,19 @@ var NativeGitBridgeSettingTab = class extends import_obsidian4.PluginSettingTab 
       },
       {
         name: "Auto-refresh status (seconds)",
-        desc: "While the status panel is open, run a status this often to pick up outside changes. 0 disables it. Each refresh wakes Termux \u2014 consider battery before choosing a small interval. Device-local.",
+        desc: "While the status panel is open, run a status this often to pick up outside changes. 0 disables it. Each refresh wakes Termux: consider battery before choosing a small interval. Device-local.",
         control: { type: "number", key: "device.statusRefreshSeconds", min: 0, step: 1, placeholder: "0" }
       }
     ];
   }
   footprintItems() {
     const fp = this.plugin.footprintState();
-    const fpNote = !this.plugin.footprintAvailable() ? "Needs runner v14 on this device. Update the runner in Termux, then run Status once." : fp === null && this.plugin.bridgeKind === "direct" ? "The repository's state has not been read yet this session. A toggle checks it first, then asks to confirm." : fp === null ? "The repository's state has not been read yet this session \u2014 a toggle checks it first, then asks to confirm." : "";
+    const fpNote = !this.plugin.footprintAvailable() ? "Needs runner v14 on this device. Update the runner in Termux, then run Status once." : fp === null && this.plugin.bridgeKind === "direct" ? "The repository's state has not been read yet this session. A toggle checks it first, then asks to confirm." : fp === null ? "The repository's state has not been read yet this session: a toggle checks it first, then asks to confirm." : "";
     return [
       ...fpNote === "" ? [] : [note(fpNote)],
       {
         name: "Shallow history",
-        desc: "Keep only the newest commits on this device; the remote and your other devices keep everything. The history panels here reach only what stays, and enabling this also clears this device's reflog \u2014 without that the old commits stay pinned and nothing is freed. Turning it off downloads the full history back. Space returns after Clean up repository storage.",
+        desc: "Keep only the newest commits on this device; the remote and your other devices keep everything. The history panels here reach only what stays, and enabling this also clears this device's reflog, without that the old commits stay pinned and nothing is freed. Turning it off downloads the full history back. Space returns after Clean up repository storage.",
         control: { type: "toggle", key: "footprint.shallow", disabled: () => !this.plugin.footprintAvailable() }
       },
       {
@@ -2415,7 +2538,7 @@ var NativeGitBridgeSettingTab = class extends import_obsidian4.PluginSettingTab 
       },
       {
         name: "Partial clone (blob:none)",
-        desc: "Fetch file content on demand instead of holding all of it. With sparse checkout the hidden files' content is never downloaded at all \u2014 but 'Show again' and old file versions then need the network. Turning it off downloads everything back first. Run Clean up repository storage after enabling to shed content that is already downloaded.",
+        desc: "Fetch file content on demand instead of holding all of it. With sparse checkout the hidden files' content is never downloaded at all, but 'Show again' and old file versions then need the network. Turning it off downloads everything back first. Run Clean up repository storage after enabling to shed content that is already downloaded.",
         control: { type: "toggle", key: "footprint.partial", disabled: () => !this.plugin.footprintAvailable() }
       }
     ];
@@ -2469,6 +2592,16 @@ var NativeGitBridgeSettingTab = class extends import_obsidian4.PluginSettingTab 
         name: "Allow push",
         desc: "Send commits to the remote: Push and the push step of Sync.",
         control: { type: "toggle", key: "device.allowPush" }
+      },
+      {
+        name: "Ask before committing a file larger than (MB, 0 = never)",
+        desc: "GitHub refuses any file above 100 MB, and a push the remote refuses leaves a commit here that cannot be sent. Commit and Sync ask first; an automatic sync does not commit such a file and says which one it is.",
+        control: { type: "number", key: "device.largeFileWarnMb", min: 0, step: 1 }
+      },
+      {
+        name: "Ask before committing more than (MB in all, 0 = never)",
+        desc: "The size of everything staged for one commit. Hosts drop a push of a few gigabytes; GitHub's limit is 2 GB.",
+        control: { type: "number", key: "device.largeCommitWarnMb", min: 0, step: 1 }
       }
     ];
   }
@@ -2477,7 +2610,7 @@ var NativeGitBridgeSettingTab = class extends import_obsidian4.PluginSettingTab 
       ...this.remoteItems(),
       {
         name: "When Obsidian opens",
-        desc: "Pull brings work in and changes nothing you have not seen. Sync also commits and pushes, so on every launch it publishes whatever is lying around \u2014 including the workspace file Obsidian rewrites just by being opened. Nothing is the default.",
+        desc: "Pull brings work in and changes nothing you have not seen. Sync also commits and pushes, so on every launch it publishes whatever is lying around: including the workspace file Obsidian rewrites just by being opened. Nothing is the default.",
         control: {
           type: "dropdown",
           key: "device.onOpenAction",
@@ -2491,7 +2624,7 @@ var NativeGitBridgeSettingTab = class extends import_obsidian4.PluginSettingTab 
       },
       {
         name: "Periodic sync while Obsidian is open (minutes, 0 = off)",
-        desc: "Every tick first asks what the plugin already knows \u2014 edits since the last sync, uncommitted changes, commits the remote does not have. A tick with nothing local to send is skipped without contacting Termux.",
+        desc: "Every tick first asks what the plugin already knows: edits since the last sync, uncommitted changes, commits the remote does not have. A tick with nothing local to send is skipped without contacting Termux.",
         control: { type: "number", key: "device.periodicSyncMinutes", min: 0, step: 1 }
       },
       {
@@ -2507,6 +2640,11 @@ var NativeGitBridgeSettingTab = class extends import_obsidian4.PluginSettingTab 
       {
         name: "Skip automatic sync when battery is low (best effort)",
         control: { type: "toggle", key: "device.skipOnLowBattery" }
+      },
+      {
+        name: "Reload the plugin by itself when it is updated",
+        desc: "The plugin checks every few minutes whether its files in the vault are a different build from the one running: an update from Community plugins, or a pull that brought this plugin from another device. Off: a notice with a Reload button. On: it reloads by itself as soon as no git operation is running.",
+        control: { type: "toggle", key: "device.reloadWhenUpdatedOnDisk" }
       }
     ];
   }
@@ -2519,7 +2657,7 @@ var NativeGitBridgeSettingTab = class extends import_obsidian4.PluginSettingTab 
       },
       {
         name: "Operation timeout (seconds)",
-        desc: `How long to wait for the runner before giving up. Default ${DEFAULT_DEVICE_SETTINGS.opTimeoutSeconds}. Fetch, pull, push and sync never get less than ${MIN_NETWORK_TIMEOUT_SECONDS}s whatever is set here, and cloning has its own much larger budget: those wait for a network, not for git. Giving up does not stop the runner \u2014 it finishes what it started, and a result that lands later is picked up \u2014 so a short value buys nothing but alarming windows.`,
+        desc: `How long to wait for the runner before giving up. Default ${DEFAULT_DEVICE_SETTINGS.opTimeoutSeconds}. Fetch, pull, push and sync never get less than ${MIN_NETWORK_TIMEOUT_SECONDS}s whatever is set here, and cloning has its own much larger budget: those wait for a network, not for git. Giving up does not stop the runner: it finishes what it started, and a result that lands later is picked up, so a short value buys nothing but alarming windows.`,
         // Let deviceWrite validate the number so an invalid entry gets feedback
         // instead of silently retaining the old value.
         control: { type: "number", key: "device.opTimeoutSeconds", step: 1 }
@@ -2567,13 +2705,15 @@ var NUMERIC_DEVICE_FIELDS = /* @__PURE__ */ new Set([
   "recentCommitMessagesMax",
   "periodicSyncMinutes",
   "minAutoSyncIntervalMinutes",
+  "largeFileWarnMb",
+  "largeCommitWarnMb",
   "rowsPerGroup",
   "diffLimitKb"
 ]);
 function clampInt(value, min, max, fallback) {
-  const n = typeof value === "number" ? value : parseInt(String(value ?? ""), 10);
-  if (!Number.isFinite(n)) return fallback;
-  return Math.min(max, Math.max(min, Math.floor(n)));
+  const n2 = typeof value === "number" ? value : parseInt(String(value ?? ""), 10);
+  if (!Number.isFinite(n2)) return fallback;
+  return Math.min(max, Math.max(min, Math.floor(n2)));
 }
 function note(text) {
   return {
@@ -2683,11 +2823,15 @@ var BridgeClient = class {
     await this.fs.write(this.paths.requestFile(req.id), serializeRequest(req));
   }
   /**
-   * Poll for the result until timeout or cancellation. Polling happens only
-   * while an operation is in flight; nothing runs otherwise.
+   * Poll only while a request is pending. With whileProgressUpToMs, progress
+   * resets the idle timer up to the overall limit in milliseconds.
    */
-  async awaitResult(id, timeoutMs, cancel) {
-    const deadline = this.now() + timeoutMs;
+  async awaitResult(id, timeoutMs, cancel, whileProgressUpToMs) {
+    const started = this.now();
+    let deadline = started + timeoutMs;
+    const hardStop = whileProgressUpToMs === void 0 ? deadline : started + Math.max(timeoutMs, whileProgressUpToMs);
+    let seen = null;
+    let nextLook = started + PROGRESS_LOOK_MS;
     const interval = this.opts.pollIntervalMs ?? POLL_INTERVAL_MS;
     const file = this.paths.resultFile(id);
     for (; ; ) {
@@ -2697,16 +2841,23 @@ var BridgeClient = class {
         const result = parseResult(text);
         if (result && result.id === id) return { kind: "result", result };
       }
-      if (this.now() >= deadline) return { kind: "timeout" };
+      const now = this.now();
+      if (whileProgressUpToMs !== void 0 && (now >= nextLook || now >= deadline)) {
+        nextLook = now + PROGRESS_LOOK_MS;
+        const raw = await this.readProgress(id);
+        const mark = raw === null ? null : `${raw.length}:${raw.slice(-64)}`;
+        if (mark !== seen) {
+          if (seen !== null) deadline = Math.min(now + timeoutMs, hardStop);
+          seen = mark;
+        }
+      }
+      if (now >= deadline) return { kind: "timeout" };
       await this.sleep(interval);
     }
   }
   /**
-   * What the runner has said so far about a request that is still running.
-   *
-   * Missing file means an older runner (it wrote no stream) or a request that
-   * was rejected before it began — both answer null, and neither is an error:
-   * this is decoration on top of an operation that works without it.
+   * Missing progress files are normal on older runners. Continue waiting for the
+   * result.
    */
   async readProgress(id) {
     const file = this.paths.progressFile(id);
@@ -2850,7 +3001,7 @@ var RuntimePaths = class {
 // src/bridge/transport.ts
 function bridgeKindFor(p) {
   if (p.isAndroidApp) return "companion";
-  if (p.isDesktopApp && (p.isMacOS || p.isWin)) return "direct";
+  if (p.isDesktopApp && (p.isMacOS || p.isWin || p.isLinux)) return "direct";
   return "none";
 }
 var CompanionIntentTransport = class {
@@ -2958,6 +3109,29 @@ function truncate(s, max) {
 \u2026 (${s.length - max} more bytes truncated)` : s;
 }
 
+// src/ops/progressStream.ts
+function collapseProgress(raw) {
+  return raw.split("\n").map((line) => {
+    const chunks = line.split("\r");
+    return (chunks[chunks.length - 1] ?? "").replace(/[ \t]+$/, "");
+  }).join("\n");
+}
+function lastProgressLine(raw, maxChars = 64) {
+  const lines = collapseProgress(raw).split("\n").map((l) => l.trim()).filter((l) => l.length > 0);
+  const last = lines[lines.length - 1];
+  if (last === void 0) return null;
+  const clean2 = redact(last);
+  return clean2.length > maxChars ? clean2.slice(0, maxChars - 1) + "\u2026" : clean2;
+}
+function progressForBundle(raw, maxBytes = 8 * 1024) {
+  const text = redact(collapseProgress(raw)).replace(/\n{3,}/g, "\n\n").trim();
+  if (text.length <= maxBytes) return text;
+  const kept = text.slice(text.length - maxBytes);
+  const from = kept.indexOf("\n");
+  return `\u2026 (${text.length - maxBytes} earlier bytes omitted)
+${from >= 0 ? kept.slice(from + 1) : kept}`;
+}
+
 // src/git/remoteUrl.ts
 var MAX_REMOTE_URL_LENGTH = 512;
 var REASONS = {
@@ -2965,7 +3139,7 @@ var REASONS = {
   "too-long": `The URL is longer than ${MAX_REMOTE_URL_LENGTH} characters.`,
   "option-like": "A URL may not start with '-': git would read it as an option, not an address.",
   "not-printable-ascii": "The URL contains a space or a character that is not plain ASCII. Copy it again from your git host.",
-  credentials: "This URL carries credentials before the '@'. Use the clean https://host/\u2026 form: credentials stay in Termux (asked for once and saved there), and this plugin never handles one. A token pasted as the username is still a token \u2014 a real vault lost its working setup to exactly that shape.",
+  credentials: "This URL carries credentials before the '@'. Use the clean https://host/\u2026 form: credentials stay in Termux (asked for once and saved there), and this plugin never handles one. A token pasted as the username is still a token: a real vault lost its working setup to exactly that shape.",
   "unsupported-scheme": "Use https://host/owner/repo.git, ssh://host/path, git@host:owner/repo.git, or file:///absolute/path for a local copy. Plain http and git:// are not accepted."
 };
 var PRINTABLE_ASCII = /^[!-~]+$/;
@@ -3027,6 +3201,11 @@ function isValidBranchName(name) {
 
 // src/desktop/gitExec.ts
 var MAX_OUTPUT_BYTES = 256 * 1024 * 1024;
+var STOP_ANSWER_MS = 3e3;
+var STDERR_KEEP_CHARS = 64 * 1024;
+function idleStopNote(idleTimeoutMs) {
+  return `(stopped: nothing arrived from the remote for ${Math.round(idleTimeoutMs / 1e3)}s)`;
+}
 function nodeRequire() {
   const g = globalThis;
   return typeof g.require === "function" ? g.require : null;
@@ -3036,20 +3215,51 @@ function nodeExec() {
   if (req === null) return null;
   let cp;
   let inherited;
+  let windows;
   try {
     cp = req("child_process");
-    inherited = req("process").env;
+    const proc = req("process");
+    inherited = proc.env;
+    windows = proc.platform === "win32";
   } catch {
     return null;
   }
-  return (file, args, opts = {}) => new Promise((resolve) => {
+  const stop = (child) => {
+    if (windows && typeof child.pid === "number") {
+      try {
+        cp.execFile("taskkill", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true }, () => void 0);
+        return;
+      } catch {
+      }
+    }
+    child.kill();
+  };
+  return (file, args, opts = {}) => new Promise((answer) => {
+    let answered = false;
+    const resolve = (result) => {
+      if (answered) return;
+      answered = true;
+      answer(result);
+    };
+    let errSoFar = "";
+    const giveUpWaiting = (note2) => {
+      setTimeout(() => {
+        if (idleTimer !== null) clearTimeout(idleTimer);
+        if (totalTimer !== null) clearTimeout(totalTimer);
+        resolve({ code: -1, stdout: "", stderr: errSoFar === "" ? note2 : `${errSoFar}
+${note2}` });
+      }, STOP_ANSWER_MS);
+    };
+    let idleTimer = null;
+    let idleStopped = false;
+    let totalTimer = null;
+    let timedOut = false;
     const child = cp.execFile(
       file,
       args,
       {
         cwd: opts.cwd,
         env: { ...inherited, ...opts.env ?? {} },
-        timeout: opts.timeoutMs ?? 0,
         maxBuffer: MAX_OUTPUT_BYTES,
         windowsHide: true,
         encoding: opts.stdoutBase64 ? "buffer" : "utf8"
@@ -3057,6 +3267,20 @@ function nodeExec() {
       (error, rawOut, rawErr) => {
         const stdout = typeof rawOut === "string" ? rawOut : rawOut?.toString(opts.stdoutBase64 ? "base64" : "utf8") ?? "";
         const stderr = typeof rawErr === "string" ? rawErr : rawErr?.toString("utf8") ?? "";
+        if (idleTimer !== null) clearTimeout(idleTimer);
+        if (totalTimer !== null) clearTimeout(totalTimer);
+        if (timedOut && !idleStopped) {
+          const note2 = `(timed out after ${Math.round((opts.timeoutMs ?? 0) / 1e3)}s)`;
+          resolve({ code: -1, stdout, stderr: stderr === "" ? note2 : `${stderr}
+${note2}` });
+          return;
+        }
+        if (idleStopped) {
+          const note2 = idleStopNote(opts.idleTimeoutMs ?? 0);
+          resolve({ code: -1, stdout, stderr: stderr === "" ? note2 : `${stderr}
+${note2}` });
+          return;
+        }
         if (error === null) {
           resolve({ code: 0, stdout, stderr });
           return;
@@ -3065,6 +3289,36 @@ function nodeExec() {
         resolve({ code, stdout, stderr: stderr !== "" ? stderr : error.message });
       }
     );
+    const idleMs = opts.idleTimeoutMs ?? 0;
+    const alive = () => {
+      if (idleMs <= 0) return;
+      if (idleTimer !== null) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        idleStopped = true;
+        stop(child);
+        giveUpWaiting(idleStopNote(idleMs));
+      }, idleMs);
+    };
+    alive();
+    if ((opts.timeoutMs ?? 0) > 0) {
+      totalTimer = setTimeout(() => {
+        timedOut = true;
+        stop(child);
+        giveUpWaiting(`(timed out after ${Math.round((opts.timeoutMs ?? 0) / 1e3)}s)`);
+      }, opts.timeoutMs);
+    }
+    if (idleMs > 0) child.stdout?.on("data", alive);
+    if (idleMs > 0 || opts.onStderr !== void 0 || (opts.timeoutMs ?? 0) > 0) {
+      child.stderr?.on("data", (chunk) => {
+        alive();
+        const piece = typeof chunk === "string" ? chunk : chunk.toString("utf8");
+        errSoFar = (errSoFar + piece).slice(-STDERR_KEEP_CHARS);
+        try {
+          opts.onStderr?.(piece);
+        } catch {
+        }
+      });
+    }
     child.stdin?.on("error", () => void 0);
     child.stdin?.end(opts.stdin ?? "");
   });
@@ -3100,7 +3354,7 @@ async function loginCandidates(os, exists, home = "") {
       "/usr/local/bin/git-credential-manager",
       "/usr/bin/git-credential-manager"
     ]);
-    if (gcm !== null) out2.push({ id: "manager", label: "Git Credential Manager", helper: gcm });
+    if (gcm !== null) out2.push({ id: "manager", label: "Git Credential Manager", helper: gcm, program: gcm });
   }
   if (os === "linux") {
     out2.push({ id: "libsecret", label: "the desktop keyring", helper: "libsecret" });
@@ -3108,7 +3362,7 @@ async function loginCandidates(os, exists, home = "") {
   const gh = await firstExisting(
     os === "win32" ? [] : ["/opt/homebrew/bin/gh", "/usr/local/bin/gh", "/usr/bin/gh", home !== "" ? `${home}/.local/bin/gh` : ""]
   );
-  if (gh !== null) out2.push({ id: "gh", label: "GitHub CLI", helper: `!${gh} auth git-credential` });
+  if (gh !== null) out2.push({ id: "gh", label: "GitHub CLI", helper: `!${gh} auth git-credential`, program: gh });
   return out2;
 }
 function helperArgs(source) {
@@ -3138,6 +3392,54 @@ async function probeLogin(exec, gitPath, repoDir, candidates, remote = "origin")
     if (res.code === 0) return { source, tried };
   }
   return { source: null, tried };
+}
+function hostFromCredentialError(text) {
+  const m = /for '(?:[a-z+]+:\/\/)?(?:[^@'\/]*@)?([^\/':]+)/i.exec(text);
+  return m === null ? "" : (m[1] ?? "").toLowerCase();
+}
+function shQuote(s) {
+  return `'${s.replace(/'/g, `'\\''`)}'`;
+}
+function loginRoute(os, repoDir, host, found, gitPath = "") {
+  const gitSh = gitPath === "" ? "git" : shQuote(gitPath);
+  const gitPs = gitPath === "" ? "git" : `& "${gitPath.replace(/"/g, '""')}"`;
+  const gh = found.find((c) => c.id === "gh")?.program;
+  if (gh !== void 0 && host === "github.com") {
+    return {
+      kind: "gh",
+      command: `${shQuote(gh)} auth login --hostname github.com --git-protocol https --web`,
+      how: "GitHub CLI signs you in through the browser (OAuth) and keeps the login; the plugin then uses it."
+    };
+  }
+  const gcm = os === "win32" ? "manager" : found.find((c) => c.id === "manager")?.program;
+  if (gcm !== void 0) {
+    const command = os === "win32" ? `${gitPs} -C "${repoDir.replace(/"/g, '""')}" -c credential.helper=manager fetch` : (
+      // Unquoted on purpose: git runs an absolute helper path as it is, and a quote would make it not
+      // absolute. The probe only offers a path with no character a shell acts on.
+      `${gitSh} -C ${shQuote(repoDir)} -c credential.helper=${gcm} fetch`
+    );
+    return {
+      kind: "gcm",
+      command,
+      how: "Git Credential Manager opens the browser to sign in (OAuth) and keeps the login; the plugin then uses it."
+    };
+  }
+  const helper = os === "darwin" ? "osxkeychain" : "libsecret";
+  return {
+    kind: "token",
+    command: `${gitSh} -C ${shQuote(repoDir)} -c credential.helper=${helper} fetch`,
+    how: "git asks for a password there (on GitHub a personal access token, made under Settings, Developer settings) and " + (os === "darwin" ? "the macOS keychain" : "the desktop keyring") + " keeps it. To sign in through the browser (OAuth) instead, install GitHub CLI" + (os === "darwin" ? " (brew install gh)" : "") + " or Git Credential Manager and press Fetch again: this window then copies their command."
+  };
+}
+var LOGIN_LABELS = {
+  configured: CONFIGURED_LOGIN.label,
+  osxkeychain: "the macOS keychain",
+  manager: "Git Credential Manager",
+  libsecret: "the desktop keyring",
+  gh: "GitHub CLI"
+};
+function loginPlacesTried(ids) {
+  return ids.map((id) => LOGIN_LABELS[id] ?? id).join(", ");
 }
 
 // src/desktop/directBackend.ts
@@ -3169,8 +3471,14 @@ var DIRECT_ACTIONS = /* @__PURE__ */ new Set([
   "exclude-remove",
   "exclude-list",
   "gitignore-list",
+  "check-ignore",
   "gitignore-add",
   "gitignore-remove",
+  "branch-list",
+  "branch-create",
+  "branch-switch",
+  "branch-delete",
+  "branch-merge",
   "untrack-file",
   "verify-sparse-safety",
   "sparse-reapply",
@@ -3194,6 +3502,10 @@ var DIRECT_ACTIONS = /* @__PURE__ */ new Set([
   "maintenance-repack",
   "repo-shallow",
   "repo-unshallow",
+  "repair-deepen",
+  "submodule-add",
+  "submodule-update",
+  "submodule-commit",
   "repo-partial-enable",
   "repo-partial-disable",
   "repair-triage",
@@ -3228,6 +3540,13 @@ function fail(code, message, res) {
     res && res.code > 0 ? res.code : 1
   );
 }
+function explainPromisorFailure(info) {
+  if (!/from promisor remote/.test(info.stderr ?? "")) return info;
+  return {
+    ...info,
+    message: `This needs the network: this copy of the repository downloads part of its history only when it is needed, and the remote cannot be reached now. Nothing was changed. Try again when the device is online. (${info.message})`
+  };
+}
 async function runDirect(req, deps) {
   const startedAt = deps.now().toISOString();
   const base = {
@@ -3240,6 +3559,7 @@ async function runDirect(req, deps) {
     // that gate out of the way: there is no older desktop backend to meet.
     runnerVersion: RUNNER_SHIPPED_VERSION
   };
+  deps = { ...deps, progress: progressSink(req, deps) };
   try {
     const data = await dispatch(req, deps);
     const nested = nestedLeftOut.get(deps);
@@ -3256,7 +3576,7 @@ async function runDirect(req, deps) {
       exitCode: err.exitCode,
       finishedAt: deps.now().toISOString(),
       data: await withStatusAfterFailure(req, deps, err),
-      error: err.info
+      error: explainPromisorFailure(err.info)
     };
   }
 }
@@ -3271,6 +3591,8 @@ var READ_ONLY_ACTIONS = /* @__PURE__ */ new Set([
   "push-check",
   "exclude-list",
   "gitignore-list",
+  "check-ignore",
+  "branch-list",
   "verify-sparse-safety",
   "diagnostics",
   "remote-branches",
@@ -3296,7 +3618,10 @@ async function dispatch(req, deps) {
     return { pong: "pong", runnerVersion: String(RUNNER_SHIPPED_VERSION), profileId: "" };
   }
   if (BOOTSTRAP_ACTIONS.has(req.action)) {
-    const here = { ...deps, repoDir: deps.repoDir !== "" ? deps.repoDir : deps.vaultDir };
+    const here = {
+      ...deps,
+      repoDir: deps.repoDir !== "" ? deps.repoDir : (deps.targetDir ?? "") !== "" ? deps.targetDir : deps.vaultDir
+    };
     if (here.repoDir === "") throw fail("REPO_MISSING", "The vault's folder is not known.");
     if (req.action === "init-repo") return actionInitRepo(req, deps, here);
     if (req.action === "remote-branches") return actionRemoteBranches(req, here);
@@ -3349,6 +3674,12 @@ async function dispatch(req, deps) {
   if (req.action === "exclude-remove") return actionExcludeRemove(req, deps);
   if (req.action === "exclude-list") return { excludeList: await readRuleFile(deps, await excludeFile(deps)) };
   if (req.action === "gitignore-list") return { gitignoreList: await readRuleFile(deps, gitignoreFile(deps)) };
+  if (req.action === "check-ignore") return actionCheckIgnore(req, deps);
+  if (req.action === "branch-list") return branchList(deps);
+  if (req.action === "branch-create") return actionBranchCreate(req, deps);
+  if (req.action === "branch-switch") return actionBranchSwitch(req, deps);
+  if (req.action === "branch-delete") return actionBranchDelete(req, deps);
+  if (req.action === "branch-merge") return actionBranchMerge(req, deps);
   if (req.action === "gitignore-add") return actionGitignoreChange(req, deps, true);
   if (req.action === "gitignore-remove") return actionGitignoreChange(req, deps, false);
   if (req.action === "untrack-file") return actionUntrackFile(req, deps);
@@ -3371,6 +3702,10 @@ async function dispatch(req, deps) {
   if (req.action === "maintenance-repack") return actionMaintenanceRepack(deps);
   if (req.action === "repo-shallow") return actionRepoShallow(req, deps);
   if (req.action === "repo-unshallow") return actionRepoUnshallow(deps);
+  if (req.action === "repair-deepen") return actionRepairDeepen(deps);
+  if (req.action === "submodule-add") return actionSubmoduleAdd(req, deps);
+  if (req.action === "submodule-update") return actionSubmoduleUpdate(req, deps);
+  if (req.action === "submodule-commit") return actionSubmoduleCommit(req, deps);
   if (req.action === "repo-partial-enable") return actionRepoPartialEnable(deps);
   if (req.action === "repo-partial-disable") return actionRepoPartialDisable(deps);
   if (req.action === "repair-triage") return actionRepairTriage(deps);
@@ -3414,7 +3749,7 @@ async function actionStageFile(req, deps) {
   refuseIfProtected(path, protectedPaths);
   const excludes = protectedExcludesUnder(path, protectedPaths);
   if (mode === "all") {
-    const res = await git(deps, ["add", "--", path, ...excludes]);
+    const res = await addExcluding(deps, [], [path, ...excludes]);
     if (res.code !== 0) throw fail("GIT_FAILED", "git add failed.", res);
   } else if (mode === "update") {
     const res = await git(deps, ["add", "-u", "--", path, ...excludes]);
@@ -3428,14 +3763,19 @@ async function actionStageFile(req, deps) {
 async function actionUnstageFile(req, deps) {
   const path = pathArg(req);
   const protectedPaths = protectedPathsOf(req);
-  refuseIfProtected(path, protectedPaths);
+  if (protectedPaths.some((p) => isUnder(path, p))) {
+    const cleared2 = await clearProtectedIndex(deps, await stagedUnderProtected(deps, [path]));
+    return { ...await collectStatusFields(deps), ...protectedUnstageFields(cleared2) };
+  }
   const spec = [path, ...protectedExcludesUnder(path, protectedPaths)];
   let res = await git(deps, ["restore", "--staged", "--", ...spec]);
   if (res.code !== 0) {
     res = await git(deps, ["rm", "--cached", "-q", "--", ...spec]);
     if (res.code !== 0) throw fail("GIT_FAILED", "git restore --staged failed.", res);
   }
-  return collectStatusFields(deps);
+  const under = protectedPaths.filter((p) => path === "." || p.startsWith(path + "/"));
+  const cleared = await clearProtectedIndex(deps, await stagedUnderProtected(deps, under));
+  return { ...await collectStatusFields(deps), ...protectedUnstageFields(cleared) };
 }
 async function actionStageAll(req, deps) {
   const protectedPaths = protectedPathsOf(req);
@@ -3446,13 +3786,78 @@ async function actionStageAll(req, deps) {
   return collectStatusFields(deps);
 }
 async function actionUnstageAll(req, deps) {
-  const spec = [".", ...protectedPathsOf(req).map((p) => `:(exclude)${p}`)];
+  const protectedPaths = protectedPathsOf(req);
+  const cleared = await clearProtectedIndex(deps, await stagedUnderProtected(deps, protectedPaths));
+  const spec = [".", ...protectedPaths.map((p) => `:(exclude)${p}`)];
   let res = await git(deps, ["restore", "--staged", "--", ...spec]);
   if (res.code !== 0) {
     res = await git(deps, ["reset", "-q", "--", ...spec]);
     if (res.code !== 0) throw fail("GIT_FAILED", "Unstaging failed.", res);
   }
-  return collectStatusFields(deps);
+  return { ...await collectStatusFields(deps), ...protectedUnstageFields(cleared) };
+}
+async function stagedUnderProtected(deps, bases) {
+  if (bases.length === 0) return [];
+  const hasHead = (await git(deps, ["rev-parse", "--verify", "--quiet", "HEAD"])).code === 0;
+  const res = hasHead ? await git(deps, ["diff-index", "--cached", "--name-only", "-z", "--no-renames", "HEAD", "--", ...bases]) : await git(deps, ["ls-files", "--cached", "-z", "--", ...bases]);
+  return splitNul(res.stdout);
+}
+function exactRecord(z, path) {
+  return splitNul(z).find((r) => r.slice(r.indexOf("	") + 1) === path);
+}
+async function clearProtectedIndex(deps, paths) {
+  const done = { removed: [], restored: [], unmerged: [] };
+  if (paths.length === 0) return done;
+  const hasHead = (await git(deps, ["rev-parse", "--verify", "--quiet", "HEAD"])).code === 0;
+  const cacheinfo = [];
+  const skip = [];
+  for (const path of paths) {
+    if (exactRecord((await git(deps, ["ls-files", "-u", "-z", "--", path])).stdout, path) !== void 0) {
+      done.unmerged.push(path);
+      continue;
+    }
+    const head = hasHead ? exactRecord((await git(deps, ["ls-tree", "-z", "HEAD", "--", path])).stdout, path) : void 0;
+    const idx = exactRecord((await git(deps, ["ls-files", "-s", "-z", "--", path])).stdout, path);
+    if (head === void 0) {
+      if (idx !== void 0) done.removed.push(path);
+      continue;
+    }
+    const [headMode, , headOid] = head.slice(0, head.indexOf("	")).split(" ");
+    if (idx !== void 0) {
+      const [idxMode, idxOid] = idx.slice(0, idx.indexOf("	")).split(" ");
+      if (idxMode === headMode && idxOid === headOid) continue;
+    }
+    done.restored.push(path);
+    cacheinfo.push("--cacheinfo", `${headMode},${headOid},${path}`);
+    if (await deps.kindOf(deps.resolve(deps.repoDir, path)) === "none") skip.push(path);
+  }
+  if (done.removed.length > 0) {
+    const res = await git(deps, ["update-index", "--force-remove", "--", ...done.removed]);
+    if (res.code !== 0) throw fail("GIT_FAILED", "git update-index --force-remove failed.", res);
+  }
+  if (cacheinfo.length > 0) {
+    const res = await git(deps, ["update-index", "--add", ...cacheinfo]);
+    if (res.code !== 0) throw fail("GIT_FAILED", "Putting the committed version back into the index failed.", res);
+    if (skip.length > 0) await git(deps, ["update-index", "--skip-worktree", "--", ...skip]);
+  }
+  if (done.unmerged.length > 0) {
+    const res = await git(deps, ["reset", "-q", "--", ...done.unmerged]);
+    if (res.code !== 0) {
+      throw fail("GIT_FAILED", "git reset (restore the committed version of a conflicted protected path) failed.", res);
+    }
+  }
+  return done;
+}
+function protectedUnstageFields(c) {
+  return {
+    unstagedProtected: c.removed.join("\n"),
+    unstagedProtectedCount: String(c.removed.length),
+    restoredProtected: c.restored.join("\n"),
+    restoredProtectedCount: String(c.restored.length),
+    protectedUnstagedTotal: String(c.removed.length + c.restored.length),
+    resolvedProtected: c.unmerged.join("\n"),
+    resolvedProtectedCount: String(c.unmerged.length)
+  };
 }
 function boundedInt(v, fallback, min, max, maxDigits) {
   const s = typeof v === "number" ? String(v) : typeof v === "string" ? v : "";
@@ -3460,12 +3865,52 @@ function boundedInt(v, fallback, min, max, maxDigits) {
   return Math.min(max, Math.max(min, Number(s)));
 }
 var LOG_FORMAT = "--format=%x1e%H%x1f%cI%x1f%an%x1f%s";
+var EXTENDED_LOG_FORMAT = "--format=%x1e%H%x1f%cI%x1f%an%x1f%P%x1f%D%x1f%s";
 async function actionLog(req, deps, forFile) {
   const path = forFile ? pathArg(req) : "";
   const limit = boundedInt(req.args["limit"], 30, 1, 100, 3);
   const skip = boundedInt(req.args["skip"], 0, 0, 999999, 6);
-  const args = forFile ? ["log", "--follow", "--raw", "--numstat", `--max-count=${limit}`, `--skip=${skip}`, LOG_FORMAT, "--", path] : ["log", "--name-status", "--find-renames", `--max-count=${limit}`, `--skip=${skip}`, LOG_FORMAT];
   const born = (await git(deps, ["rev-parse", "--verify", "-q", "HEAD"])).code === 0;
+  if (!forFile && req.args["extended"] === true) {
+    const scope = req.args["scope"] === "all" ? "all" : "current";
+    const remotes = req.args["remotes"] === true;
+    const revs = ["HEAD"];
+    const deco = ["--decorate-refs=HEAD", "--decorate-refs=refs/heads/", "--decorate-refs=refs/tags/"];
+    if (scope === "all") revs.push("--branches");
+    if (remotes) {
+      deco.push("--decorate-refs=refs/remotes/");
+      if (scope === "all") revs.push("--remotes");
+      else if ((await git(deps, ["rev-parse", "-q", "--verify", "@{upstream}^{commit}"])).code === 0) {
+        revs.push("@{upstream}");
+      }
+    }
+    const mergeHead = born ? await out(deps, ["rev-parse", "-q", "--verify", "MERGE_HEAD^{commit}"]) : "";
+    const head = mergeHead !== "" ? await out(deps, ["rev-parse", "-q", "--verify", "HEAD^{commit}"]) : "";
+    if (mergeHead !== "") revs.push(mergeHead);
+    const res2 = born ? await git(deps, [
+      "log",
+      "--topo-order",
+      "--name-status",
+      "--find-renames",
+      `--max-count=${limit}`,
+      `--skip=${skip}`,
+      ...deco,
+      EXTENDED_LOG_FORMAT,
+      ...revs,
+      "--"
+    ]) : { code: 0, stdout: "", stderr: "" };
+    if (res2.code !== 0) throw fail("GIT_FAILED", "git log failed.", res2);
+    return {
+      log: stripTrailingNewlines(res2.stdout),
+      limit: String(limit),
+      skip: String(skip),
+      ...born ? { extended: "1", scope, remotes: String(remotes), mergeHead, head } : {},
+      // How many files the merge still has in conflict: the history panel says
+      // it on the merge row, and it may be open when no status has been read.
+      ...mergeHead !== "" ? { mergeConflicts: String((await conflictedFiles(deps)).split("\n").filter((l) => l !== "").length) } : {}
+    };
+  }
+  const args = forFile ? ["log", "--follow", "--raw", "--numstat", `--max-count=${limit}`, `--skip=${skip}`, LOG_FORMAT, "--", path] : ["log", "--name-status", "--find-renames", `--max-count=${limit}`, `--skip=${skip}`, LOG_FORMAT];
   const res = born ? await git(deps, args) : { code: 0, stdout: "", stderr: "" };
   if (res.code !== 0) throw fail("GIT_FAILED", "git log failed.", res);
   const log = stripTrailingNewlines(res.stdout);
@@ -3527,8 +3972,12 @@ function trimDiffToHunks(diff, limitBytes) {
 }
 async function actionDiffFile(req, deps) {
   const path = pathArg(req);
-  const from = strArg(req, "from");
+  const askedFrom = strArg(req, "from");
+  let from = askedFrom;
   const to = strArg(req, "to", "WORKTREE");
+  if (from === "HEAD" && (await git(deps, ["rev-parse", "--verify", "-q", "HEAD^{commit}"])).code !== 0) {
+    from = EMPTY_TREE_HASH;
+  }
   let args;
   if (from === "INDEX") {
     if (to !== "WORKTREE") throw fail("BAD_REQUEST", "'from: INDEX' only diffs against WORKTREE.");
@@ -3555,7 +4004,7 @@ async function actionDiffFile(req, deps) {
     hunksTotal: String(trimmed.total),
     diffBytesTotal: String(trimmed.totalBytes),
     diffBytesLimit: String(limit),
-    from,
+    from: askedFrom,
     to,
     path
   };
@@ -3912,8 +4361,6 @@ async function actionUnstageProtected(req, deps) {
   const raw = req.args["paths"];
   const paths = Array.isArray(raw) ? raw.filter((p) => typeof p === "string" && p !== "") : [];
   if (paths.length === 0) throw fail("BAD_REQUEST", "No paths provided.");
-  const accepted = [];
-  const unmerged = [];
   for (const path of paths) {
     if (!validRelPath(path)) throw fail("BAD_REQUEST", "Invalid file path.");
     if (!protectedPaths.some((p) => isUnder(path, p))) {
@@ -3922,37 +4369,9 @@ async function actionUnstageProtected(req, deps) {
         `Not a protected sparse path: ${path}. This action only clears protected paths out of the index.`
       );
     }
-    const entries = splitNul((await git(deps, ["ls-files", "--cached", "-z", "--", path])).stdout);
-    if (!entries.includes(path)) continue;
-    if (await out(deps, ["ls-files", "-u", "--", path]) !== "") {
-      unmerged.push(path);
-      continue;
-    }
-    if (await existsAtCommit(deps, "HEAD", path)) {
-      throw fail(
-        "SAFETY_BLOCKED",
-        `${path} is tracked in HEAD. Removing it from the index here would stage a deletion of committed content; resolve that one with git in a terminal.`
-      );
-    }
-    accepted.push(path);
   }
-  if (accepted.length > 0) {
-    const res = await git(deps, ["update-index", "--force-remove", "--", ...accepted]);
-    if (res.code !== 0) throw fail("GIT_FAILED", "git update-index --force-remove failed.", res);
-  }
-  if (unmerged.length > 0) {
-    const res = await git(deps, ["reset", "-q", "--", ...unmerged]);
-    if (res.code !== 0) {
-      throw fail("GIT_FAILED", "git reset (restore the committed version of a conflicted protected path) failed.", res);
-    }
-  }
-  return {
-    ...await collectStatusFields(deps),
-    unstagedProtected: accepted.join("\n"),
-    unstagedProtectedCount: String(accepted.length),
-    resolvedProtected: unmerged.join("\n"),
-    resolvedProtectedCount: String(unmerged.length)
-  };
+  const cleared = await clearProtectedIndex(deps, paths);
+  return { ...await collectStatusFields(deps), ...protectedUnstageFields(cleared) };
 }
 async function rebaseInProgress(deps) {
   for (const name of ["rebase-merge", "rebase-apply"]) {
@@ -4377,6 +4796,12 @@ async function actionCloneIntoVault(req, deps, here) {
   }
   let stagedExisting = false;
   if (stageExisting) stagedExisting = (await stageAllExceptProtected(here, protectedPaths)).code === 0;
+  let submodulesReady = "";
+  if (unwritten === "" && await hasGitmodules(here)) {
+    const res = await gitNet(here, ["submodule", "update", "--init", "--recursive"], CLONE_TIMEOUT_SECONDS);
+    submodulesReady = String(res.code === 0);
+    if (res.code === 0) for (const p of await submodulePaths(here)) await attachSubmoduleBranch(here, p);
+  }
   const data = {
     ...await collectStatusFields(here),
     cloned: "true",
@@ -4384,7 +4809,8 @@ async function actionCloneIntoVault(req, deps, here) {
     collisions: differing.join("\n"),
     configDirTracked: String(configDirTracked),
     previousGit,
-    stagedExisting: String(stagedExisting)
+    stagedExisting: String(stagedExisting),
+    submodulesReady
   };
   if (unwritten !== "") {
     throw new ActionError({
@@ -4490,17 +4916,17 @@ async function actionRepoPartialEnable(deps) {
   if (await unpushedCommits(deps) === 0 && version >= 242) {
     const before = await packedKb(deps);
     const repacked = (await git(deps, ["repack", "-a", "-d", "--filter=blob:none"])).code === 0;
-    shed = repacked && await packedKb(deps) < before;
+    shed = repacked && await packedKb(deps) < before && await missingObjects(deps) > 0;
   }
   if (version >= 249) prefetched = (await gitNet(deps, ["backfill", "--sparse"], CLONE_TIMEOUT_SECONDS)).code === 0;
   return { ...await collectStatusFields(deps), partialShed: String(shed), partialPrefetched: String(prefetched) };
 }
 async function missingObjects(deps) {
-  let n = 0;
+  let n2 = 0;
   for (const line of (await git(deps, ["rev-list", "--objects", "--missing=print", "--all"])).stdout.split("\n")) {
-    if (line.startsWith("?")) n++;
+    if (line.startsWith("?")) n2++;
   }
-  return n;
+  return n2;
 }
 async function actionRepoPartialDisable(deps) {
   if (await missingObjects(deps) > 0) {
@@ -4561,16 +4987,29 @@ async function actionRepairScan(deps) {
       graphDropped = true;
     }
   }
-  const hasUpstream = (await git(deps, ["rev-parse", "--verify", "--quiet", "@{upstream}"])).code === 0;
-  const ahead = hasUpstream ? Number(await out(deps, ["rev-list", "--count", "@{upstream}..HEAD"])) || 0 : 0;
+  const refetched = [];
+  const pending = [];
+  const promisor = await out(deps, ["config", "--get", "remote.origin.promisor"]) === "true" || await out(deps, ["config", "--get", "extensions.partialclone"]) !== "";
+  if (promisor) {
+    for (const rel of emptied) {
+      const m = /^([0-9a-f]{2})\/([0-9a-f]+)$/.exec(rel);
+      if (m === null) continue;
+      const oid = `${m[1] ?? ""}${m[2] ?? ""}`;
+      ((await gitNet(deps, ["cat-file", "-e", oid], 120)).code === 0 ? refetched : pending).push(oid);
+    }
+  }
+  const hasUpstream2 = (await git(deps, ["rev-parse", "--verify", "--quiet", "@{upstream}"])).code === 0;
+  const ahead = hasUpstream2 ? Number(await out(deps, ["rev-list", "--count", "@{upstream}..HEAD"])) || 0 : 0;
   const verified = await repairVerify(deps);
   return {
     ...verified,
     removedObjects: emptied.join("\n"),
     removedCount: String(emptied.length),
+    removedRefetched: refetched.join("\n"),
+    removedPending: pending.join("\n"),
     commitGraphDropped: String(graphDropped),
     aheadCount: String(ahead),
-    hasUpstream: String(hasUpstream),
+    hasUpstream: String(hasUpstream2),
     countObjects: await out(deps, ["count-objects", "-v"]),
     cacheTreeBroken: String((verified["fsckRemaining"] ?? "").includes("cache-tree"))
   };
@@ -4693,7 +5132,7 @@ async function actionRepairTriage(deps) {
   const found = (await deps.listFiles(lock.dir)).find((f) => f.name === lock.name);
   const running = found === void 0 || deps.gitProcesses === void 0 ? [] : await deps.gitProcesses();
   const age = found?.mtimeMs === void 0 ? "" : String(Math.max(0, Math.floor((deps.now().getTime() - found.mtimeMs) / 1e3)));
-  const previous = deps.runtimeDir === "" ? [] : (await deps.listFiles(deps.runtimeDir)).map((f) => /^(previous-git-\d{8}T\d{6}Z)\.json$/.exec(f.name)?.[1] ?? "").filter((n) => n !== "").sort();
+  const previous = deps.runtimeDir === "" ? [] : (await deps.listFiles(deps.runtimeDir)).map((f) => /^(previous-git-\d{8}T\d{6}Z)\.json$/.exec(f.name)?.[1] ?? "").filter((n2) => n2 !== "").sort();
   return {
     ...await collectStatusFields(deps),
     lockExists: String(found !== void 0),
@@ -4702,8 +5141,29 @@ async function actionRepairTriage(deps) {
     // nothing else could hold the lock, and this plugin stops nothing.
     liveProcesses: running.join("\n"),
     liveGit: String(running.length > 0),
-    previousGitDirs: previous.join("\n")
+    previousGitDirs: previous.join("\n"),
+    historyCut: await historyCut(deps)
   };
+}
+async function historyCut(deps) {
+  if (await out(deps, ["rev-parse", "--is-shallow-repository"]) !== "true") return "false";
+  if ((await git(deps, ["rev-parse", "--verify", "--quiet", "HEAD"])).code !== 0) return "false";
+  if (!await hasUpstream(deps)) return "false";
+  const res = await git(deps, ["merge-base", "HEAD", "@{upstream}"]);
+  return res.code === 0 ? "false" : res.code === 1 ? "true" : "";
+}
+async function actionRepairDeepen(deps) {
+  let cut = await historyCut(deps);
+  let step = 100;
+  let total = 0;
+  for (let round = 0; cut === "true" && round < 7; round++) {
+    const res = await gitNet(deps, ["fetch", `--deepen=${step}`, "origin"], CLONE_TIMEOUT_SECONDS);
+    if (res.code !== 0) throw fail("GIT_FAILED", "git fetch --deepen failed.", res);
+    total += step;
+    cut = await historyCut(deps);
+    step *= 2;
+  }
+  return { ...await collectStatusFields(deps), historyCut: cut, deepenedBy: String(total) };
 }
 async function actionRepairSparseDefinition(deps) {
   await refuseConeSparse(deps);
@@ -4770,8 +5230,39 @@ async function safetyGate(deps, protectedPaths) {
     stderr: staged
   }).with({ statusProtected: status, stagedProtected: staged });
 }
+async function addExcluding(deps, flags, spec) {
+  const first = await git(deps, ["add", ...flags, "--", ...spec]);
+  if (first.code === 0) return first;
+  const listed = await git(deps, [
+    "ls-files",
+    "--others",
+    "--exclude-standard",
+    "--modified",
+    "--deleted",
+    "-z",
+    "--",
+    ...spec
+  ]);
+  if (listed.code !== 0) return first;
+  if (listed.stdout === "") return listed;
+  return deps.exec(
+    deps.gitPath,
+    [
+      "-c",
+      "core.quotePath=false",
+      "-c",
+      "core.pager=cat",
+      "--literal-pathspecs",
+      "add",
+      "-A",
+      "--pathspec-from-file=-",
+      "--pathspec-file-nul"
+    ],
+    { cwd: deps.repoDir, env: silentEnv(false), stdin: listed.stdout }
+  );
+}
 async function stageAllExceptProtected(deps, protectedPaths) {
-  const added = await git(deps, ["add", "-A", "--", ".", ...protectedPaths.map((p) => `:(exclude)${p}`)]);
+  const added = await addExcluding(deps, ["-A"], [".", ...protectedPaths.map((p) => `:(exclude)${p}`)]);
   if (added.code === 0) await keepNestedReposOut(deps);
   const runtime = deps.runtimeInRepo;
   if (added.code !== 0 || !validRelPath(runtime)) return added;
@@ -4799,6 +5290,133 @@ async function keepNestedReposOut(deps) {
   for (const p of nested) await addRuleLine(deps, file, `/${p}/`, "the exclude file");
   nestedLeftOut.set(deps, [...nestedLeftOut.get(deps) ?? [], ...nested]);
   return nested;
+}
+async function hasGitmodules(deps) {
+  return await deps.kindOf(deps.resolve(deps.repoDir, ".gitmodules")) === "file";
+}
+async function submodulePaths(deps) {
+  if (!await hasGitmodules(deps)) return [];
+  return (await out(deps, ["config", "-f", ".gitmodules", "--get-regexp", "^submodule\\..*\\.path$"])).split(/\r?\n/).filter((l) => l !== "").map((l) => l.slice(l.indexOf(" ") + 1));
+}
+function inSub(deps, path) {
+  return { ...deps, repoDir: deps.resolve(deps.repoDir, path) };
+}
+async function submoduleBranch(deps, path) {
+  const sub = inSub(deps, path);
+  const own = await out(sub, ["symbolic-ref", "--short", "-q", "HEAD"]);
+  if (own !== "") return own;
+  const names = (await out(deps, ["config", "-f", ".gitmodules", "--get-regexp", "^submodule\\..*\\.path$"])).split(/\r?\n/).filter((l) => l.slice(l.indexOf(" ") + 1) === path).map((l) => l.slice(0, l.indexOf(" ")).replace(/^submodule\./, "").replace(/\.path$/, ""));
+  if (names[0] !== void 0) {
+    const named = await out(deps, ["config", "-f", ".gitmodules", "--get", `submodule.${names[0]}.branch`]);
+    if (named !== "") return named;
+  }
+  return (await out(sub, ["symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD"])).replace(/^origin\//, "");
+}
+async function attachSubmoduleBranch(deps, path) {
+  const sub = inSub(deps, path);
+  if ((await git(sub, ["symbolic-ref", "-q", "HEAD"])).code === 0) return;
+  const b = await submoduleBranch(deps, path);
+  if (b === "" || !validBranchName(b)) return;
+  const head = await out(sub, ["rev-parse", "-q", "--verify", "HEAD"]);
+  const tip = await out(sub, ["rev-parse", "-q", "--verify", `refs/remotes/origin/${b}`]);
+  if (head === "" || head !== tip) return;
+  const local = await out(sub, ["rev-parse", "-q", "--verify", `refs/heads/${b}`]);
+  if (local === "") await git(sub, ["switch", "-q", "-c", b, "--track", `origin/${b}`]);
+  else if (local === head) await git(sub, ["switch", "-q", b]);
+}
+async function requireSubmodule(deps, path) {
+  if (path === "" || !(await submodulePaths(deps)).includes(path)) {
+    throw fail("BAD_REQUEST", `${path} is not a submodule of this repository.`);
+  }
+}
+async function actionSubmoduleAdd(req, deps) {
+  const url = strArg(req, "url");
+  const path = strArg(req, "path");
+  const branch = strArg(req, "branch");
+  if (!validRemoteUrl(url)) throw fail("BAD_REQUEST", INVALID_URL);
+  if (!validRelPath(path)) throw fail("BAD_REQUEST", "Invalid folder for the submodule.");
+  if (branch !== "" && !validBranchName(branch)) throw fail("BAD_REQUEST", "Invalid branch name.");
+  const target = deps.resolve(deps.repoDir, path);
+  if (await deps.kindOf(target) !== null && (await deps.listFiles(target)).length > 0) {
+    throw fail("BAD_REQUEST", `The folder ${path} already exists and is not empty; a submodule needs an empty or new folder.`);
+  }
+  const pre = url.startsWith("file:///") ? ["-c", "protocol.file.allow=always"] : [];
+  const res = await gitNet(
+    deps,
+    [...pre, "submodule", "add", ...branch !== "" ? ["-b", branch] : [], "--", url, path],
+    CLONE_TIMEOUT_SECONDS
+  );
+  if (res.code !== 0) throw fail("GIT_FAILED", "git submodule add failed.", res);
+  return { ...await collectStatusFields(deps), submoduleAdded: path };
+}
+async function actionSubmoduleUpdate(req, deps) {
+  const path = strArg(req, "path");
+  if (!await hasGitmodules(deps)) throw fail("BAD_REQUEST", "This repository has no submodules.");
+  if (path !== "") await requireSubmodule(deps, path);
+  const res = await gitNet(
+    deps,
+    ["submodule", "update", "--init", "--recursive", ...path !== "" ? ["--", path] : []],
+    CLONE_TIMEOUT_SECONDS
+  );
+  if (res.code !== 0) throw fail("GIT_FAILED", "git submodule update failed.", res);
+  for (const p of await submodulePaths(deps)) if (path === "" || p === path) await attachSubmoduleBranch(deps, p);
+  return collectStatusFields(deps);
+}
+async function actionSubmoduleCommit(req, deps) {
+  const path = strArg(req, "path");
+  const message = strArg(req, "message");
+  await requireSubmodule(deps, path);
+  if (message.trim() === "") throw fail("BAD_REQUEST", "Commit message is empty.");
+  if (message.length > 1e3) throw fail("BAD_REQUEST", "Commit message is longer than 1000 characters.");
+  if (await deps.kindOf(deps.resolve(deps.resolve(deps.repoDir, path), ".git")) === null) {
+    throw fail("BAD_REQUEST", `The submodule ${path} is not checked out here yet; update it first.`);
+  }
+  const head = await commitInSubmodule(deps, path, message);
+  const staged = await git(deps, ["add", "--", path]);
+  if (staged.code !== 0) throw fail("GIT_FAILED", "Staging the submodule's new link failed.", staged);
+  return { ...await collectStatusFields(deps), submoduleCommitted: String(head !== ""), submoduleHead: head };
+}
+async function commitInSubmodule(deps, path, message) {
+  const sub = inSub(deps, path);
+  const added = await git(sub, ["add", "-A"]);
+  if (added.code !== 0) throw fail("GIT_FAILED", `git add inside the submodule ${path} failed.`, added);
+  if ((await git(sub, ["diff", "--cached", "--quiet"])).code === 0) return "";
+  const name = await out(deps, ["config", "--get", "user.name"]);
+  const email = await out(deps, ["config", "--get", "user.email"]);
+  const ident = name !== "" && email !== "" ? ["-c", `user.name=${name}`, "-c", `user.email=${email}`] : [];
+  const res = await git(sub, [...ident, "commit", "-q", "-m", message]);
+  if (res.code !== 0) {
+    throw fail("GIT_FAILED", `git commit inside the submodule ${path} failed (is a git identity set for this repository?).`, res);
+  }
+  return out(sub, ["rev-parse", "HEAD"]);
+}
+async function commitInsideSubmodules(deps, message) {
+  const done = [];
+  for (const p of await submodulePaths(deps)) {
+    const sub = inSub(deps, p);
+    if (await deps.kindOf(deps.resolve(sub.repoDir, ".git")) === null) continue;
+    if (await out(sub, ["status", "--porcelain"]) === "") continue;
+    if (await commitInSubmodule(deps, p, message) !== "") done.push(p);
+  }
+  return done;
+}
+async function pushSubmoduleCommits(deps, timeoutSeconds) {
+  const pushed = [];
+  for (const p of await submodulePaths(deps)) {
+    const sub = inSub(deps, p);
+    if (await deps.kindOf(deps.resolve(sub.repoDir, ".git")) === null) continue;
+    if (await out(sub, ["rev-list", "-n1", "HEAD", "--not", "--remotes"]) === "") continue;
+    const b = await submoduleBranch(deps, p);
+    if (b === "" || !validBranchName(b)) {
+      throw fail("GIT_FAILED", `The submodule ${p} has commits its remote does not have, and no branch to push them to; this repository was not pushed.`);
+    }
+    const res = await gitNet(sub, ["push", "origin", `HEAD:refs/heads/${b}`], timeoutSeconds);
+    if (res.code !== 0) {
+      throw fail("GIT_FAILED", `Pushing the submodule ${p} failed, so this repository was not pushed: its link would name a commit nobody else can fetch.`, res);
+    }
+    pushed.push(p);
+  }
+  return pushed;
 }
 async function excludeFromOuterRepo(deps, outerDir, rel, configRel) {
   if (!validRelPath(rel)) return;
@@ -4854,6 +5472,24 @@ async function aheadBehind(deps) {
   const m = /^(\d+)\s+(\d+)/.exec(res.code === 0 ? res.stdout.trim() : "");
   return m ? { behind: Number(m[1]), ahead: Number(m[2]) } : { behind: 0, ahead: 0 };
 }
+function branchOrEmpty(deps) {
+  return out(deps, ["symbolic-ref", "--short", "-q", "HEAD"]);
+}
+async function hasUpstream(deps) {
+  return (await git(deps, ["rev-parse", "--verify", "--quiet", "@{upstream}"])).code === 0;
+}
+async function adoptUpstreamIfPublished(deps) {
+  if (await hasUpstream(deps)) return true;
+  const branch = await branchOrEmpty(deps);
+  if (branch === "") return false;
+  if ((await git(deps, ["show-ref", "--verify", "-q", `refs/remotes/origin/${branch}`])).code !== 0) return false;
+  return (await git(deps, ["branch", `--set-upstream-to=origin/${branch}`, branch])).code === 0;
+}
+async function keepsBranchLocal(req, deps) {
+  if (req.args["keepUnpublished"] !== true) return false;
+  if (await hasUpstream(deps)) return false;
+  return await out(deps, ["for-each-ref", "--count=1", "refs/remotes/origin"]) !== "";
+}
 function messageOf(req) {
   const m = req.args["message"];
   return typeof m === "string" ? m : "";
@@ -4864,6 +5500,17 @@ async function actionPull(req, deps) {
     throw fail("CONFLICT", "A merge is already in progress. Resolve or abort it first.").with({
       conflicts: await conflictedFiles(deps)
     });
+  }
+  if (!await hasUpstream(deps) && await branchOrEmpty(deps) !== "") {
+    const fetched = await gitNet(deps, ["fetch", "--prune"], req.timeoutSeconds);
+    if (fetched.code !== 0) throw fail("GIT_FAILED", "git fetch failed.", fetched);
+    if (!await adoptUpstreamIfPublished(deps)) {
+      return {
+        ...await collectStatusFields(deps),
+        pullOutput: "This branch is not on the remote yet, so there is nothing to pull. A push publishes it.",
+        unpublished: "true"
+      };
+    }
   }
   const res = await gitNet(deps, ["pull", "--no-rebase", "--no-edit"], req.timeoutSeconds);
   const pullOutput = redact(stripTrailingNewlines(res.stdout));
@@ -4881,6 +5528,189 @@ async function actionPull(req, deps) {
   await safetyGate(deps, protectedPaths);
   return { ...await collectStatusFields(deps), pullOutput };
 }
+async function actionCheckIgnore(req, deps) {
+  const raw = req.args["paths"];
+  const paths = (Array.isArray(raw) ? raw : []).filter(
+    (p) => typeof p === "string" && p !== "" && !p.includes("\0") && !p.startsWith("/") && !/(^|\/)\.\.(\/|$)/.test(p)
+  );
+  if (paths.length === 0) return { ignoredPaths: "" };
+  const res = await deps.exec(
+    deps.gitPath,
+    ["-c", "core.quotePath=false", "-c", "core.pager=cat", "check-ignore", "-z", "--stdin"],
+    { cwd: deps.repoDir, env: silentEnv(false), stdin: paths.join("\0") + "\0" }
+  );
+  if (res.code !== 0 && res.code !== 1) throw fail("GIT_FAILED", "git check-ignore failed.", res);
+  return { ignoredPaths: res.stdout.split("\0").filter((p) => p !== "").join("\n") };
+}
+var BRANCH_FORMAT = "--format=%(refname)%09%(objectname:short)%09%(upstream:short)%09%(HEAD)%09%(committerdate:iso-strict)";
+var SWITCH_REFUSED = "Git keeps a file you changed here when the other branch has a different version of it: commit or discard that change first.";
+async function branchList(deps) {
+  const res = await git(deps, ["for-each-ref", BRANCH_FORMAT, "refs/heads", "refs/remotes"]);
+  if (res.code !== 0) throw fail("GIT_FAILED", "Could not list the branches.", res);
+  return {
+    branchList: stripTrailingNewlines(res.stdout),
+    currentBranch: await out(deps, ["symbolic-ref", "-q", "--short", "HEAD"])
+  };
+}
+async function branchesWithStatus(deps) {
+  return { ...await collectStatusFields(deps), ...await branchList(deps) };
+}
+async function branchExists(deps, ref) {
+  return (await git(deps, ["show-ref", "--verify", "-q", ref])).code === 0;
+}
+async function refuseBranchChangeMidOperation(deps) {
+  if (await rebaseInProgress(deps) || await mergeInProgress(deps)) {
+    throw fail("CONFLICT", "A merge or rebase is in progress. Finish or abort it before changing branches.").with({
+      conflicts: await conflictedFiles(deps)
+    });
+  }
+}
+function branchNameArg(req) {
+  const name = strArg(req, "name");
+  if (!validBranchName(name)) throw fail("BAD_REQUEST", "Invalid branch name.");
+  return name;
+}
+async function actionBranchCreate(req, deps) {
+  const name = branchNameArg(req);
+  const from = strArg(req, "from", "HEAD");
+  if (!validCommitish(from)) throw fail("BAD_REQUEST", "Invalid commit reference.");
+  if ((await git(deps, ["rev-parse", "--verify", "-q", "HEAD"])).code !== 0) {
+    throw fail("BAD_REQUEST", "This repository has no commit yet, so there is nothing to branch from.");
+  }
+  if (await branchExists(deps, `refs/heads/${name}`)) {
+    throw fail("BAD_REQUEST", `A branch named '${name}' already exists.`);
+  }
+  let res;
+  if (req.args["switch"] === true) {
+    await refuseBranchChangeMidOperation(deps);
+    res = await git(deps, ["switch", "-c", name, from]);
+  } else {
+    res = await git(deps, ["branch", "--", name, from]);
+  }
+  if (res.code !== 0) throw fail("GIT_FAILED", `Could not create the branch '${name}'.`, res);
+  return branchesWithStatus(deps);
+}
+async function actionBranchSwitch(req, deps) {
+  const name = branchNameArg(req);
+  const track = strArg(req, "track");
+  await refuseBranchChangeMidOperation(deps);
+  let res;
+  if (await branchExists(deps, `refs/heads/${name}`)) {
+    res = await git(deps, ["switch", name]);
+  } else {
+    if (!validBranchName(track) || !await branchExists(deps, `refs/remotes/${track}`)) {
+      throw fail("BAD_REQUEST", `There is no branch named '${name}'.`);
+    }
+    res = await git(deps, ["switch", "-c", name, "--track", track]);
+  }
+  if (res.code !== 0) throw fail("GIT_FAILED", `Could not switch to '${name}'. ${SWITCH_REFUSED}`, res);
+  return branchesWithStatus(deps);
+}
+async function actionBranchDelete(req, deps) {
+  const name = branchNameArg(req);
+  if (!await branchExists(deps, `refs/heads/${name}`)) {
+    throw fail("BAD_REQUEST", `There is no branch named '${name}'.`);
+  }
+  if (await out(deps, ["symbolic-ref", "-q", "--short", "HEAD"]) === name) {
+    throw fail("BAD_REQUEST", `'${name}' is the branch you are on. Switch to another branch first.`);
+  }
+  const res = await git(deps, ["branch", req.args["force"] === true ? "-D" : "-d", "--", name]);
+  if (res.code !== 0) {
+    if (res.stderr.includes("not fully merged")) {
+      throw fail("BRANCH_NOT_MERGED", `'${name}' has commits that are on no other branch.`, res);
+    }
+    throw fail("GIT_FAILED", `Could not delete the branch '${name}'.`, res);
+  }
+  return branchesWithStatus(deps);
+}
+async function actionBranchMerge(req, deps) {
+  const protectedPaths = protectedPathsOf(req);
+  await requireIdentity(deps);
+  const name = branchNameArg(req);
+  const track = strArg(req, "track");
+  await refuseBranchChangeMidOperation(deps);
+  const current = await branchOrEmpty(deps);
+  if (current === "") throw fail("GIT_FAILED", "Detached HEAD; switch to a branch before merging into it.");
+  if (current === name) throw fail("BAD_REQUEST", `'${name}' is the branch you are on.`);
+  let target;
+  if (await branchExists(deps, `refs/heads/${name}`)) target = `refs/heads/${name}`;
+  else if (validBranchName(track) && await branchExists(deps, `refs/remotes/${track}`)) target = `refs/remotes/${track}`;
+  else throw fail("BAD_REQUEST", `There is no branch named '${name}'.`);
+  await safetyGate(deps, protectedPaths);
+  const res = await git(deps, ["merge", "--no-edit", target]);
+  const mergeOutput = redact(stripTrailingNewlines(res.stdout));
+  if (res.code !== 0) {
+    const conflicts = await conflictedFiles(deps);
+    if (conflicts !== "") {
+      throw fail(
+        "CONFLICT",
+        `Merging '${name}' produced conflicts. Resolve them and commit, or abort the merge.`,
+        res
+      ).with({ conflicts, pullOutput: mergeOutput });
+    }
+    throw fail(
+      "GIT_FAILED",
+      `Could not merge '${name}'. Git keeps a file you changed here when the merge would change it too: commit or discard that change first.`,
+      res
+    );
+  }
+  await reapplySparseIfEnabled(deps, "after the merge");
+  await safetyGate(deps, protectedPaths);
+  return { ...await branchesWithStatus(deps), mergeOutput };
+}
+function byteLimit(req, key) {
+  const v = req.args[key];
+  return typeof v === "number" && Number.isFinite(v) && v > 0 ? Math.floor(v) : 0;
+}
+async function largeGate(req, deps) {
+  if (req.args["allowLarge"] === true) return;
+  const fileLimit = byteLimit(req, "largeFileBytes");
+  const totalLimit = byteLimit(req, "largeTotalBytes");
+  if (fileLimit === 0 && totalLimit === 0) return;
+  if (await mergeInProgress(deps)) return;
+  const raw = await git(deps, ["diff", "--cached", "--raw", "-z", "--no-renames", "--no-abbrev", "--diff-filter=AM"]);
+  if (raw.code !== 0) return;
+  const parts = raw.stdout.split("\0");
+  const ids = [];
+  const paths = [];
+  for (let i = 0; i + 1 < parts.length; i += 2) {
+    const meta = (parts[i] ?? "").split(" ");
+    if (meta[1] === "160000") continue;
+    ids.push(meta[3] ?? "");
+    paths.push(parts[i + 1] ?? "");
+  }
+  if (ids.length === 0) return;
+  const sizes = await deps.exec(
+    deps.gitPath,
+    ["-c", "core.quotePath=false", "-c", "core.pager=cat", "cat-file", "--batch-check=%(objectsize)"],
+    { cwd: deps.repoDir, env: silentEnv(false), stdin: ids.join("\n") + "\n" }
+  );
+  if (sizes.code !== 0) return;
+  let total = 0;
+  let largest = 0;
+  let largestPath = "";
+  sizes.stdout.split(/\r?\n/).forEach((line, i) => {
+    const size = /^\d+$/.test(line) ? Number(line) : 0;
+    total += size;
+    if (size > largest && i < paths.length) {
+      largest = size;
+      largestPath = paths[i] ?? "";
+    }
+  });
+  const over = fileLimit > 0 && largest > fileLimit || totalLimit > 0 && total > totalLimit;
+  if (!over) return;
+  throw new ActionError({
+    code: "LARGE_COMMIT",
+    message: "What is staged is larger than this device commits without asking. Nothing was committed; the files stay staged.",
+    stdout: "",
+    stderr: ""
+  }).with({
+    largestPath,
+    largestBytes: String(largest),
+    stagedBytes: String(total),
+    stagedFiles: String(ids.length)
+  });
+}
 async function actionCommit(req, deps) {
   const protectedPaths = protectedPathsOf(req);
   await requireIdentity(deps);
@@ -4889,6 +5719,7 @@ async function actionCommit(req, deps) {
     throw fail("BAD_REQUEST", "Commit message missing or longer than 1000 characters.");
   }
   await safetyGate(deps, protectedPaths);
+  const submodulesCommitted = await commitInsideSubmodules(deps, message);
   const staged = await stageAllExceptProtected(deps, protectedPaths);
   if (staged.code !== 0) throw fail("GIT_FAILED", "git add failed.", staged);
   await safetyGate(deps, protectedPaths);
@@ -4896,13 +5727,20 @@ async function actionCommit(req, deps) {
   let newHead = "";
   let commitOutput = "";
   if (await stagedChangesExist(deps)) {
+    await largeGate(req, deps);
     const res = await git(deps, ["commit", "-m", message]);
     if (res.code !== 0) throw fail("GIT_FAILED", "git commit failed.", res);
     committed = true;
     commitOutput = stripTrailingNewlines(res.stdout);
     newHead = await out(deps, ["rev-parse", "HEAD"]);
   }
-  return { ...await collectStatusFields(deps), committed: String(committed), newHead, commitOutput };
+  return {
+    ...await collectStatusFields(deps),
+    committed: String(committed),
+    newHead,
+    commitOutput,
+    submodulesCommitted: submodulesCommitted.join("\n")
+  };
 }
 async function currentBranch(deps) {
   const branch = await out(deps, ["symbolic-ref", "--short", "-q", "HEAD"]);
@@ -4913,10 +5751,14 @@ async function actionPush(req, deps) {
   const protectedPaths = protectedPathsOf(req);
   await safetyGate(deps, protectedPaths);
   const branch = await currentBranch(deps);
+  if (await keepsBranchLocal(req, deps)) {
+    return { ...await collectStatusFields(deps), pushOutput: "", unpublished: "true" };
+  }
+  const submodulesPushed = await pushSubmoduleCommits(deps, req.timeoutSeconds);
   const res = await gitNet(deps, ["push", "-u", "origin", branch], req.timeoutSeconds);
   if (res.code !== 0) throw fail("GIT_FAILED", "git push failed.", res);
   const pushOutput = redact(stripTrailingNewlines(res.stdout) + stripTrailingNewlines(res.stderr));
-  return { ...await collectStatusFields(deps), pushOutput };
+  return { ...await collectStatusFields(deps), pushOutput, submodulesPushed: submodulesPushed.join("\n") };
 }
 async function actionPushCheck(deps) {
   const branch = await out(deps, ["symbolic-ref", "--short", "-q", "HEAD"]);
@@ -4952,6 +5794,7 @@ async function actionSync(req, deps) {
   const fetched = await gitNet(deps, ["fetch", "--prune"], req.timeoutSeconds);
   if (fetched.code !== 0) throw fail("GIT_FAILED", "git fetch failed during sync.", fetched);
   steps.push("fetched");
+  const unpublished = !await adoptUpstreamIfPublished(deps) && await branchOrEmpty(deps) !== "";
   if ((await aheadBehind(deps)).behind > 0) {
     const blocker = await pullWouldBeBlockedBy(deps);
     if (blocker !== null) {
@@ -4959,6 +5802,7 @@ async function actionSync(req, deps) {
       if (staged2.code !== 0) throw fail("GIT_FAILED", "git add failed before the merge.", staged2);
       await safetyGate(deps, protectedPaths);
       if (await stagedChangesExist(deps)) {
+        await largeGate(req, deps);
         const res = await git(deps, ["commit", "-m", message]);
         if (res.code !== 0) throw fail("GIT_FAILED", "git commit failed before the merge.", res);
         steps.push("committed-before-merge");
@@ -4987,20 +5831,25 @@ async function actionSync(req, deps) {
     steps.push("sparse-reapplied-after-merge");
     await safetyGate(deps, protectedPaths);
   }
+  if ((await commitInsideSubmodules(deps, message)).length > 0) steps.push("submodules-committed");
   const staged = await stageAllExceptProtected(deps, protectedPaths);
   if (staged.code !== 0) throw fail("GIT_FAILED", "git add failed during sync.", staged);
   await safetyGate(deps, protectedPaths);
   steps.push("staged");
   let committed = false;
   if (await stagedChangesExist(deps)) {
+    await largeGate(req, deps);
     const res = await git(deps, ["commit", "-m", message]);
     if (res.code !== 0) throw fail("GIT_FAILED", "git commit failed during sync.", res);
     committed = true;
     steps.push("committed");
   }
   let pushed = false;
-  if (committed || (await aheadBehind(deps)).ahead > 0) {
+  const keptLocal = unpublished && await keepsBranchLocal(req, deps);
+  if (keptLocal) steps.push("kept-local");
+  else if (committed || unpublished || (await aheadBehind(deps)).ahead > 0) {
     const branch = await currentBranch(deps);
+    await pushSubmoduleCommits(deps, req.timeoutSeconds);
     const res = await gitNet(deps, ["push", "-u", "origin", branch], req.timeoutSeconds);
     if (res.code !== 0) throw fail("GIT_FAILED", "git push failed during sync (local commit kept).", res);
     pushed = true;
@@ -5010,7 +5859,8 @@ async function actionSync(req, deps) {
     ...await collectStatusFields(deps),
     steps: stepsField(),
     committed: String(committed),
-    pushed: String(pushed)
+    pushed: String(pushed),
+    ...keptLocal ? { unpublished: "true" } : {}
   };
 }
 function git(deps, args) {
@@ -5019,13 +5869,47 @@ function git(deps, args) {
     env: silentEnv(false)
   });
 }
+var PROGRESS_COMMANDS = /* @__PURE__ */ new Set(["fetch", "pull", "push", "clone"]);
+function progressSink(req, deps) {
+  if (deps.runtimeDir === "" || !/^[A-Za-z0-9._-]+$/.test(req.id)) return void 0;
+  const file = `${deps.runtimeDir}/${PROGRESS_DIR}/${req.id}.txt`;
+  let raw = "";
+  let written = 0;
+  let writing = false;
+  return (chunk) => {
+    raw = (raw + chunk).slice(-PROGRESS_KEEP_CHARS);
+    const now = deps.now().getTime();
+    if (writing || now - written < 1e3) return;
+    written = now;
+    writing = true;
+    const text = redact(collapseProgress(raw.replace(/\r+$/, "")));
+    void deps.writeText(file, text).then(
+      () => writing = false,
+      () => writing = false
+    );
+  };
+}
+var PROGRESS_KEEP_CHARS = 16 * 1024;
 async function gitNet(deps, args, timeoutSeconds) {
   const login = await deps.login();
-  return deps.exec(
+  const seconds = Math.max(1, timeoutSeconds);
+  let at = 0;
+  while (args[at] === "-c" || args[at] === "-C") at += 2;
+  const reports = PROGRESS_COMMANDS.has(args[at] ?? "");
+  const sent = reports ? [...args.slice(0, at + 1), "--progress", ...args.slice(at + 1)] : args;
+  const meter = reports && !args.includes("--refetch") ? ["-c", "fetch.unpackLimit=1"] : [];
+  const res = await deps.exec(
     deps.gitPath,
-    ["-c", "core.quotePath=false", "-c", "core.pager=cat", ...NO_ASKPASS_ARGS, ...helperArgs(login), ...args],
-    { cwd: deps.repoDir, env: silentEnv(false), timeoutMs: Math.max(1, timeoutSeconds) * 1e3 }
+    ["-c", "core.quotePath=false", "-c", "core.pager=cat", ...meter, ...NO_ASKPASS_ARGS, ...helperArgs(login), ...sent],
+    reports ? {
+      cwd: deps.repoDir,
+      env: silentEnv(false),
+      timeoutMs: Math.max(seconds, CLONE_TIMEOUT_SECONDS) * 1e3,
+      idleTimeoutMs: seconds * 1e3,
+      onStderr: deps.progress
+    } : { cwd: deps.repoDir, env: silentEnv(false), timeoutMs: seconds * 1e3 }
   );
+  return reports ? { ...res, stderr: collapseProgress(res.stderr) } : res;
 }
 async function out(deps, args) {
   const res = await git(deps, args);
@@ -5117,13 +6001,14 @@ async function collectStatusFields(deps) {
   const excludeList = excludePath === "" ? "" : stripTrailingNewlines(await deps.readText(excludePath) ?? "");
   const shallow = shallowPath !== "" && await deps.kindOf(shallowPath) === "file";
   const rescueBranches = await out(deps, ["for-each-ref", "--format=%(refname:short)", "refs/heads/ngb-rescue-*"]);
+  const submoduleStatus = await hasGitmodules(deps) ? await out(deps, ["submodule", "status"]) : "";
   return {
     branchInfo,
+    submoduleStatus,
     vaultInRepo: deps.vaultInRepo,
-    // A repository kept in a folder below the vault is an Android pairing
-    // arrangement. On a desktop the repository is found by walking up from
-    // the vault, so it is never below it.
-    repoInVault: "",
+    // A repository kept in a folder below the vault: the `inside` layout the
+    // setup wizard offers on every platform (0.7.0).
+    repoInVault: deps.repoInVault ?? "",
     gitignoreList,
     excludeList,
     shallow: String(shallow),
@@ -5208,6 +6093,92 @@ async function locateGit(exec, os, candidates) {
   return null;
 }
 
+// src/desktop/accounts.ts
+var SOURCE_LABEL = {
+  gh: "GitHub CLI",
+  gcm: "Git Credential Manager",
+  keychain: "the macOS keychain"
+};
+function accountSourceLabel(s) {
+  return SOURCE_LABEL[s];
+}
+function validAccountName(u) {
+  return /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(u) && !looksLikeToken(u);
+}
+function looksLikeToken(u) {
+  return /^(gh[pousr]_|github_pat_|glpat-)/.test(u) || /^[A-Za-z0-9_-]{30,}$/.test(u);
+}
+function parseHttpsRemote(url) {
+  const m = /^https:\/\/(?:([^/@]*)@)?([^/:@]+)(:\d+)?(\/.*)?$/i.exec(url.trim());
+  if (m === null) return null;
+  const userinfo = m[1] ?? "";
+  const user = userinfo.includes(":") ? userinfo.slice(0, userinfo.indexOf(":")) : userinfo;
+  const secret = userinfo.includes(":") || user !== "" && looksLikeToken(user);
+  const host = (m[2] ?? "").toLowerCase();
+  return {
+    host,
+    user: secret ? "" : decodeURIComponent(user),
+    userIsSecret: secret,
+    clean: `https://${m[2] ?? ""}${m[3] ?? ""}${m[4] ?? ""}`
+  };
+}
+function parseGhAuthStatus(text, host) {
+  const out2 = [];
+  const lines = text.split(/\r?\n/);
+  const h = host.toLowerCase();
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i] ?? "";
+    const m = /Logged in to (\S+) (?:account|as) ([A-Za-z0-9._-]+)/.exec(line);
+    if (m === null || (m[1] ?? "").toLowerCase() !== h) continue;
+    const user = m[2] ?? "";
+    if (!validAccountName(user)) continue;
+    let active = /Logged in to \S+ as /.test(line);
+    for (let j = i + 1; j < lines.length && j <= i + 4; j++) {
+      const next = lines[j] ?? "";
+      if (/Logged in to /.test(next)) break;
+      const a = /Active account:\s*(true|false)/.exec(next);
+      if (a !== null) active = a[1] === "true";
+    }
+    out2.push({ user, source: "gh", active });
+  }
+  return out2;
+}
+function parseGcmGithubList(text) {
+  return text.split(/\r?\n/).map((l) => l.trim()).filter((l) => validAccountName(l)).map((user) => ({ user, source: "gcm" }));
+}
+function parseKeychainAccount(text) {
+  const m = /"acct"<blob>="([^"]*)"/.exec(text);
+  const user = m?.[1] ?? "";
+  return validAccountName(user) ? [{ user, source: "keychain" }] : [];
+}
+function mergeAccounts(lists) {
+  const byUser = /* @__PURE__ */ new Map();
+  for (const a of lists.flat()) {
+    const seen = byUser.get(a.user.toLowerCase());
+    if (seen === void 0) byUser.set(a.user.toLowerCase(), { ...a });
+    else if (a.active === true) seen.active = true;
+  }
+  return [...byUser.values()];
+}
+function usernameKey(host) {
+  return `credential.https://${host}.username`;
+}
+function repoOwner(cleanUrl) {
+  const m = /^https:\/\/[^/]+\/([^/]+)\/[^/]+/i.exec(cleanUrl);
+  const o = m?.[1] ?? "";
+  return validAccountName(o) ? o : "";
+}
+function accountChoices(current, owner, found) {
+  const out2 = [];
+  const add = (u) => {
+    if (u !== "" && validAccountName(u) && !out2.some((x) => x.toLowerCase() === u.toLowerCase())) out2.push(u);
+  };
+  add(current);
+  add(owner);
+  for (const a of found) add(a.user);
+  return out2;
+}
+
 // src/desktop/desktopBridge.ts
 function nodeParts() {
   const req = nodeRequire();
@@ -5226,7 +6197,7 @@ function nodeParts() {
 }
 function elapsed(seconds) {
   const s = Math.max(0, Math.floor(seconds));
-  const two = (n) => String(n).padStart(2, "0");
+  const two = (n2) => String(n2).padStart(2, "0");
   const days = Math.floor(s / 86400);
   const hours = Math.floor(s % 86400 / 3600);
   const rest = `${two(Math.floor(s % 3600 / 60))}:${two(s % 60)}`;
@@ -5255,23 +6226,100 @@ function vaultOffset(path, repoDir, vaultDir) {
   if (rel === "" || rel === ".." || rel.startsWith(".." + path.sep) || path.isAbsolute(rel)) return "";
   return rel.split(path.sep).join("/");
 }
+function parseDesktopLayout(raw) {
+  if (!raw) return { kind: "auto" };
+  try {
+    const v = JSON.parse(raw);
+    if (v.kind === "vault") return { kind: "vault" };
+    if (v.kind === "above" && Number.isInteger(v.levels) && v.levels >= 1 && v.levels <= 8) {
+      return { kind: "above", levels: v.levels };
+    }
+    if (v.kind === "inside" && typeof v.folder === "string" && /^[^/\\.][^\\]*$/.test(v.folder) && !v.folder.split("/").includes("..")) {
+      return { kind: "inside", folder: v.folder.replace(/\/+$/, "") };
+    }
+  } catch {
+  }
+  return { kind: "auto" };
+}
+function layoutBase(path, vaultDir, layout) {
+  if (layout.kind === "above") {
+    let d = path.resolve(vaultDir);
+    for (let i = 0; i < layout.levels; i++) d = path.dirname(d);
+    return d;
+  }
+  if (layout.kind === "inside") return path.resolve(vaultDir, ...layout.folder.split("/"));
+  return path.resolve(vaultDir);
+}
+function missingStoreAdvice(os) {
+  if (os === "darwin") return "This Mac's git cannot reach the keychain: install Apple's command line developer tools first.";
+  if (os === "win32")
+    return "This computer's git cannot reach Windows Credential Manager: install Git for Windows (git-scm.com), which brings it, then sign in again.";
+  return "This computer's git cannot reach the desktop keyring: install the libsecret credential helper (on Fedora: sudo dnf install git-credential-libsecret; on Debian and Ubuntu: sudo apt install git libsecret-1-0 and build it as git's documentation says), then sign in again.";
+}
+function helperPlan(os, execDir, localAppData) {
+  const own = (name, bare, exe = "") => execDir === "" ? [] : [{ file: `${execDir}/git-credential-${name}${exe}`, bare }];
+  if (os === "darwin") return [...own("osxkeychain", "osxkeychain"), ...MAC_KEYCHAIN_HELPERS.map((file) => ({ file }))];
+  if (os === "win32") {
+    const bin = execDir.replace(/\/libexec\/git-core$/i, "/bin");
+    return [
+      ...own("manager", "manager", ".exe"),
+      ...execDir === "" ? [] : [{ file: `${bin}/git-credential-manager.exe`, bare: "manager" }],
+      { file: "C:/Program Files/Git/mingw64/bin/git-credential-manager.exe" },
+      ...localAppData === "" ? [] : [{ file: `${localAppData.replace(/\\/g, "/")}/Programs/Git Credential Manager/git-credential-manager.exe` }],
+      { file: "C:/Program Files (x86)/Git Credential Manager/git-credential-manager.exe" },
+      ...own("wincred", "wincred", ".exe")
+    ];
+  }
+  return [
+    ...own("libsecret", "libsecret"),
+    { file: "/usr/libexec/git-core/git-credential-libsecret" },
+    { file: "/usr/share/doc/git/contrib/credential/libsecret/git-credential-libsecret" }
+  ];
+}
+var MAC_KEYCHAIN_HELPERS = [
+  "/Library/Developer/CommandLineTools/usr/libexec/git-core/git-credential-osxkeychain",
+  "/Applications/Xcode.app/Contents/Developer/usr/libexec/git-core/git-credential-osxkeychain",
+  "/opt/homebrew/opt/git/libexec/git-core/git-credential-osxkeychain",
+  "/usr/local/opt/git/libexec/git-core/git-credential-osxkeychain"
+];
 var DesktopBridge = class {
-  constructor(os, vaultDir, gitOverride, node = nodeParts(), runtimeInVault = "") {
+  constructor(os, vaultDir, gitOverride, node = nodeParts(), runtimeInVault = "", layout = () => ({ kind: "auto" })) {
     this.os = os;
     this.vaultDir = vaultDir;
     this.gitOverride = gitOverride;
     this.node = node;
     this.runtimeInVault = runtimeInVault;
+    this.layout = layout;
     this.facts = null;
     this.finding = null;
     this.probing = null;
+    /** The login sources found on this computer by the last probe, kept for the failure window. */
+    this.lastCandidates = [];
     this.runtimeExcluded = false;
+    this.keychainHelperFound = void 0;
   }
   /** False where no process can be started at all (no Node in this app). */
   get available() {
     return this.node !== null;
   }
+  /** The operating system, for the words and commands that differ by it. */
+  get platform() {
+    return this.os;
+  }
+  /**
+   * Forget the login found (or not found) for this repository, so the next
+   * network command asks the computer again. Used after the remote refused:
+   * the user may have saved a login since.
+   */
+  forgetLogin() {
+    if (this.facts !== null) {
+      this.facts.login = null;
+      this.facts.loginTried = null;
+    }
+    this.probing = null;
+  }
   forget() {
+    this.keychainHelperFound = void 0;
     this.facts = null;
     this.finding = null;
     this.probing = null;
@@ -5315,6 +6363,8 @@ var DesktopBridge = class {
     if (node === null) return none;
     const git2 = await locateGit(node.exec, this.os, gitCandidates(this.os, this.env(), this.gitOverride()));
     if (git2 === null) return none;
+    const layout = this.layout();
+    if (layout.kind !== "auto") return this.findAt(git2, layout);
     const top = await node.exec(git2.path, ["rev-parse", "--show-toplevel"], { cwd: this.vaultDir });
     if (top.code !== 0) {
       const said = redact(stripTrailingNewlines(top.stderr));
@@ -5328,6 +6378,47 @@ var DesktopBridge = class {
       repoProblem: "",
       loginTried: null,
       login: null
+    };
+  }
+  /**
+   * Stop discovery at the chosen root so an enclosing repository cannot take
+   * over a new vault.
+   */
+  async findAt(git2, layout) {
+    const node = this.node;
+    const base = layoutBase(node.path, this.vaultDir, layout);
+    const repoInVault = layout.kind === "inside" ? layout.folder : "";
+    const none = {
+      git: git2,
+      repoDir: "",
+      vaultInRepo: "",
+      repoInVault,
+      targetDir: base,
+      repoProblem: "",
+      loginTried: null,
+      login: null
+    };
+    let exists = false;
+    try {
+      exists = (await node.fs.promises.stat(base)).isDirectory();
+    } catch {
+      exists = false;
+    }
+    if (!exists) return none;
+    const top = await node.exec(git2.path, ["rev-parse", "--show-toplevel"], {
+      cwd: base,
+      env: { GIT_CEILING_DIRECTORIES: node.path.dirname(base) }
+    });
+    if (top.code !== 0) {
+      const said = redact(stripTrailingNewlines(top.stderr));
+      return { ...none, repoProblem: /dubious ownership/i.test(said) ? said : "" };
+    }
+    const repoDir = node.path.resolve(stripTrailingNewlines(top.stdout));
+    if (repoDir !== node.path.resolve(base)) return none;
+    return {
+      ...none,
+      repoDir,
+      vaultInRepo: layout.kind === "above" ? vaultOffset(node.path, repoDir, this.vaultDir) : ""
     };
   }
   /** The login for a network command: asked once, then remembered, including "none". */
@@ -5345,7 +6436,8 @@ var DesktopBridge = class {
           return false;
         }
       };
-      const candidates = await loginCandidates(this.os, exists, this.env().home ?? "");
+      const candidates = await this.withKeychainHelper(await loginCandidates(this.os, exists, this.env().home ?? ""));
+      this.lastCandidates = candidates;
       const outcome = await probeLogin(node.exec, gitPath, facts.repoDir, candidates);
       facts.loginTried = outcome.tried;
       facts.login = outcome.source;
@@ -5356,6 +6448,214 @@ var DesktopBridge = class {
     } finally {
       this.probing = null;
     }
+  }
+  /** Use the available system credential helper or omit the store from the candidates. */
+  async withKeychainHelper(list) {
+    const storeId = this.os === "darwin" ? "osxkeychain" : this.os === "win32" ? "manager" : "libsecret";
+    const helper = await this.keychainHelper();
+    return list.flatMap((c) => c.id !== storeId ? [c] : helper === null ? [] : [{ ...c, helper }]);
+  }
+  /** The login sources on this computer, looked for once (the probe fills the same list). */
+  async loginSources() {
+    const node = this.node;
+    if (this.lastCandidates.length > 0 || node === null) return this.lastCandidates;
+    const exists = async (p) => {
+      try {
+        return (await node.fs.promises.stat(p)).isFile();
+      } catch {
+        return false;
+      }
+    };
+    this.lastCandidates = await this.withKeychainHelper(await loginCandidates(this.os, exists, this.env().home ?? ""));
+    return this.lastCandidates;
+  }
+  /** git in this repository, with no prompt and no network. */
+  async gitHere(args) {
+    const facts = await this.discover();
+    if (this.node === null || facts.git === null || facts.repoDir === "") return { code: -1, stdout: "" };
+    const r = await this.node.exec(facts.git.path, args, { cwd: facts.repoDir, env: silentEnv(true), timeoutMs: 15e3 });
+    return { code: r.code, stdout: r.stdout.trim() };
+  }
+  /**
+   * The account this repository's https remote uses: its host, the name
+   * git will hand to the login store, and the address without any user part.
+   * Null for a remote that is not https (ssh picks the account by key).
+   */
+  async remoteAccount() {
+    const url = await this.gitHere(["remote", "get-url", "origin"]);
+    const parsed = url.code === 0 ? parseHttpsRemote(url.stdout) : null;
+    if (parsed === null) return null;
+    const configured = await this.gitHere(["config", "--local", "--get", usernameKey(parsed.host)]);
+    const fromConfig = configured.code === 0 && validAccountName(configured.stdout) ? configured.stdout : "";
+    return {
+      host: parsed.host,
+      // git prefers the address's own name to the configured one.
+      user: parsed.user !== "" ? parsed.user : fromConfig,
+      userInUrl: parsed.user !== "",
+      userIsSecret: parsed.userIsSecret,
+      owner: repoOwner(parsed.clean)
+    };
+  }
+  /**
+   * The accounts this computer is signed in with for a host, by name only.
+   * Nothing here asks for or prints a password or a token.
+   */
+  async accounts(host) {
+    const node = this.node;
+    const facts = await this.discover();
+    if (node === null) return [];
+    const sources = await this.loginSources();
+    const lists = [];
+    const quiet = { env: { ...silentEnv(true), GH_PROMPT_DISABLED: "1", NO_COLOR: "1" }, timeoutMs: 15e3 };
+    const gh = sources.find((c) => c.id === "gh")?.program;
+    if (gh !== void 0) {
+      const r = await node.exec(gh, ["auth", "status", "--hostname", host], quiet);
+      lists.push(parseGhAuthStatus(`${r.stdout}
+${r.stderr}`, host));
+    }
+    if (host === "github.com" && facts.git !== null && sources.some((c) => c.id === "manager")) {
+      const gcm = sources.find((c) => c.id === "manager")?.program;
+      const r = gcm !== void 0 ? await node.exec(gcm, ["github", "list"], quiet) : await node.exec(facts.git.path, ["credential-manager", "github", "list"], quiet);
+      if (r.code === 0) lists.push(parseGcmGithubList(r.stdout));
+    }
+    if (this.os === "darwin") {
+      const r = await node.exec("/usr/bin/security", ["find-internet-password", "-s", host], quiet);
+      if (r.code === 0) lists.push(parseKeychainAccount(r.stdout));
+    }
+    return mergeAccounts(lists);
+  }
+  /**
+   * Make this repository use the named account: the name goes into the
+   * repository's own configuration, and a name in the remote's address,
+   * which git would prefer, is taken out. Returns what to put back.
+   */
+  async setAccount(host, user) {
+    if (!validAccountName(user)) return { ok: false, undo: async () => {
+    } };
+    const key = usernameKey(host);
+    const prevUrl = await this.gitHere(["remote", "get-url", "origin"]);
+    const prevName = await this.gitHere(["config", "--local", "--get", key]);
+    const parsed = prevUrl.code === 0 ? parseHttpsRemote(prevUrl.stdout) : null;
+    if (parsed === null) return { ok: false, undo: async () => {
+    } };
+    let ok = (await this.gitHere(["config", "--local", key, user])).code === 0;
+    if (ok && parsed.clean !== prevUrl.stdout) {
+      ok = (await this.gitHere(["remote", "set-url", "origin", parsed.clean])).code === 0;
+    }
+    this.forgetLogin();
+    const undo = async () => {
+      if (prevName.code === 0 && prevName.stdout !== "") await this.gitHere(["config", "--local", key, prevName.stdout]);
+      else await this.gitHere(["config", "--local", "--unset", key]);
+      if (!parsed.userIsSecret && parsed.clean !== prevUrl.stdout) {
+        await this.gitHere(["remote", "set-url", "origin", prevUrl.stdout]);
+      }
+      this.forgetLogin();
+    };
+    return { ok, undo };
+  }
+  /** Make GitHub CLI hand out this account's login: it changes gh's active account for the whole computer. */
+  async ghSwitch(host, user) {
+    const gh = (await this.loginSources()).find((c) => c.id === "gh")?.program;
+    if (gh === void 0 || this.node === null || !validAccountName(user)) return false;
+    const r = await this.node.exec(gh, ["auth", "switch", "--hostname", host, "--user", user], {
+      env: { ...silentEnv(true), GH_PROMPT_DISABLED: "1" },
+      timeoutMs: 15e3
+    });
+    return r.code === 0;
+  }
+  /**
+   * Return a helper name Git can resolve, a shell-quoted path if needed, or null if no
+   * system credential helper is available.
+   */
+  async keychainHelper() {
+    if (this.keychainHelperFound !== void 0) return this.keychainHelperFound;
+    const node = this.node;
+    const facts = await this.discover();
+    if (node === null || facts.git === null) return null;
+    const isFile = async (p) => {
+      try {
+        return (await node.fs.promises.stat(p)).isFile();
+      } catch {
+        return false;
+      }
+    };
+    const exec = await node.exec(facts.git.path, ["--exec-path"], { timeoutMs: 1e4 });
+    const execDir = exec.code === 0 ? exec.stdout.trim().replace(/\\/g, "/") : "";
+    const asPath = (p) => {
+      const f = p.replace(/\\/g, "/");
+      return /\s/.test(f) ? `"${f}"` : f;
+    };
+    const plan = helperPlan(this.os, execDir, this.env().localAppData ?? "");
+    let found = null;
+    for (const step of plan) {
+      if (await isFile(step.file)) {
+        found = step.bare ?? asPath(step.file);
+        break;
+      }
+    }
+    this.keychainHelperFound = found;
+    return found;
+  }
+  /** Opens Apple's installer for the command line developer tools (its own window; nothing is installed without the user). */
+  async installAppleTools() {
+    if (this.os !== "darwin" || this.node === null) return false;
+    const r = await this.node.exec("/usr/bin/xcode-select", ["--install"], { timeoutMs: 2e4 });
+    this.keychainHelperFound = void 0;
+    return r.code === 0 || /already installed/i.test(r.stderr);
+  }
+  /** The system's login store git writes to and reads from on this operating system. */
+  get loginStore() {
+    if (this.os === "darwin") return { helper: "osxkeychain", label: "the macOS keychain" };
+    if (this.os === "win32") return { helper: "manager", label: "Windows Credential Manager" };
+    return { helper: "libsecret", label: "the desktop keyring" };
+  }
+  /**
+   * Pass the token to Git on stdin. If the remote rejects it, remove the new entry and
+   * restore the previous account.
+   */
+  async saveLogin(host, user, token) {
+    const node = this.node;
+    const facts = await this.discover();
+    const store = { ...this.loginStore };
+    const helper = await this.keychainHelper();
+    if (helper === null) return { ok: false, error: missingStoreAdvice(this.os), store: store.label };
+    store.helper = helper;
+    if (node === null || facts.git === null || facts.repoDir === "") {
+      return { ok: false, error: "No git or repository was found on this computer.", store: store.label };
+    }
+    if (!validAccountName(user) || token === "" || /[\r\n]/.test(token) || !/^[a-z0-9.-]+$/i.test(host)) {
+      return { ok: false, error: "The account name or the token is not valid.", store: store.label };
+    }
+    const input = `protocol=https
+host=${host}
+username=${user}
+password=${token}
+
+`;
+    const credential = (verb) => node.exec(facts.git.path, ["-c", "credential.helper=", "-c", `credential.helper=${store.helper}`, "credential", verb], {
+      cwd: facts.repoDir,
+      env: silentEnv(true),
+      stdin: input,
+      timeoutMs: 3e4
+    });
+    const saved = await credential("approve");
+    if (saved.code !== 0) {
+      return { ok: false, error: `${store.label} did not take the login: ${saved.stderr.trim()}`, store: store.label };
+    }
+    const set = await this.setAccount(host, user);
+    if (!set.ok) {
+      await set.undo();
+      return { ok: false, error: "git could not write the account into this repository's settings.", store: store.label };
+    }
+    if (await this.checkLogin() !== null) return { ok: true, error: "", store: store.label };
+    await credential("reject");
+    await set.undo();
+    return { ok: false, error: `${host} did not accept this login for ${user}.`, store: store.label };
+  }
+  /** Ask the computer again for a login that works with the remote: the label of the one found, or null. */
+  async checkLogin() {
+    this.forgetLogin();
+    return (await this.login())?.label ?? null;
   }
   /**
    * When this repository sits inside another one, tell the outer one to
@@ -5389,7 +6689,7 @@ var DesktopBridge = class {
         data: {},
         error: {
           code: "GIT_MISSING",
-          message: this.os === "win32" ? "No git was found on this computer. Install Git for Windows, or set the path to git.exe in this plugin's settings." : "No git was found on this computer. Install git (on a Mac: the Xcode command line tools, or Homebrew), or set the path to it in this plugin's settings."
+          message: this.os === "win32" ? "No git was found on this computer. Install Git for Windows, or set the path to git.exe in this plugin's settings." : this.os === "linux" ? "No git was found on this computer. Install git with the system's package manager, or set the path to it in this plugin's settings." : "No git was found on this computer. Install git (on a Mac: the Xcode command line tools, or Homebrew), or set the path to it in this plugin's settings."
         }
       };
     }
@@ -5398,7 +6698,12 @@ var DesktopBridge = class {
       gitPath: facts.git.path,
       repoDir: facts.repoDir,
       vaultInRepo: facts.vaultInRepo,
-      runtimeInRepo: this.runtimeInVault === "" ? "" : facts.vaultInRepo === "" ? this.runtimeInVault : `${facts.vaultInRepo}/${this.runtimeInVault}`,
+      repoInVault: facts.repoInVault ?? "",
+      targetDir: facts.targetDir ?? "",
+      runtimeInRepo: (
+        // A repository inside the vault does not hold the plugin's folder.
+        this.runtimeInVault === "" || (facts.repoInVault ?? "") !== "" ? "" : facts.vaultInRepo === "" ? this.runtimeInVault : `${facts.vaultInRepo}/${this.runtimeInVault}`
+      ),
       vaultDir: this.vaultDir,
       runtimeDir: this.runtimeInVault === "" ? "" : node.path.resolve(this.vaultDir, this.runtimeInVault),
       rename: async (from, to) => {
@@ -5490,6 +6795,12 @@ var DesktopBridge = class {
       resolve: (base, p) => node.path.resolve(base, p),
       now: () => /* @__PURE__ */ new Date()
     };
+    if ((req.action === "init-repo" || req.action === "clone-into-vault") && facts.repoDir === "" && (facts.targetDir ?? "") !== "") {
+      try {
+        await node.fs.promises.mkdir(facts.targetDir, { recursive: true });
+      } catch {
+      }
+    }
     if (!this.runtimeExcluded && facts.repoDir !== "") {
       this.runtimeExcluded = true;
       await excludeRuntimeDir(deps);
@@ -5500,6 +6811,320 @@ var DesktopBridge = class {
     return result;
   }
 };
+
+// src/ui/accountModal.ts
+var import_obsidian5 = require("obsidian");
+var AccountModal = class extends import_obsidian5.Modal {
+  constructor(app, opts) {
+    super(app);
+    this.opts = opts;
+  }
+  onOpen() {
+    this.modalEl.addClass("ngb-modal");
+    this.titleEl.setText(`Account for ${this.opts.host}`);
+    const c = this.contentEl;
+    c.createEl("p", {
+      text: this.opts.current !== "" ? `This repository uses ${this.opts.current}.` : "This repository names no account: git takes whatever login the computer finds first."
+    });
+    if (this.opts.accounts.length === 0) {
+      c.createEl("p", {
+        text: "No account for this host was found on this computer. Type the name to sign in as below."
+      });
+    }
+    for (const a of this.opts.accounts) {
+      const where = accountSourceLabel(a.source) + (a.active === true ? ", active" : "");
+      new import_obsidian5.Setting(c).setName(a.user).setDesc(`Signed in through ${where}`).addButton((b) => {
+        b.setButtonText(a.user.toLowerCase() === this.opts.current.toLowerCase() ? "In use" : "Use").setDisabled(a.user.toLowerCase() === this.opts.current.toLowerCase()).onClick(() => {
+          this.close();
+          this.opts.onPick(a.user, a);
+        });
+        if (a.user.toLowerCase() !== this.opts.current.toLowerCase()) b.setCta();
+      });
+    }
+    let typed = "";
+    const other = new import_obsidian5.Setting(c).setName("Another account").setDesc("Its user name on the host. If the computer has no login for it, the next window gives the sign-in command.");
+    other.addText((t) => t.setPlaceholder("user name").onChange((v) => typed = v.trim()));
+    other.addButton(
+      (b) => b.setButtonText("Use").onClick(() => {
+        if (!validAccountName(typed)) {
+          other.setDesc("That is not a user name: letters, digits, '.', '_' and '-' only, and never a token.");
+          return;
+        }
+        this.close();
+        this.opts.onPick(
+          typed,
+          this.opts.accounts.find((a) => a.user.toLowerCase() === typed.toLowerCase())
+        );
+      })
+    );
+  }
+  onClose() {
+    this.contentEl.empty();
+  }
+};
+
+// src/ui/signInModal.ts
+var import_obsidian6 = require("obsidian");
+var SignInModal = class extends import_obsidian6.Modal {
+  constructor(app, opts) {
+    super(app);
+    this.opts = opts;
+    this.status = null;
+    this.busy = false;
+    this.account = opts.choices[0] ?? "";
+  }
+  onOpen() {
+    this.modalEl.addClass("ngb-modal");
+    this.titleEl.setText(`Sign in to ${this.opts.host}`);
+    const c = this.contentEl;
+    const OTHER = "\0other";
+    let typed = "";
+    const accountSetting = new import_obsidian6.Setting(c).setName("Account").setDesc("The repository uses this account from now on.");
+    const otherSetting = new import_obsidian6.Setting(c).setName("Account name").setDesc("Its user name on the host.");
+    otherSetting.addText(
+      (t) => t.setPlaceholder("user name").onChange((v) => {
+        typed = v.trim();
+        this.account = typed;
+      })
+    );
+    accountSetting.addDropdown((d) => {
+      for (const u of this.opts.choices) d.addOption(u, u);
+      d.addOption(OTHER, "Another account\u2026");
+      d.setValue(this.opts.choices.length > 0 ? this.opts.choices[0] : OTHER);
+      const show = (v) => {
+        otherSetting.settingEl.toggle(v === OTHER);
+        this.account = v === OTHER ? typed : v;
+      };
+      show(d.getValue());
+      d.onChange(show);
+    });
+    c.createEl("h4", { text: "Through the browser" });
+    const oauth = new import_obsidian6.Setting(c);
+    if (this.opts.oauthLabel !== "") {
+      oauth.setName(`Sign in with ${this.opts.oauthLabel}`).setDesc(`The ${this.opts.oauthLabel} page opens in the browser: sign in as the chosen account there and allow access.`).addButton(
+        (b) => b.setButtonText(`Sign in with ${this.opts.oauthLabel}`).setCta().onClick(() => void this.run(() => this.opts.onOAuth(this.account), "Waiting for the browser\u2026"))
+      );
+    } else {
+      oauth.setName("Not available here").setDesc(this.opts.oauthNote ?? "This host has no browser sign-in in the plugin. Use an access token below.");
+    }
+    c.createEl("h4", { text: "With an access token" });
+    let token = "";
+    const tokenSetting = new import_obsidian6.Setting(c).setName("Token").setDesc(`A ${this.opts.tokenName}.`);
+    tokenSetting.addText((t) => {
+      t.inputEl.type = "password";
+      t.inputEl.autocomplete = "off";
+      t.setPlaceholder("paste the token").onChange((v) => token = v.trim());
+    });
+    const actions = new import_obsidian6.Setting(c);
+    if (this.opts.tokenPage !== "") {
+      actions.addButton((b) => b.setButtonText("Create a token\u2026").onClick(() => this.opts.openUrl(this.opts.tokenPage)));
+    }
+    actions.addButton(
+      (b) => b.setButtonText("Save the token").onClick(() => {
+        if (token === "") return this.say("Paste the token first.");
+        void this.run(() => this.opts.onToken(this.account, token), "Checking the token\u2026");
+      })
+    );
+    c.createEl("p", {
+      cls: "setting-item-description",
+      text: `The login is kept in ${this.opts.storeLabel}, and git takes it from there.`
+    });
+    this.status = c.createEl("p");
+  }
+  say(text) {
+    this.status?.setText(text);
+  }
+  async run(action, waiting) {
+    if (this.busy) return;
+    if (!validAccountName(this.account)) return this.say("Choose the account, or type its user name.");
+    this.busy = true;
+    this.say(waiting);
+    try {
+      const error = await action();
+      if (error === "") this.close();
+      else this.say(error);
+    } finally {
+      this.busy = false;
+    }
+  }
+  onClose() {
+    this.contentEl.empty();
+  }
+};
+
+// src/desktop/oauth.ts
+var GITHUB_OAUTH_SECRET = true ? "" : "";
+var OAUTH_APPS = {
+  // OAuth callback http://127.0.0.1/callback.
+  github: { clientId: "Ov23liiTUTbO5p1Mpb1G", clientSecret: GITHUB_OAUTH_SECRET },
+  // Public PKCE client with write_repository and read_user scopes. Register
+  // http://127.0.0.1:47813/callback as a redirect URI (see loopbackPortFor).
+  gitlab: { clientId: "30802373ae91319a2c05a134c8987ef41770c28a6e37eff9cd6688c321b96e8d", clientSecret: "" }
+};
+function oauthProviderFor(host, apps = OAUTH_APPS) {
+  const h = host.toLowerCase();
+  if (h === "github.com") {
+    return {
+      id: "github",
+      host: h,
+      label: "GitHub",
+      authorizeUrl: "https://github.com/login/oauth/authorize",
+      tokenUrl: "https://github.com/login/oauth/access_token",
+      userUrl: "https://api.github.com/user",
+      scope: "repo",
+      app: apps.github
+    };
+  }
+  if (h === "gitlab.com") {
+    return {
+      id: "gitlab",
+      host: h,
+      label: "GitLab",
+      authorizeUrl: "https://gitlab.com/oauth/authorize",
+      tokenUrl: "https://gitlab.com/oauth/token",
+      userUrl: "https://gitlab.com/api/v4/user",
+      scope: "write_repository read_user",
+      app: apps.gitlab
+    };
+  }
+  return null;
+}
+function oauthReady(p) {
+  return p !== null && p.app.clientId !== "" && (p.id !== "github" || p.app.clientSecret !== "");
+}
+function loopbackPortFor(p) {
+  return p.id === "gitlab" ? 47813 : 0;
+}
+function tokenPageFor(host) {
+  const h = host.toLowerCase();
+  if (h === "github.com") return "https://github.com/settings/tokens/new?scopes=repo&description=Obsidian%20Native%20Git%20Bridge";
+  if (h === "gitlab.com")
+    return "https://gitlab.com/-/user_settings/personal_access_tokens?name=Obsidian%20Native%20Git%20Bridge&scopes=read_repository,write_repository";
+  if (h === "bitbucket.org") return "https://bitbucket.org/account/settings/app-passwords/new";
+  return "";
+}
+function tokenNameFor(host) {
+  const h = host.toLowerCase();
+  if (h === "github.com") return "personal access token (classic, repo scope)";
+  if (h === "gitlab.com") return "personal access token (read_repository and write_repository)";
+  if (h === "bitbucket.org") return "app password";
+  return "access token or password";
+}
+function base64url(bytes) {
+  let s = "";
+  for (const b of bytes) s += String.fromCharCode(b);
+  return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+function randomToken(bytes = 32) {
+  const a = new Uint8Array(bytes);
+  globalThis.crypto.getRandomValues(a);
+  return base64url(a);
+}
+async function pkcePair() {
+  const verifier = randomToken(32);
+  const digest = await globalThis.crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier));
+  return { verifier, challenge: base64url(new Uint8Array(digest)) };
+}
+function authorizeUrl(p, redirectUri, state, challenge, loginHint = "") {
+  const q = new URLSearchParams({
+    client_id: p.app.clientId,
+    redirect_uri: redirectUri,
+    response_type: "code",
+    scope: p.scope,
+    state,
+    code_challenge: challenge,
+    code_challenge_method: "S256"
+  });
+  if (loginHint !== "" && p.id === "github") q.set("login", loginHint);
+  return `${p.authorizeUrl}?${q.toString()}`;
+}
+function parseCallback(pathAndQuery, state) {
+  const q = new URL(pathAndQuery, "http://127.0.0.1").searchParams;
+  if (q.get("state") !== state) return { error: "state_mismatch" };
+  const err = q.get("error");
+  if (err !== null) return { error: err };
+  const code = q.get("code");
+  return code !== null && code !== "" ? { code } : { error: "no_code" };
+}
+async function exchangeCode(p, http, code, redirectUri, verifier) {
+  const form = new URLSearchParams({
+    client_id: p.app.clientId,
+    code,
+    redirect_uri: redirectUri,
+    code_verifier: verifier,
+    grant_type: "authorization_code"
+  });
+  if (p.app.clientSecret !== "") form.set("client_secret", p.app.clientSecret);
+  const r = await http({
+    url: p.tokenUrl,
+    method: "POST",
+    headers: { Accept: "application/json", "Content-Type": "application/x-www-form-urlencoded" },
+    body: form.toString()
+  });
+  let data = {};
+  try {
+    data = JSON.parse(r.text);
+  } catch {
+  }
+  if (typeof data.access_token === "string" && data.access_token !== "") return data.access_token;
+  throw new Error(data.error_description ?? data.error ?? `the host answered HTTP ${r.status}`);
+}
+async function fetchLogin(p, http, token) {
+  const r = await http({
+    url: p.userUrl,
+    method: "GET",
+    headers: { Authorization: `Bearer ${token}`, Accept: "application/json", "User-Agent": "Native-Git-Bridge" }
+  });
+  try {
+    const u = JSON.parse(r.text);
+    return (p.id === "github" ? u.login : u.username) ?? "";
+  } catch {
+    return "";
+  }
+}
+function callbackPage(ok) {
+  const msg = ok ? "Signed in. You can close this tab and return to Obsidian." : "The sign-in did not finish. Return to Obsidian for details.";
+  return `<!doctype html><meta charset="utf-8"><title>Native Git Bridge</title><body style="font-family:system-ui;margin:4em;text-align:center"><h2>${msg}</h2></body>`;
+}
+
+// src/desktop/loopback.ts
+async function openLoopback(state, timeoutMs = 10 * 60 * 1e3, httpModule = nodeRequire()?.("http"), port = 0) {
+  const http = httpModule;
+  if (http === void 0) return null;
+  let finish = () => void 0;
+  const result = new Promise((resolve) => finish = resolve);
+  const server = http.createServer((req, res) => {
+    const url = req.url ?? "/";
+    if (!url.startsWith("/callback")) {
+      res.writeHead(404, { "Content-Type": "text/plain" });
+      res.end("Not found");
+      return;
+    }
+    const r = parseCallback(url, state);
+    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+    res.end(callbackPage("code" in r));
+    if ("error" in r && r.error === "state_mismatch") return;
+    finish(r);
+  });
+  const bound = await new Promise((resolve) => {
+    server.on("error", () => resolve(null));
+    server.listen(port, "127.0.0.1", () => {
+      const a = server.address();
+      resolve(typeof a === "object" && a !== null ? a.port : null);
+    });
+  });
+  if (bound === null) return null;
+  const timer = setTimeout(() => finish({ error: "timeout" }), timeoutMs);
+  const close = () => {
+    clearTimeout(timer);
+    try {
+      server.close();
+    } catch {
+    }
+  };
+  void result.then(close);
+  return { redirectUri: `http://127.0.0.1:${bound}/callback`, result, close };
+}
 
 // src/git/untrackedTargets.ts
 function untrackedTargets(untracked, scope) {
@@ -5553,6 +7178,18 @@ ${stdout ?? ""}`;
     // receive-pack, a read-only mirror).
     /remote error: (access denied|service not enabled)/i.test(s) || /does not appear to be a git repository[\s\S]*receive-pack/i.test(s) || /unable to create temporary object directory|insufficient permission for adding an object/i.test(s)
   );
+}
+function pushRefusedForSize(stderr, stdout) {
+  const s = `${stderr ?? ""}
+${stdout ?? ""}`;
+  if (/GH001: Large files detected/i.test(s) || /exceeds GitHub's file size limit/i.test(s) || /this exceeds .{0,40}file size limit/i.test(s) || /pack exceeds maximum allowed size/i.test(s) || /(file|object|push|pack) .{0,60}(is )?(too large|larger than the maximum)/i.test(s) || /The requested URL returned error: 413/i.test(s) || /RPC failed; HTTP 413/i.test(s)) {
+    return "certain";
+  }
+  if (/stopped: nothing arrived from the remote/i.test(s)) return null;
+  if (/RPC failed; HTTP 5\d\d/i.test(s) || /RPC failed; curl \d+/i.test(s) || /send-pack: unexpected disconnect while reading sideband packet/i.test(s) || /the remote end hung up unexpectedly/i.test(s) && /Writing objects|send-pack|pack-objects/i.test(s)) {
+    return "likely";
+  }
+  return null;
 }
 
 // src/ops/OperationLock.ts
@@ -5624,8 +7261,8 @@ var StatusBarController = class {
 };
 
 // src/ui/DiagnosticsModal.ts
-var import_obsidian5 = require("obsidian");
-var DiagnosticsModal = class extends import_obsidian5.Modal {
+var import_obsidian7 = require("obsidian");
+var DiagnosticsModal = class extends import_obsidian7.Modal {
   constructor(app, report) {
     super(app);
     this.report = report;
@@ -5656,7 +7293,7 @@ var DiagnosticsModal = class extends import_obsidian5.Modal {
     else
       c.createEl("p", {
         cls: "ngb-settings-note",
-        text: "Runner-side diagnostics unavailable (no response from Termux \u2014 run the GitBridge shortcut or check the integration settings)."
+        text: "Runner-side diagnostics unavailable (no response from Termux: run the GitBridge shortcut or check the integration settings)."
       });
   }
   onClose() {
@@ -5665,9 +7302,9 @@ var DiagnosticsModal = class extends import_obsidian5.Modal {
 };
 
 // src/ui/FileAtCommitView.ts
-var import_obsidian6 = require("obsidian");
+var import_obsidian8 = require("obsidian");
 var NGB_FILE_AT_COMMIT_VIEW = "native-git-bridge-file-at-commit";
-var FileAtCommitView = class extends import_obsidian6.ItemView {
+var FileAtCommitView = class extends import_obsidian8.ItemView {
   constructor(leaf, actions) {
     super(leaf);
     this.actions = actions;
@@ -5916,14 +7553,16 @@ function parseFileLog(raw, currentPath) {
   }
   return out2;
 }
-function parseRepoLog(raw) {
+function parseRepoLog(raw, extended = false) {
   const out2 = [];
   for (const record of raw.split(RS)) {
     if (record.trim() === "") continue;
     const lines = record.split("\n");
     const header = lines[0] ?? "";
-    const [hash, date, author, ...subj] = header.split(FS);
+    const [hash, date, author, ...rest] = header.split(FS);
     if (!hash || !/^[0-9a-f]{7,40}$/i.test(hash)) continue;
+    const graph = extended && rest.length >= 3 ? { parents: rest[0], refs: rest[1] } : null;
+    const subj = graph ? rest.slice(2) : rest;
     const files = [];
     for (const rawLine of lines.slice(1)) {
       const line = rawLine.replace(/\r$/, "");
@@ -5945,7 +7584,8 @@ function parseRepoLog(raw) {
       date: date ?? "",
       author: author ?? "",
       subject: (subj ?? []).join(FS),
-      files
+      files,
+      ...graph ? { parents: graph.parents.split(" ").filter((p) => /^[0-9a-f]{7,40}$/i.test(p)), refs: graph.refs } : {}
     });
   }
   return out2;
@@ -5963,12 +7603,12 @@ function bytesToTextIfNotBinary(bytes) {
 }
 
 // src/ui/StatusView.ts
-var import_obsidian9 = require("obsidian");
+var import_obsidian11 = require("obsidian");
 
 // src/ui/pathTree.ts
 function compressChains(nodes) {
-  return nodes.map((n) => {
-    let node = n;
+  return nodes.map((n2) => {
+    let node = n2;
     while (node.items.length === 0 && node.children.length === 1) {
       const only = node.children[0];
       node = { ...only, name: `${node.name}/${only.name}` };
@@ -6005,10 +7645,10 @@ function buildPathTree(items, getPath) {
     }
     nodeFor(segs.slice(0, -1)).items.push(it);
   }
-  const freeze = (n) => {
-    const children = [...n.children.values()].map(freeze).sort((a, b) => a.name.localeCompare(b.name));
-    const count = n.items.length + children.reduce((s, c) => s + c.count, 0);
-    return { name: n.name, path: n.path, children, items: n.items, count };
+  const freeze = (n2) => {
+    const children = [...n2.children.values()].map(freeze).sort((a, b) => a.name.localeCompare(b.name));
+    const count = n2.items.length + children.reduce((s, c) => s + c.count, 0);
+    return { name: n2.name, path: n2.path, children, items: n2.items, count };
   };
   return {
     rootItems,
@@ -6098,15 +7738,15 @@ function revealOnTap(el, text, opts = {}) {
 
 // src/ui/countBadge.ts
 function formatCount(count) {
-  const n = Math.max(0, Math.floor(count));
-  if (n > 99999) return { text: "99k+", small: true, clamped: true };
-  if (n >= 1e4) return { text: `${Math.floor(n / 1e3)}k`, small: true, clamped: true };
-  if (n >= 1e3) {
-    const whole = Math.floor(n / 1e3);
-    const tenth = Math.floor(n % 1e3 / 100);
+  const n2 = Math.max(0, Math.floor(count));
+  if (n2 > 99999) return { text: "99k+", small: true, clamped: true };
+  if (n2 >= 1e4) return { text: `${Math.floor(n2 / 1e3)}k`, small: true, clamped: true };
+  if (n2 >= 1e3) {
+    const whole = Math.floor(n2 / 1e3);
+    const tenth = Math.floor(n2 % 1e3 / 100);
     return { text: `${whole}.${tenth}k`, small: true, clamped: true };
   }
-  return { text: String(n), small: n > 99, clamped: n > 99 };
+  return { text: String(n2), small: n2 > 99, clamped: n2 > 99 };
 }
 function renderCountBadge(parent, count, describe) {
   const fmt = formatCount(count);
@@ -6156,7 +7796,7 @@ function attachContextMenu(el, open) {
 }
 
 // src/ui/icons.ts
-var import_obsidian7 = require("obsidian");
+var import_obsidian9 = require("obsidian");
 var NGB_ICON_PUSH = "ngb-push";
 var NGB_ICON_PULL = "ngb-pull";
 var NGB_ICON_FETCH = "ngb-fetch";
@@ -6169,53 +7809,53 @@ function scaled(path, strokeWidth = 2) {
 }
 var CLOUD = "M17.5 15a4.5 4.5 0 0 0-.9-8.9A6 6 0 0 0 5.2 8.4A3.8 3.8 0 0 0 6 15";
 function registerIcons() {
-  (0, import_obsidian7.addIcon)(NGB_ICON_PULL, scaled(`<path d="${CLOUD}"/><path d="M12 11v8M8.5 15.5 12 19l3.5-3.5"/>`));
-  (0, import_obsidian7.addIcon)(NGB_ICON_PUSH, scaled(`<path d="${CLOUD}"/><path d="M12 19v-8M8.5 14.5 12 11l3.5 3.5"/>`));
-  (0, import_obsidian7.addIcon)(
+  (0, import_obsidian9.addIcon)(NGB_ICON_PULL, scaled(`<path d="${CLOUD}"/><path d="M12 11v8M8.5 15.5 12 19l3.5-3.5"/>`));
+  (0, import_obsidian9.addIcon)(NGB_ICON_PUSH, scaled(`<path d="${CLOUD}"/><path d="M12 19v-8M8.5 14.5 12 11l3.5 3.5"/>`));
+  (0, import_obsidian9.addIcon)(
     NGB_ICON_FETCH,
     scaled(
       `<path d="${CLOUD}"/><path d="M10.4 13.2a1.8 1.8 0 0 1 3.5.6c0 1.2-1.8 1.8-1.8 3"/><path d="M12.1 19.6h.01"/>`
     )
   );
-  (0, import_obsidian7.addIcon)(
+  (0, import_obsidian9.addIcon)(
     NGB_ICON_STAGE_ALL,
     scaled('<path d="M4 6h9M4 11h9M4 16h5M17 10v8M13 14h8"/>')
   );
-  (0, import_obsidian7.addIcon)(
+  (0, import_obsidian9.addIcon)(
     NGB_ICON_UNSTAGE_ALL,
     scaled('<path d="M4 6h9M4 11h9M4 16h5M13 14h8"/>')
   );
-  (0, import_obsidian7.addIcon)(
+  (0, import_obsidian9.addIcon)(
     NGB_ICON_SYNC,
     scaled('<path d="M8 3v14M4 13l4 4 4-4M16 21V7M12 11l4-4 4 4"/>')
   );
 }
 
 // src/ui/animatedIcons.ts
-var import_obsidian8 = require("obsidian");
+var import_obsidian10 = require("obsidian");
 function applySweepIcon(button, iconName, direction) {
   button.empty();
   const wrap = button.createSpan({ cls: "ngb-sweep" });
   const base = wrap.createSpan({ cls: "ngb-sweep-base" });
-  (0, import_obsidian8.setIcon)(base, iconName);
+  (0, import_obsidian10.setIcon)(base, iconName);
   const lit = wrap.createSpan({ cls: `ngb-sweep-lit ngb-sweep-${direction}` });
-  (0, import_obsidian8.setIcon)(lit, iconName);
+  (0, import_obsidian10.setIcon)(lit, iconName);
 }
 
 // src/git/inProgressOp.ts
-function plural(n, one, many) {
-  return `${n} ${n === 1 ? one : many}`;
+function plural(n2, one, many) {
+  return `${n2} ${n2 === 1 ? one : many}`;
 }
 function describeInProgressOp(s) {
   const kind = s.rebaseInProgress ? "rebase" : s.mergeInProgress ? "merge" : null;
   if (kind === null) return null;
-  const n = Math.max(0, s.conflictCount);
-  const clean2 = n === 0;
+  const n2 = Math.max(0, s.conflictCount);
+  const clean2 = n2 === 0;
   const noun2 = kind === "merge" ? "Merge" : "Rebase";
   const undoes = kind === "merge" ? "Aborting puts the branch back where it was before the pull." : "Aborting puts the branch back where it was before the rebase started.";
-  const title = clean2 ? `${noun2} in progress \u2014 everything is resolved` : `${noun2} in progress \u2014 ${plural(n, "file is", "files are")} still conflicted`;
+  const title = clean2 ? `${noun2} in progress: everything is resolved` : `${noun2} in progress: ${plural(n2, "file is", "files are")} still conflicted`;
   const detail = clean2 ? kind === "merge" ? `Nothing is left to resolve. Commit the merge to finish it. ${undoes}` : `Nothing is left to resolve. Continue to replay the remaining commits. ${undoes}` : kind === "merge" ? `Resolve the conflicted files listed below, then commit the merge. ${undoes}` : `Resolve the conflicted files listed below, then continue. ${undoes}`;
-  const shortTitle = clean2 ? kind === "merge" ? "Merge ready to commit" : "Rebase ready to continue" : `${noun2}: ${plural(n, "conflict", "conflicts")} left`;
+  const shortTitle = clean2 ? kind === "merge" ? "Merge ready to commit" : "Rebase ready to continue" : `${noun2}: ${plural(n2, "conflict", "conflicts")} left`;
   const shortDetail = clean2 ? kind === "merge" ? "Commit to finish, or abort to undo the pull." : "Continue to replay the rest, or abort." : kind === "merge" ? "Resolve them below, then commit." : "Resolve them below, then continue.";
   return {
     kind,
@@ -6259,11 +7899,8 @@ function actionSlots(scope, group, hasItems = true) {
       return [
         none,
         { icon: "plus", tooltip: `Stage the new files${where}`, action: "stage" },
-        // `trash`, not `undo-2`: there is nothing to revert to. The icon says
-        // which of the two things a control does, at every scope — revert to
-        // what is committed, or delete something git never had. The wording
-        // stays neutral about the trash because a device setting decides
-        // whether the deletion is reversible; the confirmation says which.
+        // Use trash for untracked files because there is no committed version to
+        // restore.
         { icon: "trash", tooltip: `Delete the new files${where}`, action: "discard", warn: true }
       ];
     default:
@@ -6271,12 +7908,12 @@ function actionSlots(scope, group, hasItems = true) {
   }
 }
 function groupFileCount(items, children) {
-  let n = 0;
+  let n2 = 0;
   for (const it of items) {
     const kids = it.path.endsWith("/") ? children?.[it.path] : void 0;
-    n += kids !== void 0 && kids.length > 0 ? kids.length : 1;
+    n2 += kids !== void 0 && kids.length > 0 ? kids.length : 1;
   }
-  return n;
+  return n2;
 }
 var DEFAULT_ROWS_PER_GROUP = 30;
 var GROUP_PAGES_CEILING = 10;
@@ -6290,7 +7927,7 @@ var CHANGE_LABEL = {
   U: "conflicted",
   "?": "untracked"
 };
-var StatusView = class extends import_obsidian9.ItemView {
+var StatusView = class extends import_obsidian11.ItemView {
   constructor(leaf, actions) {
     super(leaf);
     this.actions = actions;
@@ -6405,7 +8042,7 @@ var StatusView = class extends import_obsidian9.ItemView {
     const body = c.createDiv({ cls: "ngb-sv-body" });
     const footBar = c.createDiv({ cls: "ngb-sv-footbar" });
     this.bodyEl = body;
-    const mobile = import_obsidian9.Platform.isPhone;
+    const mobile = import_obsidian11.Platform.isPhone;
     const noRepo = d?.repoMissing === true;
     this.hideIdleStrip = noRepo;
     const bar = noRepo ? null : (mobile ? footBar : headEl).createDiv({ cls: "ngb-sv-toolbar" });
@@ -6417,7 +8054,7 @@ var StatusView = class extends import_obsidian9.ItemView {
       if (needsRemote && noRemote) {
         b.setAttribute("aria-label", `${tooltip}: add a remote first`);
         b.addClass("ngb-sv-icon-off");
-        (0, import_obsidian9.setIcon)(b, icon);
+        (0, import_obsidian11.setIcon)(b, icon);
         b.addEventListener("click", cb);
         return;
       }
@@ -6427,7 +8064,7 @@ var StatusView = class extends import_obsidian9.ItemView {
         applySweepIcon(b, icon, anim === "sweep-down" ? "down" : "up");
         b.addClass("ngb-sv-icon-active");
       } else {
-        (0, import_obsidian9.setIcon)(b, icon);
+        (0, import_obsidian11.setIcon)(b, icon);
         if (active) {
           b.addClass(`ngb-anim-${anim}`);
           b.addClass("ngb-sv-icon-active");
@@ -6450,7 +8087,7 @@ var StatusView = class extends import_obsidian9.ItemView {
       cls: "clickable-icon ngb-sv-icon ngb-sv-icon-warn ngb-sv-cancel-slot"
     });
     cancel.setAttribute("aria-label", "Cancel current operation");
-    (0, import_obsidian9.setIcon)(cancel, "x");
+    (0, import_obsidian11.setIcon)(cancel, "x");
     cancel.addEventListener("click", () => this.actions.cancel());
     this.cancelBtn = cancel;
     this.progressEl = stripLeft.createSpan({ cls: "ngb-sv-progress-text" });
@@ -6462,11 +8099,11 @@ var StatusView = class extends import_obsidian9.ItemView {
       const treeBtn = stripRight.createEl("button", { cls: "clickable-icon ngb-sv-icon" });
       const treeOn = d?.treeView === true;
       treeBtn.setAttribute("aria-label", treeOn ? "Tree layout (tap for list)" : "List layout (tap for tree)");
-      (0, import_obsidian9.setIcon)(treeBtn, treeOn ? "folder-tree" : "list");
+      (0, import_obsidian11.setIcon)(treeBtn, treeOn ? "folder-tree" : "list");
       treeBtn.addEventListener("click", this.actions.toggleTree);
       const histBtn = stripRight.createEl("button", { cls: "clickable-icon ngb-sv-icon" });
       histBtn.setAttribute("aria-label", "Repository history");
-      (0, import_obsidian9.setIcon)(histBtn, "history");
+      (0, import_obsidian11.setIcon)(histBtn, "history");
       histBtn.addEventListener("click", this.actions.openHistory);
     }
     const detailEl = headEl.createDiv({ cls: "ngb-sv-progress-detail ngb-sv-progress-tap" });
@@ -6502,10 +8139,12 @@ var StatusView = class extends import_obsidian9.ItemView {
       text: loaded ? stateLabel(d.state, d.bridge) : working ? stateLabel("syncing", d.bridge) : "not checked yet"
     });
     if (loaded) {
-      head.createSpan({
-        cls: "ngb-settings-note",
-        text: ` ${d.branch ?? "\u2014"} \u2191${d.ahead} \u2193${d.behind}`
+      const branch = head.createSpan({
+        cls: "ngb-settings-note ngb-sv-branch-tap",
+        text: ` ${d.branch ?? "-"} \u2191${d.ahead} \u2193${d.behind}`
       });
+      branch.setAttribute("aria-label", "Branches (switch, create, merge, delete)");
+      branch.addEventListener("click", this.actions.openBranches);
     }
     if (d) this.renderInProgressBanner(headEl, d, mobile);
     if (!d) {
@@ -6539,11 +8178,12 @@ var StatusView = class extends import_obsidian9.ItemView {
       d.untracked.map((p) => ({ path: p, code: "?" })),
       false
     );
+    this.renderSubmodules(body, d);
     if (d.conflicted.length + d.staged.length + d.unstaged.length + d.untracked.length === 0) {
       if (d.statusLoaded === false) {
         body.createEl("p", {
           cls: "ngb-settings-note",
-          text: "No status read yet \u2014 refresh to see the repository."
+          text: "No status read yet: refresh to see the repository."
         });
       } else {
         body.createEl("p", { cls: "ngb-ok", text: "Working tree clean." });
@@ -6569,6 +8209,37 @@ var StatusView = class extends import_obsidian9.ItemView {
    * The way out of an unfinished merge or rebase. Renders nothing at all when
    * neither is running, which is the normal case.
    */
+  /**
+   * List each submodule's state and keep the bulk update available from the
+   * command palette.
+   */
+  renderSubmodules(body, d) {
+    const subs = d.submodules ?? [];
+    if (subs.length === 0) return;
+    const box = body.createDiv({ cls: "ngb-sv-group ngb-sv-submodules" });
+    const head = box.createDiv({ cls: "ngb-sv-group-head" });
+    head.createSpan({ cls: "ngb-sv-group-title", text: `Submodules (${subs.length})` });
+    const list = box.createDiv({ cls: "ngb-sv-list" });
+    for (const sub of subs) {
+      const rowEl = list.createDiv({ cls: "ngb-sv-file ngb-sv-submodule" });
+      const main = rowEl.createDiv({ cls: "ngb-sv-file-main" });
+      const icon = main.createSpan({ cls: "ngb-sv-submodule-icon" });
+      (0, import_obsidian11.setIcon)(icon, "package");
+      main.createSpan({ cls: "ngb-sv-file-name", text: sub.path });
+      const state = describeSubmodule(sub);
+      main.createSpan({
+        cls: `ngb-sv-file-kind ngb-sv-submodule-state${state === "up to date" ? "" : " ngb-sv-submodule-attn"}`,
+        text: state
+      });
+      rowEl.setAttribute("aria-label", `Submodule ${sub.path}: ${state}`);
+      const open = (ev) => {
+        const r = rowEl.getBoundingClientRect();
+        this.actions.fileMenu(sub.path, "unstaged", { x: ev.clientX || r.left, y: ev.clientY || r.bottom });
+      };
+      main.addEventListener("click", open);
+      attachContextMenu(rowEl, (pos) => this.actions.fileMenu(sub.path, "unstaged", pos));
+    }
+  }
   renderInProgressBanner(parent, d, mobile) {
     const b = describeInProgressOp({
       mergeInProgress: d.mergeInProgress,
@@ -6580,7 +8251,7 @@ var StatusView = class extends import_obsidian9.ItemView {
     const head = wrap.createDiv({ cls: "ngb-sv-banner-title" });
     if (!mobile) {
       const icon = head.createSpan({ cls: "ngb-sv-banner-icon" });
-      (0, import_obsidian9.setIcon)(icon, "git-merge");
+      (0, import_obsidian11.setIcon)(icon, "git-merge");
     }
     head.createSpan({ text: mobile ? b.shortTitle : b.title });
     wrap.createDiv({ cls: "ngb-sv-banner-detail", text: mobile ? b.shortDetail : b.detail });
@@ -6596,10 +8267,10 @@ var StatusView = class extends import_obsidian9.ItemView {
     const wrap = parent.createDiv({ cls: "ngb-sv-group" });
     const header = wrap.createDiv({ cls: "ngb-sv-group-header" });
     const chevron = header.createSpan({ cls: "ngb-sv-chevron" });
-    (0, import_obsidian9.setIcon)(chevron, this.collapsed[group] ? "chevron-right" : "chevron-down");
+    (0, import_obsidian11.setIcon)(chevron, this.collapsed[group] ? "chevron-right" : "chevron-down");
     if (danger) {
       const warn = header.createSpan({ cls: "ngb-conf-row-icon" });
-      (0, import_obsidian9.setIcon)(warn, "alert-triangle");
+      (0, import_obsidian11.setIcon)(warn, "alert-triangle");
       warn.setAttribute("aria-label", "Merge conflicts");
     }
     header.createSpan({
@@ -6611,7 +8282,7 @@ var StatusView = class extends import_obsidian9.ItemView {
       gslot(s.icon, s.tooltip, s.action ? () => this.actions.groupAction(group, s.action) : void 0, s.warn);
     }
     const total = groupFileCount(items, this.data?.untrackedChildren);
-    renderCountBadge(header, total, (n) => `${n} files in ${title.toLowerCase()}`);
+    renderCountBadge(header, total, (n2) => `${n2} files in ${title.toLowerCase()}`);
     header.addEventListener("click", () => {
       this.collapsed[group] = !this.collapsed[group];
       this.render();
@@ -6643,8 +8314,8 @@ var StatusView = class extends import_obsidian9.ItemView {
   }
   /** One page: the device's row budget. */
   page() {
-    const n = this.data?.rowsPerGroup ?? DEFAULT_ROWS_PER_GROUP;
-    return n > 0 ? n : DEFAULT_ROWS_PER_GROUP;
+    const n2 = this.data?.rowsPerGroup ?? DEFAULT_ROWS_PER_GROUP;
+    return n2 > 0 ? n2 : DEFAULT_ROWS_PER_GROUP;
   }
   /**
    * How many rows this group may draw in total.
@@ -6737,13 +8408,13 @@ var StatusView = class extends import_obsidian9.ItemView {
         cls: `clickable-icon ngb-sv-icon${warn ? " ngb-sv-icon-warn" : ""}${icon === null ? " ngb-slot-inactive" : ""}`
       });
       if (icon === null) {
-        (0, import_obsidian9.setIcon)(b, "circle");
+        (0, import_obsidian11.setIcon)(b, "circle");
         b.setAttribute("aria-hidden", "true");
         b.tabIndex = -1;
         return;
       }
       b.setAttribute("aria-label", tooltip ?? "");
-      (0, import_obsidian9.setIcon)(b, icon);
+      (0, import_obsidian11.setIcon)(b, icon);
       b.addEventListener("click", (e) => {
         e.stopPropagation();
         cb?.();
@@ -6778,7 +8449,7 @@ var StatusView = class extends import_obsidian9.ItemView {
     const collapsed = this.collapsedDirs.has(key);
     const main = rowEl.createDiv({ cls: "ngb-sv-file-main" });
     const chev = main.createSpan({ cls: "ngb-sv-chevron ngb-sv-row-chevron" });
-    (0, import_obsidian9.setIcon)(chev, collapsed ? "chevron-right" : "chevron-down");
+    (0, import_obsidian11.setIcon)(chev, collapsed ? "chevron-right" : "chevron-down");
     main.createSpan({ cls: "ngb-sv-file-name ngb-sv-folder-name", text: `${node.name}/` });
     main.addEventListener("click", () => {
       if (collapsed) this.collapsedDirs.delete(key);
@@ -6800,7 +8471,7 @@ var StatusView = class extends import_obsidian9.ItemView {
         s.warn
       );
     }
-    renderCountBadge(rowEl, node.count, (n) => `${n} files in ${node.path}/`);
+    renderCountBadge(rowEl, node.count, (n2) => `${n2} files in ${node.path}/`);
     if (collapsed) return;
     this.renderFolderItems(list, group, key, node.items, depth);
     for (const ch of node.children) {
@@ -6817,7 +8488,7 @@ var StatusView = class extends import_obsidian9.ItemView {
       const children = group === "untracked" && depth === 0 ? this.data?.untrackedChildren?.[it.path] : void 0;
       if (children && children.length > 0) {
         const chev = rowEl.createSpan({ cls: "ngb-sv-chevron ngb-sv-row-chevron" });
-        (0, import_obsidian9.setIcon)(chev, this.collapsedDirs.has(it.path) ? "chevron-right" : "chevron-down");
+        (0, import_obsidian11.setIcon)(chev, this.collapsedDirs.has(it.path) ? "chevron-right" : "chevron-down");
         chev.setAttribute("aria-label", this.collapsedDirs.has(it.path) ? "Expand folder" : "Collapse folder");
         chev.addEventListener("click", (e) => {
           e.stopPropagation();
@@ -6830,11 +8501,17 @@ var StatusView = class extends import_obsidian9.ItemView {
       const kind = CHANGE_LABEL[it.code] ?? it.code;
       if (group === "conflicted") {
         const warn = main.createSpan({ cls: "ngb-conf-row-icon" });
-        (0, import_obsidian9.setIcon)(warn, "alert-triangle");
+        (0, import_obsidian11.setIcon)(warn, "alert-triangle");
         warn.setAttribute("aria-label", "Merge conflict");
       }
+      const sub = submoduleAt(this.data?.submodules, it.path);
+      if (sub) {
+        const mark = main.createSpan({ cls: "ngb-sv-submodule-icon" });
+        (0, import_obsidian11.setIcon)(mark, "package");
+        mark.setAttribute("aria-label", `Submodule: ${describeSubmodule(sub)}`);
+      }
       const name = main.createSpan({ cls: "ngb-sv-file-name", text: displayName(it.path) });
-      name.setAttribute("aria-label", `${it.path} - ${kind}`);
+      name.setAttribute("aria-label", sub ? `${it.path} - submodule, ${describeSubmodule(sub)}` : `${it.path} - ${kind}`);
       if (it.origPath !== void 0 && it.origPath !== it.path) {
         const from = main.createSpan({ cls: "ngb-sv-file-from", text: `\u2190 ${displayName(it.origPath)}` });
         from.setAttribute("aria-label", `moved from ${it.origPath}`);
@@ -6846,13 +8523,18 @@ var StatusView = class extends import_obsidian9.ItemView {
           const r = rowEl.getBoundingClientRect();
           this.actions.openConflict(it.path, { x: ev.clientX || r.left, y: ev.clientY || r.bottom });
         });
+      } else if (sub) {
+        main.addEventListener("click", (ev) => {
+          const r = rowEl.getBoundingClientRect();
+          this.actions.fileMenu(it.path, group, { x: ev.clientX || r.left, y: ev.clientY || r.bottom });
+        });
       } else if (group === "untracked" || isDir) {
         main.addEventListener("click", () => this.actions.openFile(it.path));
       } else {
         main.addEventListener("click", () => this.actions.openDiff(it.path, group));
       }
       attachContextMenu(rowEl, (pos) => this.actions.fileMenu(it.path, group, pos));
-      if (import_obsidian9.Platform.isMobile && this.actions.showChangeWords()) {
+      if (import_obsidian11.Platform.isMobile && this.actions.showChangeWords()) {
         main.createSpan({ cls: "ngb-sv-file-kind", text: kind });
       }
       const acts = rowEl.createDiv({ cls: "ngb-sv-file-actions" });
@@ -6861,7 +8543,7 @@ var StatusView = class extends import_obsidian9.ItemView {
           cls: `clickable-icon ngb-sv-icon${warn ? " ngb-sv-icon-warn" : ""}${spinning ? " ngb-anim-pulse ngb-sv-icon-active" : ""}`
         });
         b.setAttribute("aria-label", tooltip);
-        (0, import_obsidian9.setIcon)(b, icon);
+        (0, import_obsidian11.setIcon)(b, icon);
         b.addEventListener("click", (e) => {
           e.stopPropagation();
           cb();
@@ -7000,17 +8682,17 @@ function buildMenuEntries(scope, f) {
   const out2 = [];
   const single2 = scope.kind === "file";
   const bulk = !single2;
-  const n = suffix(scope);
+  const n2 = suffix(scope);
   const where = noun(scope);
   const empty = scope.kind !== "file" && scope.count === 0;
   if (!empty) {
     if (scope.group === "staged") {
-      out2.push({ action: "unstage", title: `Git: Unstage${where}${n}`, icon: "minus-circle" });
+      out2.push({ action: "unstage", title: `Git: Unstage${where}${n2}`, icon: "minus-circle" });
     } else if (scope.group === "unstaged" || scope.group === "untracked") {
-      out2.push({ action: "stage", title: `Git: Stage${where}${n}`, icon: "plus-circle" });
+      out2.push({ action: "stage", title: `Git: Stage${where}${n2}`, icon: "plus-circle" });
       out2.push({
         action: "discard",
-        title: scope.group === "untracked" ? `Git: Delete new file${single2 ? "" : "s"}${where}${n}` : `Git: Discard changes${where}${n}`,
+        title: scope.group === "untracked" ? `Git: Delete new file${single2 ? "" : "s"}${where}${n2}` : `Git: Discard changes${where}${n2}`,
         // `trash` for content git never had, `undo-2` for a revert to the
         // committed version. The same pairing the panel's buttons use.
         icon: scope.group === "untracked" ? "trash" : "undo-2",
@@ -7019,8 +8701,8 @@ function buildMenuEntries(scope, f) {
     }
   }
   if (scope.group === "conflicted" && !empty) {
-    out2.push({ action: "resolve-local", title: `Git: Keep local version${where}${n}`, icon: "check", danger: true });
-    out2.push({ action: "resolve-remote", title: `Git: Keep remote version${where}${n}`, icon: "check-check", danger: true });
+    out2.push({ action: "resolve-local", title: `Git: Keep local version${where}${n2}`, icon: "check", danger: true });
+    out2.push({ action: "resolve-remote", title: `Git: Keep remote version${where}${n2}`, icon: "check-check", danger: true });
     if (scope.kind === "group") {
       out2.push({ action: "abort-merge", title: "Git: Abort merge", icon: "x-circle", danger: true });
     }
@@ -7044,7 +8726,7 @@ function buildMenuEntries(scope, f) {
     if (single2 && f.ignored) {
       out2.push({ action: "gitignore-remove", title: "Git: Remove from .gitignore", icon: "eye" });
     } else {
-      out2.push({ action: "gitignore-add", title: `Git: Add to .gitignore${where}${n}`, icon: "eye-off" });
+      out2.push({ action: "gitignore-add", title: `Git: Add to .gitignore${where}${n2}`, icon: "eye-off" });
     }
   }
   if (f.menuSparse && !empty) {
@@ -7053,7 +8735,7 @@ function buildMenuEntries(scope, f) {
     } else {
       out2.push({
         action: "sparse-add",
-        title: `Git: Hide on this device (sparse)${where}${n}`,
+        title: `Git: Hide on this device (sparse)${where}${n2}`,
         icon: "eye-off",
         danger: bulk
       });
@@ -7063,7 +8745,7 @@ function buildMenuEntries(scope, f) {
     if (single2 && f.excluded) {
       out2.push({ action: "exclude-remove", title: "Git: Remove from .git exclude", icon: "eye" });
     } else {
-      out2.push({ action: "exclude-add", title: `Git: Add to .git exclude${where}${n}`, icon: "eye-off" });
+      out2.push({ action: "exclude-add", title: `Git: Add to .git exclude${where}${n2}`, icon: "eye-off" });
     }
   }
   if (f.untrack && single2 && (scope.group === "staged" || scope.group === "unstaged")) {
@@ -7092,6 +8774,10 @@ function needsGitIdentity(stderr, stdout) {
   const s = `${stderr ?? ""}
 ${stdout ?? ""}`;
   return /user\.(name|email)[^\n]*not configured/i.test(s) || /Please tell me who you are/i.test(s) || /unable to auto-detect email address/i.test(s);
+}
+function looksLikeUnrelatedHistories(stderr, stdout) {
+  return /refusing to merge unrelated histories/i.test(`${stderr ?? ""}
+${stdout ?? ""}`);
 }
 function looksLikeDubiousOwnership(stderr, stdout) {
   const s = `${stderr ?? ""}
@@ -7402,7 +9088,7 @@ function maintenanceReportLines(s, rescueBranches, shallow = false) {
   ];
   if (shallow) {
     lines.push(
-      "This repository keeps a SHALLOW history. On one device, a cleanup of a shallow repository was followed by objects going missing from its history \u2014 the cause is not established, and everything was recoverable from the remote because it had all been pushed. Push anything unpushed before running this here."
+      "This repository keeps a SHALLOW history. On one device, a cleanup of a shallow repository was followed by objects going missing from its history: the cause is not established, and everything was recoverable from the remote because it had all been pushed. Push anything unpushed before running this here."
     );
   }
   if (rescueBranches.length > 0) {
@@ -7425,10 +9111,141 @@ function maintenanceVerdict(before, after) {
 }
 
 // src/ui/HistoryView.ts
-var import_obsidian10 = require("obsidian");
+var import_obsidian12 = require("obsidian");
+
+// src/ui/laneGraph.ts
+function assignLanes(commits) {
+  const lanes = [];
+  const rows = [];
+  let laneCount = 0;
+  const firstFree = () => {
+    const free = lanes.indexOf(null);
+    if (free !== -1) return free;
+    lanes.push(null);
+    return lanes.length - 1;
+  };
+  for (const commit of commits) {
+    const incoming = [];
+    lanes.forEach((expected, i) => {
+      if (expected === commit.hash) incoming.push(i);
+    });
+    const lane = incoming.length > 0 ? incoming[0] : firstFree();
+    for (const i of incoming) lanes[i] = null;
+    const through = [];
+    lanes.forEach((expected, i) => {
+      if (expected !== null && i !== lane) through.push(i);
+    });
+    const outgoing = [];
+    const parents = [...new Set(commit.parents)].filter((p) => p !== "" && p !== commit.hash);
+    parents.forEach((parent, n2) => {
+      let target;
+      if (n2 === 0) {
+        target = lane;
+        lanes[lane] = parent;
+      } else {
+        const waiting = lanes.indexOf(parent);
+        target = waiting !== -1 ? waiting : firstFree();
+        lanes[target] = parent;
+      }
+      if (!outgoing.includes(target)) outgoing.push(target);
+    });
+    rows.push({ lane, through, incoming, outgoing });
+    laneCount = Math.max(laneCount, lane + 1, ...through.map((i) => i + 1), ...outgoing.map((i) => i + 1));
+    while (lanes.length > 0 && lanes[lanes.length - 1] === null) lanes.pop();
+  }
+  return { rows, laneCount };
+}
+var LANE_PITCH = 9;
+var LANE_DOT_RADIUS = 2.75;
+var LANE_PAD = 4;
+var BEND = 12;
+function laneX(lane) {
+  return LANE_PAD + lane * LANE_PITCH + LANE_PITCH / 2;
+}
+function laneColumnWidth(laneCount) {
+  return laneCount === 0 ? 0 : LANE_PAD * 2 + laneCount * LANE_PITCH;
+}
+var n = (v) => String(Math.round(v * 100) / 100);
+function rowStrokes(row, box) {
+  const out2 = [];
+  const x = laneX(row.lane);
+  for (const lane of row.through) {
+    out2.push({ lane, kind: "through", d: `M${n(laneX(lane))} ${n(box.top)}V${n(box.bottom)}` });
+  }
+  for (const lane of row.incoming) {
+    if (lane === row.lane) {
+      out2.push({ lane, kind: "in", d: `M${n(x)} ${n(box.top)}V${n(box.dot)}` });
+      continue;
+    }
+    const from = laneX(lane);
+    const start = Math.max(box.top, box.dot - BEND);
+    out2.push({
+      lane,
+      kind: "in",
+      d: `M${n(from)} ${n(box.top)}V${n(start)}Q${n(from)} ${n(box.dot)} ${n(x)} ${n(box.dot)}`
+    });
+  }
+  for (const lane of row.outgoing) {
+    if (lane === row.lane) {
+      out2.push({ lane, kind: "out", d: `M${n(x)} ${n(box.dot)}V${n(box.bottom)}` });
+      continue;
+    }
+    const to = laneX(lane);
+    const end = Math.min(box.bottom, box.dot + BEND);
+    out2.push({
+      lane,
+      kind: "out",
+      d: `M${n(x)} ${n(box.dot)}Q${n(to)} ${n(box.dot)} ${n(to)} ${n(end)}V${n(box.bottom)}`
+    });
+  }
+  return out2;
+}
+var LANE_COLORS = 6;
+function parseRefLabels(decoration, remotes = ["origin"]) {
+  const out2 = [];
+  for (const raw of decoration.split(", ")) {
+    const part = raw.trim();
+    if (part === "") continue;
+    if (part === "HEAD") {
+      out2.push({ name: "HEAD", kind: "head" });
+    } else if (part.startsWith("HEAD -> ")) {
+      out2.push({ name: part.slice(8), kind: "head" });
+    } else if (part.startsWith("tag: ")) {
+      out2.push({ name: part.slice(5), kind: "tag" });
+    } else if (remotes.some((r) => part.startsWith(`${r}/`))) {
+      if (!part.endsWith("/HEAD")) out2.push({ name: part, kind: "remote" });
+    } else {
+      out2.push({ name: part, kind: "branch" });
+    }
+  }
+  return out2;
+}
+var PENDING_MERGE = "merge-in-progress";
+function pendingLanes(commits, rows, head, mergeHead) {
+  const out2 = [];
+  const open = /* @__PURE__ */ new Map();
+  commits.forEach((commit, i) => {
+    const row = rows[i];
+    if (commit.hash === PENDING_MERGE) {
+      out2.push(/* @__PURE__ */ new Map());
+      commit.parents.forEach((parent, n2) => {
+        const lane = row.outgoing[n2];
+        if (lane === void 0) return;
+        if (parent === head) open.set(lane, { side: "mine", until: head });
+        else if (parent === mergeHead) open.set(lane, { side: "theirs", until: mergeHead });
+      });
+      return;
+    }
+    out2.push(new Map([...open].map(([lane, v]) => [lane, v.side])));
+    for (const [lane, v] of [...open]) if (v.until === commit.hash) open.delete(lane);
+  });
+  return out2;
+}
+
+// src/ui/HistoryView.ts
 var NGB_HISTORY_VIEW = "native-git-bridge-history";
 var NGB_HISTORY_ICON = "history";
-var HistoryView = class extends import_obsidian10.ItemView {
+var HistoryView = class extends import_obsidian12.ItemView {
   constructor(leaf, actions) {
     super(leaf);
     this.actions = actions;
@@ -7451,13 +9268,7 @@ var HistoryView = class extends import_obsidian10.ItemView {
     /** State line in the strip, mirroring the status panel's. */
     this.progressEl = null;
     this.progressDetailEl = null;
-    /**
-     * The refresh button, kept so its animation can follow `loading`.
-     *
-     * It used to be decided once, inside `renderShell`, from a flag that
-     * `loadMore` sets afterwards — so the button never span at all, no matter how
-     * long the runner took.
-     */
+    /** Keep a reference to Refresh so the animation follows the entire request. */
     this.refreshBtn = null;
     /**
      * Interval behind the in-list wait indicator. One per load, cleared when the
@@ -7481,6 +9292,19 @@ var HistoryView = class extends import_obsidian10.ItemView {
     this.refreshQueued = false;
     /** The in-list wait indicator while one is showing; see `startWaiting`. */
     this.waitingEl = null;
+    /**
+     * Scroll the graph and commit rows together to keep their vertical positions
+     * aligned.
+     */
+    this.graphEl = null;
+    /** One element per loaded commit, in order; the graph measures them. */
+    this.commitEls = [];
+    this.graphObserver = null;
+    this.graphFrame = null;
+    /** The merge row on screen, when there is one; the drawing starts from it. */
+    this.mergeShown = null;
+    /** Said once per list: this runner cannot answer what the switches ask. */
+    this.olderRunnerNoted = false;
   }
   getViewType() {
     return NGB_HISTORY_VIEW;
@@ -7514,9 +9338,12 @@ var HistoryView = class extends import_obsidian10.ItemView {
   /** Redraw from the already-loaded commits (layout toggles; no round trip). */
   rerender() {
     this.renderShell();
+    this.noteOlderRunner(this.entries);
+    this.renderMergeRow();
     for (const e of this.entries) this.renderCommit(e);
     if (this.moreBtn && this.entries.length > 0 && !this.exhausted) this.moreBtn.show();
     this.restoreScroll();
+    this.scheduleGraph();
   }
   renderShell() {
     const c = this.contentEl;
@@ -7527,13 +9354,39 @@ var HistoryView = class extends import_obsidian10.ItemView {
     const body = c.createDiv({ cls: "ngb-sv-body" });
     const footBar = c.createDiv({ cls: "ngb-sv-footbar" });
     this.bodyEl = body;
-    const mobile = import_obsidian10.Platform.isPhone;
+    const mobile = import_obsidian12.Platform.isPhone;
     const bar = (mobile ? footBar : headEl).createDiv({ cls: "ngb-sv-toolbar" });
     const refreshBtn = bar.createEl("button", { cls: "clickable-icon ngb-sv-icon" });
     refreshBtn.setAttribute("aria-label", "Refresh history");
-    (0, import_obsidian10.setIcon)(refreshBtn, "refresh-cw");
+    (0, import_obsidian12.setIcon)(refreshBtn, "refresh-cw");
     refreshBtn.addEventListener("click", () => void this.refresh());
     this.refreshBtn = refreshBtn;
+    const g = this.actions.graph;
+    const switches = [];
+    const switchBtn = (icon, on, label2, toggle) => {
+      switches.push([icon, on, label2, toggle]);
+    };
+    const drawSwitch = (row, icon, on, label2, toggle) => {
+      const btn = row.createEl("button", { cls: "clickable-icon ngb-sv-icon ngb-hist-switch" });
+      btn.setAttribute("aria-label", label2);
+      btn.setAttribute("aria-pressed", on ? "true" : "false");
+      btn.toggleClass("ngb-sv-icon-active", on);
+      (0, import_obsidian12.setIcon)(btn, icon);
+      btn.addEventListener("click", toggle);
+    };
+    switchBtn("git-fork", g.on(), g.on() ? "Branch graph: on" : "Branch graph: off", () => g.toggle());
+    switchBtn(
+      "layers",
+      g.allBranches(),
+      g.allBranches() ? "All branches (tap for the current branch only)" : "Current branch only (tap for all branches)",
+      () => g.toggleAllBranches()
+    );
+    switchBtn(
+      "cloud",
+      g.remotes(),
+      g.remotes() ? "Local and remote branches (tap for local only)" : "Local branches only (tap to add the remote's)",
+      () => g.toggleRemotes()
+    );
     const strip2 = headEl.createDiv({ cls: "ngb-sv-strip" });
     const stripLeft = strip2.createDiv({ cls: "ngb-sv-strip-left" });
     this.progressEl = stripLeft.createSpan({ cls: "ngb-sv-progress-text" });
@@ -7544,17 +9397,37 @@ var HistoryView = class extends import_obsidian10.ItemView {
     const treeBtn = stripRight.createEl("button", { cls: "clickable-icon ngb-sv-icon" });
     const treeOn = this.actions.treeView();
     treeBtn.setAttribute("aria-label", treeOn ? "Tree layout (tap for list)" : "List layout (tap for tree)");
-    (0, import_obsidian10.setIcon)(treeBtn, treeOn ? "folder-tree" : "list");
+    (0, import_obsidian12.setIcon)(treeBtn, treeOn ? "folder-tree" : "list");
     treeBtn.addEventListener("click", () => this.actions.toggleTree());
     const statusBtn = stripRight.createEl("button", { cls: "clickable-icon ngb-sv-icon" });
     statusBtn.setAttribute("aria-label", "Git panel");
-    (0, import_obsidian10.setIcon)(statusBtn, "git-branch");
+    (0, import_obsidian12.setIcon)(statusBtn, "git-branch");
     statusBtn.addEventListener("click", () => this.actions.openStatusPanel());
     this.progressDetailEl = headEl.createDiv({ cls: "ngb-sv-progress-detail ngb-sv-progress-tap" });
     this.progressDetailEl.setAttribute("aria-label", "Show what Termux is doing");
     this.progressDetailEl.addEventListener("click", () => this.actions.openOutput());
+    const switchRow = headEl.createDiv({ cls: "ngb-hist-switches" });
+    for (const s of switches) drawSwitch(switchRow, ...s);
+    const branchesBtn = switchRow.createEl("button", { cls: "clickable-icon ngb-sv-icon ngb-hist-branches" });
+    branchesBtn.setAttribute("aria-label", "Branches (switch, create, merge, delete)");
+    (0, import_obsidian12.setIcon)(branchesBtn, "git-compare");
+    branchesBtn.addEventListener("click", () => g.openBranches());
     this.applyLoadingState();
-    this.listEl = body.createDiv({ cls: "ngb-hist-list" });
+    this.stopGraph();
+    this.commitEls = [];
+    this.mergeShown = null;
+    this.olderRunnerNoted = false;
+    if (g.on()) {
+      const rows = body.createDiv({ cls: "ngb-hist-rows" });
+      this.graphEl = rows.createDiv({ cls: "ngb-hist-graph" });
+      this.listEl = rows.createDiv({ cls: "ngb-hist-list" });
+      if (typeof ResizeObserver !== "undefined") {
+        this.graphObserver = new ResizeObserver(() => this.scheduleGraph());
+        this.graphObserver.observe(this.listEl);
+      }
+    } else {
+      this.listEl = body.createDiv({ cls: "ngb-hist-list" });
+    }
     const btns = body.createDiv({ cls: "ngb-buttons" });
     this.moreBtn = btns.createEl("button", { text: "Load more" });
     this.moreBtn.addEventListener("click", () => void this.loadMore());
@@ -7645,7 +9518,121 @@ var HistoryView = class extends import_obsidian10.ItemView {
     }
     this.entries.push(...page);
     this.skip += page.length;
+    this.noteOlderRunner(page);
+    if (this.entries.length === page.length) this.renderMergeRow();
     for (const e of page) this.renderCommit(e);
+    this.scheduleGraph();
+  }
+  /**
+   * The merge that is not a commit yet, as a row above the newest commit: the
+   * graph draws its two lines dashed, down to the two commits it will join.
+   * Only with the graph on; without it the Git panel already says the same.
+   */
+  renderMergeRow() {
+    this.mergeShown = null;
+    const merge = this.actions.graph.merge();
+    if (!this.listEl || !this.graphEl || merge === null) return;
+    if (this.entries.length === 0 || this.entries[0].parents === void 0) return;
+    this.mergeShown = { head: merge.head, mergeHead: merge.mergeHead };
+    const wrap = this.listEl.createDiv({ cls: "ngb-hist-commit ngb-hist-merge" });
+    this.commitEls.push(wrap);
+    const header = wrap.createDiv({ cls: "ngb-sv-group-header ngb-hist-header" });
+    const titles = header.createDiv({ cls: "ngb-hist-titles" });
+    titles.createDiv({ cls: "ngb-hist-subject", text: "Merge in progress" });
+    titles.createDiv({
+      cls: "ngb-hist-meta",
+      text: merge.conflicts === null ? "Tap to see what is left to resolve." : merge.conflicts === 0 ? "No conflicts left. Commit to finish it." : `${merge.conflicts} ${merge.conflicts === 1 ? "conflict" : "conflicts"}. Tap to resolve.`
+    });
+    header.setAttribute("aria-label", "Open the Git panel to finish the merge");
+    header.addEventListener("click", () => this.actions.openStatusPanel());
+  }
+  /**
+   * A runner from before the graph ignores the request for more and answers
+   * with the plain log. The list is still right for the current branch, so it
+   * is shown, with one line that says why the switches did nothing.
+   */
+  noteOlderRunner(page) {
+    const g = this.actions.graph;
+    if (this.olderRunnerNoted || !this.listEl) return;
+    if (!(g.on() || g.allBranches() || g.remotes())) return;
+    if (page.length === 0 || page[0].parents !== void 0) return;
+    this.olderRunnerNoted = true;
+    this.listEl.createEl("p", {
+      cls: "ngb-settings-note ngb-hist-older-runner",
+      text: "The Termux scripts on this device are older than the branch graph, so the list shows the current branch without it. Update them from the plugin's settings."
+    });
+  }
+  stopGraph() {
+    this.graphObserver?.disconnect();
+    this.graphObserver = null;
+    if (this.graphFrame !== null) window.cancelAnimationFrame(this.graphFrame);
+    this.graphFrame = null;
+    this.graphEl = null;
+  }
+  /** Draws on the next frame, once the rows have their final places. */
+  scheduleGraph() {
+    if (!this.graphEl || this.graphFrame !== null) return;
+    this.graphFrame = window.requestAnimationFrame(() => {
+      this.graphFrame = null;
+      this.drawGraph();
+    });
+  }
+  drawGraph() {
+    const graph = this.graphEl;
+    const list = this.listEl;
+    if (!graph || !list) return;
+    graph.empty();
+    const merge = this.mergeShown;
+    const commits = [
+      ...merge ? [{ hash: PENDING_MERGE, parents: [merge.head, merge.mergeHead] }] : [],
+      ...this.entries.map((e) => ({ hash: e.hash, parents: e.parents ?? [] }))
+    ];
+    const pending = merge ? pendingLanes(commits, assignLanes(commits).rows, merge.head, merge.mergeHead) : [];
+    const drawable = this.entries.length > 0 && this.entries[0].parents !== void 0;
+    const layout = drawable ? assignLanes(commits) : { rows: [], laneCount: 0 };
+    const width = laneColumnWidth(layout.laneCount);
+    graph.style.width = `${width}px`;
+    if (width === 0) return;
+    const height = list.offsetHeight;
+    const doc = graph.ownerDocument;
+    const el = (parent, tag, attrs) => {
+      const node = doc.createElementNS("http://www.w3.org/2000/svg", tag);
+      for (const [name, value] of Object.entries(attrs)) node.setAttribute(name, String(value));
+      parent.appendChild(node);
+      return node;
+    };
+    const svg = el(graph, "svg", {
+      class: "ngb-hist-graph-svg",
+      width,
+      height,
+      viewBox: `0 0 ${width} ${height}`
+    });
+    layout.rows.forEach((row, i) => {
+      const wrap = this.commitEls[i];
+      const header = wrap?.firstElementChild;
+      if (!wrap || !(header instanceof HTMLElement)) return;
+      const next = this.commitEls[i + 1];
+      const box = {
+        top: wrap.offsetTop,
+        dot: header.offsetTop + header.offsetHeight / 2,
+        bottom: next ? next.offsetTop : height
+      };
+      const mergeRow = merge !== null && i === 0;
+      for (const stroke of rowStrokes(row, box)) {
+        const side = mergeRow ? stroke.lane === row.outgoing[0] ? "mine" : "theirs" : stroke.kind === "out" ? void 0 : pending[i]?.get(stroke.lane);
+        const extra = side === void 0 ? "" : side === "mine" ? " ngb-lane-pending" : " ngb-lane-pending ngb-lane-theirs";
+        el(svg, "path", { class: `ngb-lane ngb-lane-${stroke.lane % LANE_COLORS}${extra}`, d: stroke.d });
+      }
+      el(svg, "circle", {
+        class: mergeRow ? "ngb-lane-dot ngb-lane-merge-dot" : `ngb-lane-dot ngb-lane-${row.lane % LANE_COLORS}`,
+        cx: laneX(row.lane),
+        cy: box.dot,
+        r: mergeRow ? LANE_DOT_RADIUS + 0.75 : LANE_DOT_RADIUS
+      });
+    });
+  }
+  async onClose() {
+    this.stopGraph();
   }
   /**
    * The in-list wait indicator. One per panel, reused rather than duplicated:
@@ -7673,7 +9660,7 @@ var HistoryView = class extends import_obsidian10.ItemView {
   renderWaiting(el, what) {
     el.empty();
     const spin = el.createSpan({ cls: "ngb-anim-spin ngb-sv-icon-active" });
-    (0, import_obsidian10.setIcon)(spin, "refresh-cw");
+    (0, import_obsidian12.setIcon)(spin, "refresh-cw");
     const text = el.createSpan({ cls: "ngb-settings-note" });
     const tick = () => {
       const p = this.actions.progressText();
@@ -7698,17 +9685,25 @@ var HistoryView = class extends import_obsidian10.ItemView {
   renderCommit(e) {
     if (!this.listEl) return;
     const wrap = this.listEl.createDiv({ cls: "ngb-hist-commit" });
+    this.commitEls.push(wrap);
     const header = wrap.createDiv({ cls: "ngb-sv-group-header ngb-hist-header" });
     const chevron = header.createSpan({ cls: "ngb-sv-chevron" });
     const open = this.expanded.has(e.hash);
-    (0, import_obsidian10.setIcon)(chevron, open ? "chevron-down" : "chevron-right");
+    (0, import_obsidian12.setIcon)(chevron, open ? "chevron-down" : "chevron-right");
     const titles = header.createDiv({ cls: "ngb-hist-titles" });
     titles.createDiv({ cls: "ngb-hist-subject", text: e.subject || "(no subject)" });
+    const labels = e.refs !== void 0 ? parseRefLabels(e.refs) : [];
+    if (labels.length > 0) {
+      const refs = titles.createDiv({ cls: "ngb-hist-refs" });
+      for (const label2 of labels) {
+        refs.createSpan({ cls: `ngb-hist-ref ngb-hist-ref-${label2.kind}`, text: label2.name });
+      }
+    }
     titles.createDiv({
       cls: "ngb-settings-note ngb-hist-meta",
       text: `${e.hash.slice(0, 8)} \xB7 ${e.date.slice(0, 16).replace("T", " ")} \xB7 ${e.author}`
     });
-    renderCountBadge(header, e.files.length, (n) => `${n} files changed in ${e.hash.slice(0, 8)}`);
+    renderCountBadge(header, e.files.length, (n2) => `${n2} files changed in ${e.hash.slice(0, 8)}`);
     const body = wrap.createDiv({ cls: "ngb-sv-list" });
     const renderBody = () => {
       body.empty();
@@ -7724,7 +9719,7 @@ var HistoryView = class extends import_obsidian10.ItemView {
       if (this.actions.treeView()) {
         const tree = buildPathTree(e.files, (f) => f.path);
         for (const f of tree.rootItems) draw(f, 0);
-        for (const n of tree.folders) drawn = this.renderFolderNode(body, n, e, 0, renderBody, drawn, budget);
+        for (const n2 of tree.folders) drawn = this.renderFolderNode(body, n2, e, 0, renderBody, drawn, budget);
       } else {
         for (const f of e.files) draw(f, 0);
       }
@@ -7733,7 +9728,7 @@ var HistoryView = class extends import_obsidian10.ItemView {
     header.addEventListener("click", () => {
       if (this.expanded.has(e.hash)) this.expanded.delete(e.hash);
       else this.expanded.add(e.hash);
-      (0, import_obsidian10.setIcon)(chevron, this.expanded.has(e.hash) ? "chevron-down" : "chevron-right");
+      (0, import_obsidian12.setIcon)(chevron, this.expanded.has(e.hash) ? "chevron-down" : "chevron-right");
       renderBody();
     });
     renderBody();
@@ -7756,7 +9751,7 @@ var HistoryView = class extends import_obsidian10.ItemView {
     const main = row.createDiv({ cls: "ngb-sv-file-main" });
     main.createSpan({
       cls: "ngb-settings-note",
-      text: `${shown} of ${e.files.length} shown \u2014 tap for more`
+      text: `${shown} of ${e.files.length} shown: tap for more`
     });
     row.addEventListener("click", () => {
       const page = Math.max(1, Math.floor(this.actions.rowsPerGroup()));
@@ -7770,7 +9765,7 @@ var HistoryView = class extends import_obsidian10.ItemView {
     const collapsed = this.collapsedDirs.has(key);
     const main = row.createDiv({ cls: "ngb-sv-file-main" });
     const chev = main.createSpan({ cls: "ngb-sv-chevron ngb-sv-row-chevron" });
-    (0, import_obsidian10.setIcon)(chev, collapsed ? "chevron-right" : "chevron-down");
+    (0, import_obsidian12.setIcon)(chev, collapsed ? "chevron-right" : "chevron-down");
     main.createSpan({ cls: "ngb-sv-file-name ngb-sv-folder-name", text: `${node.name}/` });
     main.addEventListener("click", () => {
       if (collapsed) this.collapsedDirs.delete(key);
@@ -7779,10 +9774,10 @@ var HistoryView = class extends import_obsidian10.ItemView {
     });
     const acts = row.createDiv({ cls: "ngb-sv-file-actions" });
     const spacer = acts.createEl("button", { cls: "clickable-icon ngb-sv-icon ngb-slot-inactive" });
-    (0, import_obsidian10.setIcon)(spacer, "circle");
+    (0, import_obsidian12.setIcon)(spacer, "circle");
     spacer.setAttribute("aria-hidden", "true");
     spacer.tabIndex = -1;
-    renderCountBadge(row, node.count, (n) => `${n} files in ${node.path}/`);
+    renderCountBadge(row, node.count, (n2) => `${n2} files in ${node.path}/`);
     if (collapsed) return drawn;
     for (const f of node.items) {
       if (drawn >= budget) return drawn;
@@ -7815,7 +9810,7 @@ var HistoryView = class extends import_obsidian10.ItemView {
     const acts = row.createDiv({ cls: "ngb-sv-file-actions" });
     const openBtn = acts.createEl("button", { cls: "clickable-icon ngb-sv-icon" });
     openBtn.setAttribute("aria-label", "Open file (current version)");
-    (0, import_obsidian10.setIcon)(openBtn, "go-to-file");
+    (0, import_obsidian12.setIcon)(openBtn, "go-to-file");
     openBtn.addEventListener("click", (ev) => {
       ev.stopPropagation();
       this.actions.openFile(f.path);
@@ -7837,7 +9832,7 @@ function displayName2(path) {
 }
 
 // src/ui/DiffView.ts
-var import_obsidian11 = require("obsidian");
+var import_obsidian13 = require("obsidian");
 
 // src/git/inlineDiff.ts
 var INLINE_DIFF_TOKEN_LIMIT = 400;
@@ -7875,10 +9870,10 @@ function inlineDiff(before, after, unit = "word") {
   return { before: beforeRuns.done(), after: afterRuns.done() };
 }
 function diffGroups(a, b) {
-  const n = a.length;
+  const n2 = a.length;
   const m = b.length;
-  const lcs = Array.from({ length: n + 1 }, () => new Array(m + 1).fill(0));
-  for (let i2 = n - 1; i2 >= 0; i2--) {
+  const lcs = Array.from({ length: n2 + 1 }, () => new Array(m + 1).fill(0));
+  for (let i2 = n2 - 1; i2 >= 0; i2--) {
     for (let j2 = m - 1; j2 >= 0; j2--) {
       lcs[i2][j2] = a[i2] === b[j2] ? lcs[i2 + 1][j2 + 1] + 1 : Math.max(lcs[i2 + 1][j2], lcs[i2][j2 + 1]);
     }
@@ -7899,7 +9894,7 @@ function diffGroups(a, b) {
   };
   let i = 0;
   let j = 0;
-  while (i < n && j < m) {
+  while (i < n2 && j < m) {
     if (a[i] === b[j]) {
       flushChange();
       shared += a[i];
@@ -7916,7 +9911,7 @@ function diffGroups(a, b) {
     }
   }
   flushShared();
-  for (; i < n; i++) removed += a[i];
+  for (; i < n2; i++) removed += a[i];
   for (; j < m; j++) added += b[j];
   flushChange();
   return out2;
@@ -8031,7 +10026,7 @@ function parseUnifiedDiff(diff, unit = "word") {
 }
 function hunkLineRange(hunk) {
   for (const side of ["new", "old"]) {
-    const nums = hunk.lines.map((l) => side === "new" ? l.newNumber : l.oldNumber).filter((n) => n !== null);
+    const nums = hunk.lines.map((l) => side === "new" ? l.newNumber : l.oldNumber).filter((n2) => n2 !== null);
     if (nums.length > 0) return { side, from: Math.min(...nums), to: Math.max(...nums) };
   }
   return null;
@@ -8078,6 +10073,30 @@ function pairChangedLines(lines, unit) {
   }
 }
 
+// src/git/sideBySide.ts
+function pairHunkRows(lines) {
+  const rows = [];
+  let i = 0;
+  while (i < lines.length) {
+    if (lines[i].kind === "context") {
+      rows.push({ left: i, right: i });
+      i += 1;
+      continue;
+    }
+    const removed = [];
+    const added = [];
+    while (i < lines.length && lines[i].kind === "delete") removed.push(i++);
+    while (i < lines.length && lines[i].kind === "insert") added.push(i++);
+    const n2 = Math.max(removed.length, added.length);
+    for (let k = 0; k < n2; k++) rows.push({ left: removed[k] ?? null, right: added[k] ?? null });
+  }
+  return rows;
+}
+var SIDE_BY_SIDE_MIN_PX = 640;
+function sideBySideFits(wanted, paneWidthPx) {
+  return wanted && paneWidthPx >= SIDE_BY_SIDE_MIN_PX;
+}
+
 // src/ui/diffDom.ts
 var NBSP = "\xA0";
 function renderUnifiedDiff(parent, diff, opts = {}) {
@@ -8089,10 +10108,26 @@ function renderUnifiedDiff(parent, diff, opts = {}) {
     const colgroup = table.createEl("colgroup");
     colgroup.createEl("col", { cls: "ngb-col-gutter" });
     colgroup.createEl("col");
+    if (opts.sideBySide === true) {
+      table.addClass("ngb-sbs");
+      colgroup.createEl("col", { cls: "ngb-col-gutter" });
+      colgroup.createEl("col");
+    }
     const tbody = table.createEl("tbody", { cls: "d2h-diff-tbody" });
     for (const hunk of file.hunks) {
       renderHunkHeader(tbody, hunk.header, hunk, hunkIndex, opts);
       const pickable = new Set(selectableLines(hunk));
+      if (opts.sideBySide === true) {
+        const rows = pairHunkRows(hunk.lines);
+        rows.forEach((row, r) => {
+          const tr = tbody.createEl("tr");
+          renderHalf(tr, hunk.lines, row.left, "old", hunkIndex, pickable, opts);
+          renderHalf(tr, hunk.lines, row.right, "new", hunkIndex, pickable, opts);
+          if (r === rows.length - 1) tr.addClass("ngb-hunk-end");
+        });
+        hunkIndex++;
+        continue;
+      }
       const last = hunk.lines.length - 1;
       hunk.lines.forEach((line, i) => {
         const tr = renderLine(tbody, line, hunkIndex, i, pickable.has(i) ? opts : {});
@@ -8106,7 +10141,7 @@ function renderUnifiedDiff(parent, diff, opts = {}) {
 function renderHunkHeader(tbody, header, hunk, hunkIndex, opts) {
   const tr = tbody.createEl("tr", { cls: "ngb-hunk-start" });
   const cell = tr.createEl("td", { cls: "d2h-info" });
-  cell.setAttribute("colspan", "2");
+  cell.setAttribute("colspan", opts.sideBySide === true ? "4" : "2");
   cell.createDiv({ cls: "d2h-code-line", text: header });
   const bar = cell.createDiv({ cls: "ngb-hunk-bar" });
   if (opts.hunkBar) opts.hunkBar(bar, hunk, hunkIndex);
@@ -8153,6 +10188,31 @@ function renderLine(tbody, line, hunkIndex, lineIndex, opts) {
   else renderInlineRuns(ctn, line.runs, line.kind === "insert" ? "after" : "before");
   return tr;
 }
+function renderHalf(tr, lines, index, side, hunkIndex, pickable, opts) {
+  if (index === null) {
+    tr.createEl("td", { cls: "d2h-code-linenumber d2h-emptyplaceholder" });
+    tr.createEl("td", { cls: "d2h-emptyplaceholder" });
+    return;
+  }
+  const line = lines[index];
+  const kindCls = line.kind === "insert" ? "d2h-ins" : line.kind === "delete" ? "d2h-del" : "d2h-cntx";
+  const cls = line.paired === true ? `${kindCls} d2h-change` : kindCls;
+  const gutter = tr.createEl("td", { cls: `d2h-code-linenumber ${cls}` });
+  const number = side === "old" ? line.oldNumber : line.newNumber;
+  if (opts.lineCheckbox && line.kind !== "context" && pickable.has(index)) {
+    const box = gutter.createEl("input", { cls: "ngb-line-pick" });
+    box.type = "checkbox";
+    opts.lineCheckbox(box, hunkIndex, index);
+  }
+  gutter.createDiv({ cls: side === "old" ? "line-num1" : "line-num2", text: number === null ? "" : String(number) });
+  gutter.createSpan({
+    cls: "d2h-code-line-prefix",
+    text: line.kind === "insert" ? "+" : line.kind === "delete" ? "-" : NBSP
+  });
+  const ctn = tr.createEl("td", { cls }).createDiv({ cls: "d2h-code-line" }).createSpan({ cls: "d2h-code-line-ctn" });
+  if (line.runs === void 0) ctn.setText(line.text);
+  else renderInlineRuns(ctn, line.runs, line.kind === "insert" ? "after" : "before");
+}
 function renderInlineRuns(ctn, runs, side) {
   const mark = side === "after" ? "add" : "remove";
   for (const run of runs) {
@@ -8180,13 +10240,13 @@ function describeDiffBudget(f) {
     cappedByTransport
   };
 }
-function overrideWarning(n) {
-  const nodes = n.estimatedLines * DOM_NODES_PER_LINE;
+function overrideWarning(n2) {
+  const nodes = n2.estimatedLines * DOM_NODES_PER_LINE;
   const lines = [
-    `This diff is about ${n.estimatedLines.toLocaleString()} lines, which the panel renders as roughly ${approx(nodes)} elements.`,
+    `This diff is about ${n2.estimatedLines.toLocaleString()} lines, which the panel renders as roughly ${approx(nodes)} elements.`,
     "Building it can take a few seconds and the pane may scroll roughly afterwards. The limit in settings is unchanged; this applies to this diff only."
   ];
-  if (n.cappedByTransport) {
+  if (n2.cappedByTransport) {
     lines.push(
       `The diff is larger than one request can carry, so even this shows only the first ${DIFF_LIMIT_ABSOLUTE_MAX_KB / KB} MB of it.`
     );
@@ -8197,9 +10257,9 @@ function fmtKb(bytes) {
   if (bytes >= KB * KB) return `${(bytes / (KB * KB)).toFixed(1)} MB`;
   return `${Math.round(bytes / KB)} KB`;
 }
-function approx(n) {
-  if (n < 1e3) return String(n);
-  const rounded = n < 1e4 ? Math.round(n / 100) * 100 : Math.round(n / 1e3) * 1e3;
+function approx(n2) {
+  if (n2 < 1e3) return String(n2);
+  const rounded = n2 < 1e4 ? Math.round(n2 / 100) * 100 : Math.round(n2 / 1e3) * 1e3;
   return rounded.toLocaleString();
 }
 
@@ -8244,7 +10304,7 @@ function markInvisibles(root, selector = ".d2h-code-line-ctn") {
     if (ctn.querySelector(".ngb-ws-glyph")) continue;
     const walker = ctn.ownerDocument.createTreeWalker(ctn, NodeFilter.SHOW_TEXT);
     const textNodes = [];
-    for (let n = walker.nextNode(); n !== null; n = walker.nextNode()) textNodes.push(n);
+    for (let n2 = walker.nextNode(); n2 !== null; n2 = walker.nextNode()) textNodes.push(n2);
     for (const node of textNodes) {
       const text = node.nodeValue ?? "";
       if (!/[ \t\r]/.test(text)) continue;
@@ -8279,7 +10339,7 @@ function sizeGutter(box) {
   host.style.setProperty("--ngb-diff-gutter-w", `${w}ch`);
   host.style.setProperty("--ngb-num-w", `${(w - 5) / 2}ch`);
 }
-var DiffView = class extends import_obsidian11.ItemView {
+var DiffView = class extends import_obsidian13.ItemView {
   constructor(leaf, actions) {
     super(leaf);
     this.actions = actions;
@@ -8297,13 +10357,23 @@ var DiffView = class extends import_obsidian11.ItemView {
     this.overrideKb = null;
     /** Line-picking mode: off by default, reset whenever the diff is reloaded. */
     this.picking = false;
-    /** Picked lines, as "<hunkIndex>:<lineIndex>" — the coordinate buildHunkPatch takes. */
+    /** Picked lines, as "<hunkIndex>:<lineIndex>": the coordinate buildHunkPatch takes. */
     this.picked = /* @__PURE__ */ new Set();
     /**
      * The same hunks parsed the other way, for restoring a block from a commit.
      * Rebuilt with every render, from the diff text the pane is showing.
      */
     this.restorableHunks = [];
+    /**
+     * Apply the display preferences to whatever is currently rendered. Kept
+     * separate from rendering and idempotent, because the pane is REUSED for
+     * every diff: a single "apply once, right after building the DOM" step
+     * silently lost the glyphs whenever a later render, a re-attach or a
+     * layout change replaced or re-measured that DOM.
+     */
+    /** The layout the body was last drawn in; a resize across the limit redraws it. */
+    this.drawnSideBySide = false;
+    this.layoutRecheck = null;
     this.navigation = true;
   }
   getViewType() {
@@ -8363,7 +10433,7 @@ var DiffView = class extends import_obsidian11.ItemView {
    */
   renderWaiting(el) {
     const spin = el.createSpan({ cls: "ngb-anim-spin ngb-sv-icon-active" });
-    (0, import_obsidian11.setIcon)(spin, "refresh-cw");
+    (0, import_obsidian13.setIcon)(spin, "refresh-cw");
     const text = el.createSpan({ cls: "ngb-settings-note" });
     const tick = () => {
       const p = this.actions.progressText();
@@ -8407,7 +10477,9 @@ var DiffView = class extends import_obsidian11.ItemView {
     }
     this.restorableHunks = parseHunks(res.diff);
     const plans = hunkActionsFor(this.state?.from ?? "", this.state?.to ?? "");
+    this.drawnSideBySide = this.sideBySideNow();
     renderUnifiedDiff(box, res.diff, {
+      sideBySide: this.drawnSideBySide,
       unit: this.actions.inlineUnit(),
       hunkBar: (bar, hunk, i) => this.renderHunkBar(bar, hunk, i, plans),
       lineCheckbox: this.picking ? (b, hunkIndex, lineIndex) => {
@@ -8423,6 +10495,7 @@ var DiffView = class extends import_obsidian11.ItemView {
     sizeGutter(box);
     this.renderBudgetNotice(box, res);
     this.applyDisplayPrefs();
+    this.recheckLayoutSoon();
   }
   /**
    * One hunk's controls: its actions, which lines of the file it is, and the
@@ -8454,7 +10527,7 @@ var DiffView = class extends import_obsidian11.ItemView {
     const restorable = this.restorableHunks[hunkIndex];
     if (plans.length === 0 && st && restorable && st.to !== "WORKTREE" && st.to !== "INDEX") {
       const b = bar.createEl("button", { cls: "ngb-hunk-btn" });
-      (0, import_obsidian11.setIcon)(b.createSpan({ cls: "ngb-hunk-btn-icon" }), "rotate-ccw");
+      (0, import_obsidian13.setIcon)(b.createSpan({ cls: "ngb-hunk-btn-icon" }), "rotate-ccw");
       b.createSpan({ text: "Restore this block" });
       b.setAttribute("aria-label", `Restore this block from ${st.to.slice(0, 8)}`);
       b.addEventListener("click", () => {
@@ -8466,8 +10539,8 @@ var DiffView = class extends import_obsidian11.ItemView {
     const toggle = bar.createEl("button", { cls: "ngb-hunk-btn ngb-hunk-pick-toggle" });
     const toggleLabel = this.picking ? "Select hunk" : "Select lines";
     toggle.setAttribute("aria-label", toggleLabel);
-    (0, import_obsidian11.setIcon)(toggle.createSpan({ cls: "ngb-hunk-btn-icon" }), this.picking ? "square" : "list-checks");
-    if (!import_obsidian11.Platform.isPhone) toggle.createSpan({ text: toggleLabel });
+    (0, import_obsidian13.setIcon)(toggle.createSpan({ cls: "ngb-hunk-btn-icon" }), this.picking ? "square" : "list-checks");
+    if (!import_obsidian13.Platform.isPhone) toggle.createSpan({ text: toggleLabel });
     toggle.addEventListener("click", () => {
       this.picking = !this.picking;
       this.picked.clear();
@@ -8548,16 +10621,29 @@ var DiffView = class extends import_obsidian11.ItemView {
     });
   }
   /**
-   * Apply the display preferences to whatever is currently rendered. Kept
-   * separate from rendering and idempotent, because the pane is REUSED for
-   * every diff: a single "apply once, right after building the DOM" step
-   * silently lost the glyphs whenever a later render, a re-attach or a
-   * layout change replaced or re-measured that DOM.
+   * A pane that is opening has no width yet when its diff arrives, so the
+   * first drawing is always one column, and Obsidian sends no resize for a
+   * tab that simply becomes visible. Look again once the pane is laid out.
    */
+  recheckLayoutSoon() {
+    if (!this.actions.sideBySide() || this.drawnSideBySide) return;
+    if (this.layoutRecheck !== null) window.clearTimeout(this.layoutRecheck);
+    this.layoutRecheck = window.setTimeout(() => {
+      this.layoutRecheck = null;
+      this.applyDisplayPrefs();
+    }, 150);
+  }
+  sideBySideNow() {
+    return sideBySideFits(this.actions.sideBySide(), this.contentEl.clientWidth);
+  }
   applyDisplayPrefs() {
     this.contentEl.toggleClass("ngb-diff-wrap", this.actions.wrapLines());
     const box = this.contentEl.querySelector(".ngb-diff-pane-body");
     if (!box) return;
+    if (box.querySelector(".d2h-diff-table") !== null && this.sideBySideNow() !== this.drawnSideBySide) {
+      this.renderBody(box, this.lastResult);
+      return;
+    }
     const wanted = this.actions.showInvisibles();
     const present = box.querySelector(".ngb-ws-glyph") !== null;
     if (wanted && !present) markInvisibles(box);
@@ -8603,7 +10689,7 @@ var DiffView = class extends import_obsidian11.ItemView {
 };
 
 // src/ui/ConflictView.ts
-var import_obsidian12 = require("obsidian");
+var import_obsidian14 = require("obsidian");
 
 // src/git/conflictParser.ts
 function markerLabel(line, marker) {
@@ -8699,7 +10785,7 @@ function resolveBlock(parsed, blockIndex, side) {
 
 // src/ui/ConflictView.ts
 var NGB_CONFLICT_VIEW = "native-git-bridge-conflict";
-var ConflictView = class extends import_obsidian12.ItemView {
+var ConflictView = class extends import_obsidian14.ItemView {
   constructor(leaf, actions) {
     super(leaf);
     this.actions = actions;
@@ -8737,7 +10823,7 @@ var ConflictView = class extends import_obsidian12.ItemView {
   }
   /**
    * Custom colours (shared preference, off by default) as inline CSS
-   * variables — the only way to beat the stylesheet's defaults on the same
+   * variables: the only way to beat the stylesheet's defaults on the same
    * element. Removing them hands the pane back to the theme, no reload needed.
    */
   applyColors() {
@@ -8786,7 +10872,7 @@ var ConflictView = class extends import_obsidian12.ItemView {
           stage.disabled = true;
           const waiting = btns.createSpan({ cls: "ngb-conf-waiting" });
           waiting.createSpan({ cls: "ngb-anim-spin ngb-sv-icon-active" });
-          (0, import_obsidian12.setIcon)(waiting.children[0], "refresh-cw");
+          (0, import_obsidian14.setIcon)(waiting.children[0], "refresh-cw");
           waiting.createSpan({ cls: "ngb-settings-note", text: "Staging\u2026" });
           try {
             await this.actions.stageFile(path);
@@ -8794,7 +10880,7 @@ var ConflictView = class extends import_obsidian12.ItemView {
             waiting.remove();
             stage.disabled = false;
           }
-          new import_obsidian12.Notice("Marked resolved.");
+          new import_obsidian14.Notice("Marked resolved.");
           this.leaf.detach();
         })();
       });
@@ -8802,7 +10888,7 @@ var ConflictView = class extends import_obsidian12.ItemView {
     }
     c.createEl("p", {
       cls: "ngb-settings-note",
-      text: `${this.parsed.conflictCount} conflict${this.parsed.conflictCount === 1 ? "" : "s"} \u2014 pick a side per block. Other lines stay untouched.`
+      text: `${this.parsed.conflictCount} conflict${this.parsed.conflictCount === 1 ? "" : "s"}: pick a side per block. Other lines stay untouched.`
     });
     const list = c.createDiv({ cls: "ngb-conf-list" });
     const rows = list.createDiv({ cls: "ngb-conf-rows" });
@@ -8852,7 +10938,7 @@ var ConflictView = class extends import_obsidian12.ItemView {
         row(lineNo++, rawMarkers ? "|||||||" : "\u2026\u2026\u2026 common ancestor:", "ngb-conf-base ngb-conf-raw");
         for (const l of seg.base) row(lineNo++, l, "ngb-conf-base");
       }
-      row(lineNo++, rawMarkers ? "=======" : "\u2014\u2014\u2014", "ngb-conf-divider ngb-conf-raw");
+      row(lineNo++, rawMarkers ? "=======" : "---", "ngb-conf-divider ngb-conf-raw");
       seg.theirs.forEach((l, k) => row(lineNo++, l, "ngb-conf-theirs", marks.after[k]));
       if (rawMarkers) {
         row(lineNo++, `>>>>>>> ${seg.theirsLabel}`.trimEnd(), "ngb-conf-raw ngb-conf-theirs");
@@ -8868,7 +10954,7 @@ var ConflictView = class extends import_obsidian12.ItemView {
     if (path === null || this.parsed === null || this.originalText === null) return;
     const current = await this.actions.readFile(path);
     if (current !== this.originalText) {
-      new import_obsidian12.Notice("The file changed on disk \u2014 reloading instead of overwriting.");
+      new import_obsidian14.Notice("The file changed on disk: reloading instead of overwriting.");
       await this.reload();
       return;
     }
@@ -8884,9 +10970,9 @@ function shortRefLabel(label2) {
 }
 
 // src/ui/FileHistoryView.ts
-var import_obsidian13 = require("obsidian");
+var import_obsidian15 = require("obsidian");
 var NGB_FILE_HISTORY_VIEW = "native-git-bridge-file-history";
-var FileHistoryView = class extends import_obsidian13.ItemView {
+var FileHistoryView = class extends import_obsidian15.ItemView {
   constructor(leaf, actions) {
     super(leaf);
     this.actions = actions;
@@ -8904,7 +10990,7 @@ var FileHistoryView = class extends import_obsidian13.ItemView {
     this.moreBtn = null;
     /**
      * Diffs already fetched, by commit hash. Without it a theme switch or a
-     * colour tweak re-ran `diff-file` in Termux for every expanded commit —
+     * colour tweak re-ran `diff-file` in Termux for every expanded commit:
      * rerender() promises "no round trip" and now keeps that promise.
      */
     this.diffCache = /* @__PURE__ */ new Map();
@@ -8942,7 +11028,7 @@ var FileHistoryView = class extends import_obsidian13.ItemView {
     if (this.path !== null && this.entries.length === 0) await this.loadMore();
   }
   /**
-   * Redraw the loaded commits from memory — no Termux round trip. Used when a
+   * Redraw the loaded commits from memory: no Termux round trip. Used when a
    * display preference (wrap, invisibles, colours) or the theme changes, so
    * this panel follows them exactly like the diff pane does.
    */
@@ -8999,18 +11085,13 @@ var FileHistoryView = class extends import_obsidian13.ItemView {
     for (const e of page) this.renderCommit(e);
   }
   /**
-   * The panel's own "the runner is working" indicator, repeated in place.
-   *
-   * Returns the timer it started, which the caller hands back to
-   * `stopWaitTicker`. There is one ticker for the whole panel but two things
-   * that wait — a page of history, and each expanded commit's diff — and
-   * nothing serialises them, so the indicator can change owner while a request
-   * is out.
+   * Return the timer to the caller so it can stop the indicator even if the
+   * panel changes during the request.
    */
   renderWaiting(el, what) {
     el.empty();
     const spin = el.createSpan({ cls: "ngb-anim-spin ngb-sv-icon-active" });
-    (0, import_obsidian13.setIcon)(spin, "refresh-cw");
+    (0, import_obsidian15.setIcon)(spin, "refresh-cw");
     const text = el.createSpan({ cls: "ngb-settings-note" });
     const tick = () => {
       const p = this.actions.progressText();
@@ -9034,7 +11115,7 @@ var FileHistoryView = class extends import_obsidian13.ItemView {
   }
   /**
    * The plugin's per-second tick: what the runner said it is doing, on the
-   * reserved line, and only while the plugin's own operation runs — this
+   * reserved line, and only while the plugin's own operation runs: this
    * panel's page loads have no stream of their own.
    */
   updatePluginProgress() {
@@ -9048,7 +11129,7 @@ var FileHistoryView = class extends import_obsidian13.ItemView {
     const header = wrap.createDiv({ cls: "ngb-sv-group-header ngb-hist-header" });
     const chevron = header.createSpan({ cls: "ngb-sv-chevron" });
     const open = this.expanded.has(e.hash);
-    (0, import_obsidian13.setIcon)(chevron, open ? "chevron-down" : "chevron-right");
+    (0, import_obsidian15.setIcon)(chevron, open ? "chevron-down" : "chevron-right");
     const titles = header.createDiv({ cls: "ngb-hist-titles" });
     titles.createDiv({ cls: "ngb-hist-subject", text: e.subject || "(no subject)" });
     titles.createDiv({
@@ -9058,7 +11139,7 @@ var FileHistoryView = class extends import_obsidian13.ItemView {
     titles.createDiv({ cls: "ngb-filehist-change", text: describeFileChange(e) });
     const viewAt = header.createEl("button", { cls: "ngb-filehist-restore ngb-filehist-viewat" });
     const vi = viewAt.createSpan({ cls: "ngb-filehist-restore-icon" });
-    (0, import_obsidian13.setIcon)(vi, "eye");
+    (0, import_obsidian15.setIcon)(vi, "eye");
     viewAt.setAttribute("aria-label", `Show the file as it was at ${e.hash.slice(0, 8)}`);
     viewAt.addEventListener("click", (ev) => {
       ev.stopPropagation();
@@ -9066,7 +11147,7 @@ var FileHistoryView = class extends import_obsidian13.ItemView {
     });
     const restore = header.createEl("button", { cls: "ngb-filehist-restore" });
     const ic = restore.createSpan({ cls: "ngb-filehist-restore-icon" });
-    (0, import_obsidian13.setIcon)(ic, "rotate-ccw");
+    (0, import_obsidian15.setIcon)(ic, "rotate-ccw");
     restore.createSpan({ cls: "ngb-filehist-restore-label", text: "Restore file" });
     restore.setAttribute("aria-label", `Restore this file from ${e.hash.slice(0, 8)}`);
     restore.addEventListener("click", (ev) => {
@@ -9077,12 +11158,12 @@ var FileHistoryView = class extends import_obsidian13.ItemView {
     header.addEventListener("click", () => {
       if (this.expanded.has(e.hash)) {
         this.expanded.delete(e.hash);
-        (0, import_obsidian13.setIcon)(chevron, "chevron-right");
+        (0, import_obsidian15.setIcon)(chevron, "chevron-right");
         body.empty();
         return;
       }
       this.expanded.add(e.hash);
-      (0, import_obsidian13.setIcon)(chevron, "chevron-down");
+      (0, import_obsidian15.setIcon)(chevron, "chevron-down");
       void this.renderCommitDiff(body, e);
     });
     if (open) void this.renderCommitDiff(body, e);
@@ -9132,7 +11213,7 @@ var FileHistoryView = class extends import_obsidian13.ItemView {
         const hunk = hunks[i];
         if (hunk === void 0) return;
         const b = bar.createEl("button", { cls: "ngb-hunk-btn" });
-        (0, import_obsidian13.setIcon)(b.createSpan({ cls: "ngb-hunk-btn-icon" }), "rotate-ccw");
+        (0, import_obsidian15.setIcon)(b.createSpan({ cls: "ngb-hunk-btn-icon" }), "rotate-ccw");
         b.createSpan({ text: "Restore this block" });
         b.setAttribute("aria-label", `Restore this block from ${e.hash.slice(0, 8)}`);
         b.addEventListener("click", () => void this.restoreBlock(hunk, e));
@@ -9162,7 +11243,7 @@ var FileHistoryView = class extends import_obsidian13.ItemView {
       writeFile: (p, c) => this.actions.writeFile(p, c),
       stagePatch: (patch) => this.actions.stagePatch(patch)
     });
-    new import_obsidian13.Notice(describeRestore(outcome, e.hash.slice(0, 8)));
+    new import_obsidian15.Notice(describeRestore(outcome, e.hash.slice(0, 8)));
     if (outcome.kind === "restored") this.rerender();
   }
 };
@@ -9343,7 +11424,7 @@ var ExplorerSignsController = class {
   /**
    * Hooks in; the first paint is the plugin's `onLayoutReady` callback's job
    * (the explorer exists only once the layout does), and every layout change
-   * after that — an explorer opened later, a popout — schedules one here.
+   * after that, an explorer opened later, a popout, schedules one here.
    */
   attach(plugin) {
     plugin.registerEvent(this.app.workspace.on("layout-change", () => this.schedule()));
@@ -9489,18 +11570,18 @@ async function runSelfCheck(fs, paths, hasQueuedTimeout, profileId = "") {
     verdict = "The runtime folder does not exist yet. Run a command once (it is created automatically), or complete the Termux setup.";
   } else if (!runnerLogExists) {
     headline = claimPending ? "Waiting to be paired" : "Termux has never written here";
-    verdict = claimPending ? "This vault is waiting to be paired: the pairing request is still lying here, so Termux has not run yet. Open Termux (or tap 'Pair this vault' again) \u2014 the runner picks the request up on its next run." : "No runner.log in this vault's runtime folder \u2014 the Termux runner has never written here, so no profile points at THIS vault. Fix: run the install command below in Termux with this vault's path (each vault gets its own profile and token; other vaults keep working), or use 'Pair this vault' if Termux is already set up.";
+    verdict = claimPending ? "This vault is waiting to be paired: the pairing request is still lying here, so Termux has not run yet. Open Termux (or tap 'Pair this vault' again): the runner picks the request up on its next run." : "No runner.log in this vault's runtime folder: the Termux runner has never written here, so no profile points at THIS vault. Fix: run the install command below in Termux with this vault's path (each vault gets its own profile and token; other vaults keep working), or use 'Pair this vault' if Termux is already set up.";
   } else if (markerProfileId && profileId && markerProfileId !== profileId) {
     headline = "Profile mismatch";
     verdict = `This vault is paired with profile ${profileId}, but the runner last wrote profile ${markerProfileId} here. Re-run the install command for this vault to get the two back in step.`;
   } else if (hasQueuedTimeout && queuedRequests.length > 0) {
     headline = "Still in the queue";
-    verdict = "The runner has not picked your request up yet. Usually it is just slow to start \u2014 raise 'Operation timeout' in settings and try again. If the queue never clears, the trigger is not reaching Termux: check the companion's permission and Termux's allow-external-apps.";
+    verdict = "The runner has not picked your request up yet. Usually it is just slow to start: raise 'Operation timeout' in settings and try again. If the queue never clears, the trigger is not reaching Termux: check the companion's permission and Termux's allow-external-apps.";
   } else if (queuedRequests.length > 0) {
     headline = `${queuedRequests.length} request(s) waiting`;
     verdict = `${queuedRequests.length} request(s) waiting to be processed.`;
   } else if (hasQueuedTimeout) {
-    headline = "Timed out \u2014 nothing is broken";
+    headline = "Timed out: nothing is broken";
     verdict = "The runner has your request and is still working on it. It will finish, and the result is picked up when it lands. Raise 'Operation timeout' in settings if this keeps happening.";
     ok = true;
   } else {
@@ -9541,12 +11622,66 @@ function baseName(p) {
   return i >= 0 ? p.slice(i + 1) : p;
 }
 
+// src/autoSchedule.ts
+var SYNC_TICK_GUARD_MS = 5e3;
+function syncTickIsNear(now, nextSyncAt, lastSyncTickAt, guardMs = SYNC_TICK_GUARD_MS) {
+  if (nextSyncAt !== null && nextSyncAt - now <= guardMs && nextSyncAt - now >= -guardMs) return true;
+  return lastSyncTickAt !== null && now - lastSyncTickAt >= 0 && now - lastSyncTickAt <= guardMs;
+}
+
+// src/git/largeCommit.ts
+var MB = 1024 * 1024;
+function largeCommitArgs(limits, allow) {
+  if (allow) return { allowLarge: true };
+  const args = {};
+  if (limits.largeFileWarnMb > 0) args["largeFileBytes"] = Math.floor(limits.largeFileWarnMb) * MB;
+  if (limits.largeCommitWarnMb > 0) args["largeTotalBytes"] = Math.floor(limits.largeCommitWarnMb) * MB;
+  return args;
+}
+function formatBytes(bytes) {
+  if (!Number.isFinite(bytes) || bytes < 0) return "unknown size";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < MB) return `${Math.round(bytes / 1024)} KB`;
+  const mb = bytes / MB;
+  if (mb < 1024) return `${mb < 10 ? mb.toFixed(1) : Math.round(mb)} MB`;
+  return `${(mb / 1024).toFixed(1)} GB`;
+}
+function readLargeCommit(data) {
+  const num = (v) => v !== void 0 && /^\d+$/.test(v) ? Number(v) : 0;
+  return {
+    largestPath: data?.["largestPath"] ?? "",
+    largestBytes: num(data?.["largestBytes"]),
+    stagedBytes: num(data?.["stagedBytes"]),
+    stagedFiles: num(data?.["stagedFiles"])
+  };
+}
+function largeCommitSummary(r) {
+  const files = `${r.stagedFiles} ${r.stagedFiles === 1 ? "file" : "files"}, ${formatBytes(r.stagedBytes)} in all`;
+  return r.largestPath === "" ? files : `${files}; the largest is ${r.largestPath} (${formatBytes(r.largestBytes)})`;
+}
+function largeCommitBody(r, limits) {
+  const lines = [`Staged: ${largeCommitSummary(r)}.`];
+  const fileOver = limits.largeFileWarnMb > 0 && r.largestBytes > limits.largeFileWarnMb * MB;
+  if (fileOver) {
+    lines.push(
+      `That is above the ${limits.largeFileWarnMb} MB this device allows for one file without asking. GitHub refuses any file above 100 MB, and other hosts have limits of their own. A push the remote refuses leaves a commit here that cannot be sent.`
+    );
+  } else {
+    lines.push(
+      `That is above the ${limits.largeCommitWarnMb} MB this device allows for one commit without asking. Hosts drop a push of a few gigabytes; GitHub's limit is 2 GB. Committing in smaller parts is the safer way.`
+    );
+  }
+  lines.push("Nothing was committed. The files stay staged, so you can unstage what should not go in.");
+  lines.push(`The limits are in the plugin's settings, below "Allow push".`);
+  return lines;
+}
+
 // src/main.ts
-var import_obsidian18 = require("obsidian");
+var import_obsidian21 = require("obsidian");
 
 // src/ui/OperationLogModal.ts
-var import_obsidian14 = require("obsidian");
-var OperationLogModal = class extends import_obsidian14.Modal {
+var import_obsidian16 = require("obsidian");
+var OperationLogModal = class extends import_obsidian16.Modal {
   /**
    * `share` is optional so the modal can still be opened by anything that has
    * only a log to show. When it is there, the button is: copying the visible
@@ -9605,7 +11740,7 @@ var OperationLogModal = class extends import_obsidian14.Modal {
 };
 
 // src/ui/SetupWizard.ts
-var import_obsidian15 = require("obsidian");
+var import_obsidian17 = require("obsidian");
 
 // src/ops/setupPlan.ts
 var DEFAULT_SETUP_CHOICE = {
@@ -9678,7 +11813,7 @@ function validInsideFolder(raw, configDir) {
 }
 
 // src/ui/SetupWizard.ts
-var SetupWizardModal = class extends import_obsidian15.Modal {
+var SetupWizardModal = class extends import_obsidian17.Modal {
   constructor(app, ctx) {
     super(app);
     this.ctx = ctx;
@@ -9785,7 +11920,9 @@ var SetupWizardModal = class extends import_obsidian15.Modal {
       }
     );
     if (this.choice.mode === "clone") {
-      new import_obsidian15.Setting(c).setName("Repository URL").setDesc("https://\u2026, ssh://\u2026, git@host:owner/repo.git. Never a password: credentials stay in Termux.").addText((t) => {
+      new import_obsidian17.Setting(c).setName("Repository URL").setDesc(
+        this.ctx.desktop === true ? "https://\u2026, ssh://\u2026, git@host:owner/repo.git. Never a password: the login this computer already has is used." : "https://\u2026, ssh://\u2026, git@host:owner/repo.git. Never a password: credentials stay in Termux."
+      ).addText((t) => {
         t.setPlaceholder("https://github.com/you/vault.git");
         t.setValue(this.choice.url);
         t.onChange((v) => {
@@ -9793,7 +11930,7 @@ var SetupWizardModal = class extends import_obsidian15.Modal {
         });
         t.inputEl.addClass("ngb-setup-url");
       });
-      new import_obsidian15.Setting(c).setName("Lightweight clone").setDesc("File content is downloaded when something needs it. Less storage, needs the network for old versions.").addToggle((t) => {
+      new import_obsidian17.Setting(c).setName("Lightweight clone").setDesc("File content is downloaded when something needs it. Less storage, needs the network for old versions.").addToggle((t) => {
         t.setValue(this.choice.lightweight);
         t.onChange((v) => {
           this.choice.lightweight = v;
@@ -9816,7 +11953,7 @@ var SetupWizardModal = class extends import_obsidian15.Modal {
         {
           value: "above",
           label: "This vault is one folder of a bigger repository",
-          desc: "For example a documentation folder in a code repository. The repository root is the folder that contains this vault; the rest of it is hidden on this device."
+          desc: this.ctx.desktop === true ? "For example a documentation folder in a code repository. The repository root is a folder that contains this vault." : "For example a documentation folder in a code repository. The repository root is the folder that contains this vault; the rest of it is hidden on this device."
         },
         {
           value: "inside",
@@ -9829,7 +11966,7 @@ var SetupWizardModal = class extends import_obsidian15.Modal {
       }
     );
     if (this.choice.layout === "above") {
-      new import_obsidian15.Setting(c).setName("Folders up").setDesc("1 = the folder that contains this vault, 2 = the one above that.").addText((t) => {
+      new import_obsidian17.Setting(c).setName("Folders up").setDesc("1 = the folder that contains this vault, 2 = the one above that.").addText((t) => {
         t.setValue(String(this.choice.above));
         t.inputEl.type = "number";
         t.inputEl.min = "1";
@@ -9840,7 +11977,7 @@ var SetupWizardModal = class extends import_obsidian15.Modal {
       });
     }
     if (this.choice.layout === "inside") {
-      new import_obsidian15.Setting(c).setName("Folder").setDesc("Relative to the vault root, for example project or Work/project. Created if it does not exist.").addText((t) => {
+      new import_obsidian17.Setting(c).setName("Folder").setDesc("Relative to the vault root, for example project or Work/project. Created if it does not exist.").addText((t) => {
         t.setPlaceholder("project");
         t.setValue(this.choice.inside);
         t.onChange((v) => {
@@ -9854,11 +11991,15 @@ var SetupWizardModal = class extends import_obsidian15.Modal {
     this.titleEl.setText("Ready");
     const sec = c.createDiv({ cls: "ngb-section" });
     for (const line of describeChoice(this.choice, this.ctx.vaultName)) sec.createDiv({ text: line });
-    const route = setupRoute(this.choice, this.ctx.paired);
+    const route = this.ctx.desktop === true ? "direct" : setupRoute(this.choice, this.ctx.paired);
     const how = c.createDiv({ cls: "ngb-setup-lead" });
     if (route === "paste") {
       how.setText(
         this.choice.layout === "above" ? "This layout is set up from Termux: one pasted command installs or updates the runner, shows both folders for you to confirm, pairs, and does the rest. No git knowledge needed." : "Termux is not paired with this vault yet. One pasted command installs or updates the runner, pairs this vault, and does the rest. If this phone already has the runner, pairing directly also works."
+      );
+    } else if (this.ctx.desktop === true) {
+      how.setText(
+        (this.choice.mode === "clone" ? "The clone runs on this computer with its own git; if the repository has several branches, you choose one first." : "The repository is created on this computer with its own git.") + " If there is a repository in that place already, this vault simply uses it. The place is saved for this computer only."
       );
     } else {
       how.setText(
@@ -9893,8 +12034,8 @@ var SetupWizardModal = class extends import_obsidian15.Modal {
       });
     }
     if (opts.next !== void 0) {
-      const n = nav.createEl("button", { cls: "mod-cta", text: opts.next });
-      n.addEventListener("click", () => {
+      const n2 = nav.createEl("button", { cls: "mod-cta", text: opts.next });
+      n2.addEventListener("click", () => {
         this.answer({});
         this.render();
       });
@@ -9919,7 +12060,7 @@ function tail(s, bytes) {
 }
 function buildLogBundle(parts) {
   const out2 = [];
-  out2.push("Native Git Bridge \u2014 operation log bundle");
+  out2.push("Native Git Bridge: operation log bundle");
   out2.push(`Collected: ${parts.now}`);
   out2.push("");
   out2.push("## Environment");
@@ -9939,7 +12080,7 @@ function buildLogBundle(parts) {
   out2.push("");
   out2.push("## Termux runner log (runtime/runner.log)");
   if (parts.runnerLog === null) {
-    out2.push("(not present \u2014 the runner has not written one to this vault yet)");
+    out2.push("(not present: the runner has not written one to this vault yet)");
   } else {
     const t = tail(parts.runnerLog, RUNNER_LOG_TAIL_BYTES);
     if (t.trimmed) out2.push(`(trimmed to the last ${RUNNER_LOG_TAIL_BYTES} bytes)`);
@@ -9949,11 +12090,11 @@ function buildLogBundle(parts) {
   const streams = parts.progress ?? [];
   out2.push(`## Progress streams (${streams.length}, newest first)`);
   if (streams.length === 0) {
-    out2.push("(none \u2014 no recent operation streamed one, or the runner predates them)");
+    out2.push("(none: no recent operation streamed one, or the runner predates them)");
   } else {
     for (const s of streams) {
       out2.push("");
-      out2.push(`### ${s.id}${s.action !== void 0 && s.action !== "" ? ` \u2014 ${s.action}` : ""}`);
+      out2.push(`### ${s.id}${s.action !== void 0 && s.action !== "" ? ` - ${s.action}` : ""}`);
       out2.push(s.text === "" ? "(empty)" : s.text);
     }
   }
@@ -9963,29 +12104,6 @@ function buildLogBundle(parts) {
 var LOG_NOTE_GLOB = "ngb-log-*.md";
 function logBundleName(now) {
   return `ngb-log-${now.replace(/[:.]/g, "-").slice(0, 19)}.txt`;
-}
-
-// src/ops/progressStream.ts
-function collapseProgress(raw) {
-  return raw.split("\n").map((line) => {
-    const chunks = line.split("\r");
-    return (chunks[chunks.length - 1] ?? "").replace(/[ \t]+$/, "");
-  }).join("\n");
-}
-function lastProgressLine(raw, maxChars = 64) {
-  const lines = collapseProgress(raw).split("\n").map((l) => l.trim()).filter((l) => l.length > 0);
-  const last = lines[lines.length - 1];
-  if (last === void 0) return null;
-  const clean2 = redact(last);
-  return clean2.length > maxChars ? clean2.slice(0, maxChars - 1) + "\u2026" : clean2;
-}
-function progressForBundle(raw, maxBytes = 8 * 1024) {
-  const text = redact(collapseProgress(raw)).replace(/\n{3,}/g, "\n\n").trim();
-  if (text.length <= maxBytes) return text;
-  const kept = text.slice(text.length - maxBytes);
-  const from = kept.indexOf("\n");
-  return `\u2026 (${text.length - maxBytes} earlier bytes omitted)
-${from >= 0 ? kept.slice(from + 1) : kept}`;
 }
 
 // src/ops/repairJob.ts
@@ -10028,6 +12146,7 @@ function planRepair(f) {
       plan.push({ step: "sparse", act: "repair-definition" });
     }
   }
+  if (f.historyCut) plan.push({ step: "history", act: "deepen" });
   if (f.rescueBranches.length > 0) plan.push({ step: "leftovers", act: "rescue-branches" });
   if (f.previousGitDirs.length > 0) plan.push({ step: "leftovers", act: "previous-git" });
   return plan;
@@ -10050,7 +12169,25 @@ function summarizeFsckMissing(text) {
     if (line === "") continue;
     counts.set(line, (counts.get(line) ?? 0) + 1);
   }
-  return [...counts.entries()].map(([line, n]) => n > 1 ? `${line} (\xD7${n})` : line).join("\n");
+  return [...counts.entries()].map(([line, n2]) => n2 > 1 ? `${line} (\xD7${n2})` : line).join("\n");
+}
+function countLines(field) {
+  return (field ?? "").split("\n").filter((l) => l.trim() !== "").length;
+}
+function repairRefetchLine(refetched, pending) {
+  const parts = [];
+  if (refetched > 0) parts.push(` Downloaded ${refetched === 1 ? "it" : `${refetched} of them`} again from the remote.`);
+  if (pending > 0) {
+    parts.push(
+      ` ${pending === 1 ? "One" : String(pending)} could not be downloaded again because the remote cannot be reached; git fetches ` + (pending === 1 ? "it" : "them") + " when the device is online, and until then some actions (unstage, reset) ask for the network."
+    );
+  }
+  return parts.join("");
+}
+function hiddenPutBackLine(total) {
+  const n2 = Number(total ?? "0");
+  if (!Number.isFinite(n2) || n2 <= 0) return "";
+  return ` ${n2 === 1 ? "1 hidden file was" : `${n2} hidden files were`} put back as in the last commit (nothing on disk changed).`;
 }
 
 // src/git/pathLimits.ts
@@ -10103,18 +12240,164 @@ function proposeRename(path, taken) {
   let base = truncateToBytes(stem, byteBudget).slice(0, charBudget).trimEnd();
   if (base === "") base = "untitled";
   let candidate = `${dir}${base}${ext}`;
-  for (let n = 2; taken.has(candidate) || candidate === path; n++) {
-    candidate = `${dir}${base} ${n}${ext}`;
-    if (n > 99) return null;
+  for (let n2 = 2; taken.has(candidate) || candidate === path; n2++) {
+    candidate = `${dir}${base} ${n2}${ext}`;
+    if (n2 > 99) return null;
   }
   return candidate;
 }
 
+// src/git/branches.ts
+function parseBranchList(raw) {
+  const local = [];
+  const remote = [];
+  for (const line of raw.split(/\r?\n/)) {
+    const [refname = "", hash = "", upstream = "", head = "", date = ""] = line.split("	");
+    if (refname.startsWith("refs/heads/")) {
+      local.push({ name: refname.slice(11), hash, upstream, current: head.trim() === "*", date });
+    } else if (refname.startsWith("refs/remotes/")) {
+      const ref = refname.slice(13);
+      const slash = ref.indexOf("/");
+      if (slash === -1 || ref.endsWith("/HEAD")) continue;
+      remote.push({ ref, name: ref.slice(slash + 1), hash, date });
+    }
+  }
+  local.sort((a, b) => Number(b.current) - Number(a.current) || a.name.localeCompare(b.name));
+  const names = new Set(local.map((b) => b.name));
+  const seen = /* @__PURE__ */ new Set();
+  const remoteOnly = remote.filter((b) => !names.has(b.name) && !seen.has(b.name) && seen.add(b.name) !== void 0).sort((a, b) => a.name.localeCompare(b.name));
+  return { local, remoteOnly };
+}
+function branchNameProblem(name, existing) {
+  if (name === "") return "Enter a name.";
+  if (name.length > 100) return "The name is longer than 100 characters.";
+  if (!/^[A-Za-z0-9]/.test(name)) return "The name starts with a letter or a digit.";
+  if (!/^[A-Za-z0-9._/-]*$/.test(name)) return "Use letters, digits, dots, dashes, underscores and slashes only.";
+  if (name.includes("..") || name.endsWith(".lock") || name.endsWith("/") || name.includes("//")) {
+    return "Git does not accept this name.";
+  }
+  if (existing.includes(name)) return "A branch with this name already exists.";
+  return "";
+}
+
+// src/ui/BranchesModal.ts
+var import_obsidian18 = require("obsidian");
+var BranchesModal = class extends import_obsidian18.Modal {
+  constructor(app, actions) {
+    super(app);
+    this.actions = actions;
+    this.list = null;
+    this.busy = false;
+  }
+  onOpen() {
+    this.modalEl.addClass("ngb-modal", "ngb-branches-modal");
+    this.titleEl.setText("Branches");
+    this.contentEl.createEl("p", { cls: "ngb-settings-note", text: "Reading the branches\u2026" });
+    void this.run(() => this.actions.load());
+  }
+  onClose() {
+    this.contentEl.empty();
+  }
+  /** One change at a time; a null answer keeps the list that is on screen. */
+  async run(change) {
+    if (this.busy) return;
+    this.busy = true;
+    this.render();
+    const next = await change();
+    this.busy = false;
+    if (next !== null) this.list = next;
+    this.render();
+  }
+  render() {
+    const c = this.contentEl;
+    c.empty();
+    const list = this.list;
+    if (list === null) {
+      c.createEl("p", {
+        cls: "ngb-settings-note",
+        text: this.busy ? "Reading the branches\u2026" : "The branches could not be read."
+      });
+      return;
+    }
+    const button = (row, label2, onClick, danger = false) => {
+      const btn = row.createEl("button", { text: label2, cls: danger ? "mod-warning" : "" });
+      btn.disabled = this.busy;
+      btn.addEventListener("click", onClick);
+    };
+    const section = (title) => {
+      c.createEl("h4", { cls: "ngb-branches-heading", text: title });
+      return c.createDiv({ cls: "ngb-branches-list" });
+    };
+    const local = section("On this device");
+    for (const b of list.local) {
+      const row = local.createDiv({ cls: "ngb-branch-row" });
+      const names = row.createDiv({ cls: "ngb-branch-names" });
+      names.createDiv({ cls: "ngb-branch-name", text: b.name });
+      names.createDiv({
+        cls: "ngb-settings-note",
+        text: b.current ? b.upstream !== "" ? `You are here. Follows ${b.upstream}.` : "You are here. Follows no branch of the remote." : b.upstream !== "" ? `Follows ${b.upstream}.` : "Follows no branch of the remote."
+      });
+      if (b.current) {
+        if (b.upstream === "") {
+          button(row.createDiv({ cls: "ngb-branch-actions" }), "Publish", () => void this.run(() => this.actions.publish()));
+        }
+        continue;
+      }
+      const acts = row.createDiv({ cls: "ngb-branch-actions" });
+      button(acts, "Switch", () => void this.run(() => this.actions.switchTo(b.name)));
+      button(acts, "Merge", () => void this.run(() => this.actions.merge(b.name)));
+      button(acts, "Delete", () => void this.run(() => this.actions.remove(b.name)), true);
+    }
+    if (list.local.length === 0) {
+      local.createEl("p", { cls: "ngb-settings-note", text: "No branch yet: the repository has no commit." });
+    }
+    if (list.remoteOnly.length > 0) {
+      const remote = section("On the remote only");
+      for (const b of list.remoteOnly) {
+        const row = remote.createDiv({ cls: "ngb-branch-row" });
+        const names = row.createDiv({ cls: "ngb-branch-names" });
+        names.createDiv({ cls: "ngb-branch-name", text: b.name });
+        names.createDiv({ cls: "ngb-settings-note", text: `As of the last fetch: ${b.ref}.` });
+        const acts = row.createDiv({ cls: "ngb-branch-actions" });
+        button(acts, "Switch", () => void this.run(() => this.actions.switchTo(b.name, b.ref)));
+        button(acts, "Merge", () => void this.run(() => this.actions.merge(b.name, b.ref)));
+      }
+    }
+    c.createEl("h4", { cls: "ngb-branches-heading", text: "New branch" });
+    const form = c.createDiv({ cls: "ngb-branch-new" });
+    const input = form.createEl("input", { type: "text", cls: "ngb-branch-input" });
+    input.placeholder = "feature/new-idea";
+    input.setAttribute("aria-label", "Name of the new branch");
+    input.disabled = this.busy;
+    const note2 = c.createDiv({ cls: "ngb-invalid" });
+    const submit = () => {
+      const name = input.value.trim();
+      const problem = branchNameProblem(
+        name,
+        list.local.map((b) => b.name)
+      );
+      if (problem !== "") {
+        note2.setText(problem);
+        return;
+      }
+      void this.run(() => this.actions.create(name));
+    };
+    button(form, "Create and switch", submit);
+    input.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") submit();
+    });
+    c.createEl("p", {
+      cls: "ngb-settings-note",
+      text: "The new branch starts from the commit you are on and exists on this device until you push it."
+    });
+  }
+};
+
 // src/ui/RunnerOutputView.ts
-var import_obsidian16 = require("obsidian");
+var import_obsidian19 = require("obsidian");
 var NGB_OUTPUT_VIEW = "native-git-bridge-output";
 var NGB_OUTPUT_ICON = "terminal";
-var RunnerOutputView = class extends import_obsidian16.ItemView {
+var RunnerOutputView = class extends import_obsidian19.ItemView {
   constructor(leaf, actions) {
     super(leaf);
     this.actions = actions;
@@ -10126,13 +12409,10 @@ var RunnerOutputView = class extends import_obsidian16.ItemView {
     this.cancelBtn = null;
     this.refreshBtn = null;
     this.wrapBtn = null;
-    // Named to collide with NOTHING on the base classes: a field here was once
-    // called `open`, it shadowed an untyped runtime member of Obsidian's view
-    // chain, and the panel rendered black — constructor run, `onOpen` never
-    // called. tsc cannot see that class of fault; prefix everything.
+    // Prefix fields to avoid shadowing inherited Obsidian methods.
     this.outTab = "current";
     this.tabBtns = /* @__PURE__ */ new Map();
-    /** The panel body — the ONE scroller; the console field has none of its own. */
+    /** The panel body: the ONE scroller; the console field has none of its own. */
     this.panelBodyEl = null;
     this.last = null;
     /** True while a snapshot is being gathered, so ticks cannot overlap. */
@@ -10192,13 +12472,13 @@ Retrying every second.`
     const body = c.createDiv({ cls: "ngb-sv-body" });
     this.panelBodyEl = body;
     const footBar = c.createDiv({ cls: "ngb-sv-footbar" });
-    const mobile = import_obsidian16.Platform.isPhone;
+    const mobile = import_obsidian19.Platform.isPhone;
     const bar = (mobile ? footBar : headEl).createDiv({ cls: "ngb-sv-toolbar" });
     this.tabBtns.clear();
     const tabBtn = (tab, icon, label2) => {
       const b = bar.createEl("button", { cls: "clickable-icon ngb-sv-icon ngb-out-tab" });
       b.setAttribute("aria-label", label2);
-      (0, import_obsidian16.setIcon)(b, icon);
+      (0, import_obsidian19.setIcon)(b, icon);
       b.addEventListener("click", () => this.setTab(tab));
       this.tabBtns.set(tab, b);
     };
@@ -10209,7 +12489,7 @@ Retrying every second.`
     bar.createDiv({ cls: "ngb-out-tab-sep" });
     const wrapBtn = bar.createEl("button", { cls: "clickable-icon ngb-sv-icon" });
     wrapBtn.setAttribute("aria-label", "Wrap long lines");
-    (0, import_obsidian16.setIcon)(wrapBtn, "wrap-text");
+    (0, import_obsidian19.setIcon)(wrapBtn, "wrap-text");
     wrapBtn.addEventListener("click", () => {
       void (async () => {
         try {
@@ -10222,7 +12502,7 @@ Retrying every second.`
     this.wrapBtn = wrapBtn;
     const refreshBtn = bar.createEl("button", { cls: "clickable-icon ngb-sv-icon" });
     refreshBtn.setAttribute("aria-label", "Read the output again now");
-    (0, import_obsidian16.setIcon)(refreshBtn, "refresh-cw");
+    (0, import_obsidian19.setIcon)(refreshBtn, "refresh-cw");
     refreshBtn.addEventListener("click", () => void this.tick());
     this.refreshBtn = refreshBtn;
     const strip2 = headEl.createDiv({ cls: "ngb-sv-strip" });
@@ -10231,18 +12511,18 @@ Retrying every second.`
       cls: "clickable-icon ngb-sv-icon ngb-sv-icon-warn ngb-sv-cancel-slot"
     });
     cancel.setAttribute("aria-label", "Cancel current operation");
-    (0, import_obsidian16.setIcon)(cancel, "x");
+    (0, import_obsidian19.setIcon)(cancel, "x");
     cancel.addEventListener("click", () => this.actions.cancel());
     this.cancelBtn = cancel;
     this.headlineEl = stripLeft.createSpan({ cls: "ngb-sv-progress-text" });
     const stripRight = strip2.createDiv({ cls: "ngb-sv-strip-right" });
     const histBtn = stripRight.createEl("button", { cls: "clickable-icon ngb-sv-icon" });
     histBtn.setAttribute("aria-label", "Repository history");
-    (0, import_obsidian16.setIcon)(histBtn, "history");
+    (0, import_obsidian19.setIcon)(histBtn, "history");
     histBtn.addEventListener("click", () => this.actions.openHistoryPanel());
     const statusBtn = stripRight.createEl("button", { cls: "clickable-icon ngb-sv-icon" });
     statusBtn.setAttribute("aria-label", "Git panel");
-    (0, import_obsidian16.setIcon)(statusBtn, "git-branch");
+    (0, import_obsidian19.setIcon)(statusBtn, "git-branch");
     statusBtn.addEventListener("click", () => this.actions.openStatusPanel());
     this.streamBox = body.createEl("pre", { cls: "ngb-out-stream" });
     this.streamEl = this.streamBox.createEl("code");
@@ -10324,7 +12604,7 @@ Retrying every second.`
         if (warn) v.addClass("ngb-out-fact-warn");
       };
       if (running) {
-        row("Request", s.requestId ?? "\u2014");
+        row("Request", s.requestId ?? "-");
         row("Budget", `${s.timeoutSeconds}s`);
         row(
           "Companion",
@@ -10335,7 +12615,7 @@ Retrying every second.`
         if (s.stream === "" && s.elapsedSeconds > 20) {
           row(
             "Nothing yet",
-            "the runner may be waiting for its lock \u2014 see the runner log below",
+            "the runner may be waiting for its lock: see the runner log below",
             true
           );
         }
@@ -10357,7 +12637,7 @@ Retrying every second.`
       return s.past.map((p) => `\u2500\u2500 ${p.action} \xB7 ${p.id} \u2500\u2500
 ${p.text}`).join("\n\n");
     }
-    return s.stream !== "" ? s.stream : running ? "Waiting for the runner to say something.\n\nA request that has only just been written shows nothing for a second or two. If this stays empty, the runner has not picked the request up \u2014 the facts below say whether it was even asked to." : "Nothing is running.\n\nThe last operation's output stays here until the next one starts.";
+    return s.stream !== "" ? s.stream : running ? "Waiting for the runner to say something.\n\nA request that has only just been written shows nothing for a second or two. If this stays empty, the runner has not picked the request up: the facts below say whether it was even asked to." : "Nothing is running.\n\nThe last operation's output stays here until the next one starts.";
   }
 };
 
@@ -10366,6 +12646,7 @@ var DEFAULT_SHARED_PREFS = {
   showStatusBar: true,
   showRibbonIcon: true,
   wrapDiffLines: false,
+  sideBySideDiff: false,
   wrapOutputLines: false,
   showInvisibles: false,
   keepLineSelection: false,
@@ -10379,6 +12660,9 @@ var DEFAULT_SHARED_PREFS = {
   commitTemplatesSeeded: false,
   commitDateFormat: DEFAULT_COMMIT_DATE_FORMAT,
   treeView: false,
+  historyGraph: false,
+  historyAllBranches: false,
+  historyRemotes: false,
   customColors: false,
   colorsLight: { ...DEFAULT_COLORS.light },
   colorsDark: { ...DEFAULT_COLORS.dark }
@@ -10409,7 +12693,7 @@ var MARKER_KEY = "active-op";
 var REPAIR_JOB_KEY = "repair-job";
 var LAST_SYNC_KEY = "last-sync";
 var RECENT_COMMIT_MESSAGES_KEY = "recent-commit-messages";
-var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
+var NativeGitBridgePlugin = class extends import_obsidian20.Plugin {
   constructor() {
     super(...arguments);
     this.sharedPrefs = { ...DEFAULT_SHARED_PREFS };
@@ -10439,14 +12723,13 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
     );
     this.activeCancel = null;
     /**
-     * Every request currently in flight, oldest first (insertion order).
-     *
-     * Two read-only requests may overlap on purpose: only a mutation takes the
-     * lock, and the runner drains its queue one at a time regardless. The
-     * display, though, has one slot for the action, the path, the progress line
-     * and the cancel token — so a teardown needs to know what else is running
-     * before it empties them.
+     * Preserve insertion order for overlapping reads. Queue cleanup must account
+     * for every outstanding request.
      */
+    /** The modification time of main.js last read, so an unchanged file is not read again. */
+    this.selfUpdateMtime = 0;
+    /** The build on disk already announced or being reloaded into: once per build. */
+    this.selfUpdateSeen = "";
     this.inFlight = /* @__PURE__ */ new Map();
     /**
      * How the last finished operation ended, for the output panel.
@@ -10494,6 +12777,8 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
     this.confirmedSignTable = /* @__PURE__ */ new Map();
     this.statusPollId = null;
     this.periodicSyncId = null;
+    this.nextPeriodicSyncAt = null;
+    this.lastPeriodicSyncTickAt = null;
     /**
      * Ask Termux to pair THIS vault, without re-running the installer.
      *
@@ -10509,18 +12794,8 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
     this.pairingPollMs = 500;
     this.pairingWaitMs = PAIRING_WAIT_MS;
     /**
-     * The vault is one folder of a larger repository (a documentation folder in
-     * a code repository, ADR-003). A claim cannot point upward — a file on
-     * shared storage naming an ancestor could name any directory on the phone
-     * (threat model T13) — so the choice travels to the INSTALLER instead: the
-     * plugin writes `runtime/setup.json` saying how many folders up the
-     * repository is, and the one command the user pastes into Termux anyway
-     * (the runner install) finds the vault, reads the file, prints both
-     * absolute paths and asks the user to confirm them at the terminal before
-     * pairing. The runner never reads this file. The repository need not exist
-     * yet: the installer pairs the folder for bootstrap and Create / Clone here
-     * then land the repository above the vault. Nothing here needs git
-     * knowledge, and nothing beyond that one paste happens in Termux.
+     * For a repository above the vault, let the installer confirm both paths in
+     * one terminal session.
      */
     /** Folders between this vault and its repository per a pending setup intent; 0 when none. */
     this.setupIntentAbove = 0;
@@ -10545,12 +12820,7 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
     this.remoteKnown = false;
     /** Remote URL of the repository as of the last status (already redacted by the runner). */
     this.lastRemoteUrl = "";
-    /**
-     * Where the vault sits relative to the repository, as the runner reports it.
-     * Absent means they coincide, which is every installation before this and
-     * every runner too old to report it — so the default is not a placeholder,
-     * it is the correct answer for the overwhelming majority of vaults.
-     */
+    /** Older runners omit the offset when the vault and repository roots coincide. */
     this.rootOffset = ROOTS_COINCIDE;
     /** One `exclude-add` per session at most; the runner's own add is idempotent. */
     this.trashExcludeChecked = false;
@@ -10581,12 +12851,25 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
     /** In-memory caches so the file context menu can decide add-vs-remove synchronously. */
     this.gitignoreLines = [];
     this.excludeLines = [];
+    // ------------------------------------------------------------ submodules
+    /** Set before a pull, sync or clone; the status it brings back may then say "Update submodules". */
+    this.submoduleHintArmed = false;
     /** True while one status is being taken in, so its parts do not each redraw the settings. */
     this.absorbingStatus = false;
     /** Sets of no-longer-hidden protected paths already asked about this session. */
     this.sparseReconcileOffered = /* @__PURE__ */ new Set();
+    /** The host of the remote that last refused for want of a login. */
+    this.lastLoginHost = "";
+    /** One notice per run of automatic pushes refused for size; a push that succeeds clears it. */
+    this.sizeRefusalNoticed = false;
+    /** Whether the last automatic sync was held back for size; one notice until a sync commits again. */
+    this.largeAutoNoticed = false;
     /** ngb-rescue branches as of the last status; what the palette command offers. */
     this.lastRescueBranches = [];
+    /** The two ends of a merge in progress, from the last first page of the extended log. */
+    this.historyMerge = null;
+    /** What the last status said about a merge in progress; null before the first one. */
+    this.mergeSeen = null;
   }
   async onload() {
     this.store = new DeviceLocalSettingsStore(getLocalStorageBackend(), this.resolveScopeId());
@@ -10640,6 +12923,7 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
         toggleTree: () => void this.setSharedPref({ treeView: !this.sharedPrefs.treeView }),
         folderAction: (group, folderPath, kind) => this.folderAction(group, folderPath, kind),
         openHistory: () => void this.openHistoryPanel(),
+        openBranches: () => this.cmdBranches(),
         createRepository: () => void this.startRepositoryFromPanel("create"),
         cloneRepository: () => void this.startRepositoryFromPanel("clone"),
         addRemote: () => this.promptSetRemote(),
@@ -10660,13 +12944,13 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
         openOutput: () => void this.openOutputPanel(),
         showChangeWords: () => this.sharedPrefs.showChangeWords,
         fileMenu: (p, group, pos) => {
-          const menu = new import_obsidian17.Menu();
+          const menu = new import_obsidian20.Menu();
           this.buildGitMenu(menu, p, group);
           menu.showAtPosition(pos);
         },
         groupAction: (group, kind) => this.groupAction(group, kind),
         groupMenu: (group, pos) => {
-          const menu = new import_obsidian17.Menu();
+          const menu = new import_obsidian20.Menu();
           this.buildGroupMenu(menu, group);
           menu.showAtPosition(pos);
         }
@@ -10679,10 +12963,10 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
         openDiffAtCommit: (file, entry2) => void this.openCommitDiff(file, entry2),
         openFile: (p) => this.openRepoFile(p),
         // Long press / right click on a file row: the file-at-commit menu
-        // (restore, view as of the commit, diff, history, copy) — the same
+        // (restore, view as of the commit, diff, history, copy): the same
         // answers the file-history panel gives for the same file.
         fileMenu: (file, entry2, pos) => {
-          const menu = new import_obsidian17.Menu();
+          const menu = new import_obsidian20.Menu();
           this.addMenuEntries(menu, {
             kind: "file-at-commit",
             path: file.path,
@@ -10698,7 +12982,28 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
         openOutput: () => void this.openOutputPanel(),
         treeView: () => this.sharedPrefs.treeView,
         toggleTree: () => void this.setSharedPref({ treeView: !this.sharedPrefs.treeView }),
-        openStatusPanel: () => void this.openStatusPanel(),
+        graph: {
+          on: () => this.sharedPrefs.historyGraph,
+          allBranches: () => this.sharedPrefs.historyAllBranches,
+          remotes: () => this.sharedPrefs.historyRemotes,
+          toggle: () => void this.setHistoryPref({ historyGraph: !this.sharedPrefs.historyGraph }),
+          toggleAllBranches: () => void this.setHistoryPref({ historyAllBranches: !this.sharedPrefs.historyAllBranches }),
+          toggleRemotes: () => void this.setHistoryPref({ historyRemotes: !this.sharedPrefs.historyRemotes }),
+          openBranches: () => this.cmdBranches(),
+          merge: () => this.historyMerge === null ? null : {
+            head: this.historyMerge.head,
+            mergeHead: this.historyMerge.mergeHead,
+            // The log's own count first: a status may be older than the
+            // merge, or not read at all. Null when neither knows.
+            conflicts: this.historyMerge.conflicts ?? (this.lastStatus?.mergeInProgress ? this.lastStatus.status.conflicted.length : null)
+          }
+        },
+        // From the merge row: the panel may never have read a status, and
+        // the conflicts are what the user came for.
+        openStatusPanel: () => {
+          void this.openStatusPanel();
+          void this.cmdStatus(true);
+        },
         rowsPerGroup: () => this.deviceSettings.rowsPerGroup
       })
     );
@@ -10735,6 +13040,7 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
           ).open();
         }),
         wrapLines: () => this.sharedPrefs.wrapDiffLines,
+        sideBySide: () => this.sharedPrefs.sideBySideDiff,
         showInvisibles: () => this.sharedPrefs.showInvisibles,
         inlineUnit: () => this.sharedPrefs.inlineDiffUnit,
         keepLineSelection: () => this.sharedPrefs.keepLineSelection,
@@ -10805,14 +13111,129 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
       this.registerVaultListeners();
       this.explorerSigns.schedule();
       void this.startupChecks();
+      this.watchOwnFiles();
     });
     this.registerAutomaticActions();
   }
   /**
-   * Right-click / long-tap entries on files and folders: stage/unstage,
-   * .gitignore, sparse hide/show, .git/info/exclude. All decisions come from
-   * in-memory caches (last status, .gitignore, exclude list) because menu
-   * building is synchronous — no Termux round trip here.
+   * Detect a replaced main.js even when its version stays the same. Check the
+   * modification time before reading it again.
+   */
+  watchOwnFiles() {
+    const dir = this.manifest.dir;
+    if (dir === void 0 || dir === "") return;
+    const main = `${dir}/main.js`;
+    let soon = null;
+    const check = () => void this.checkOwnBuild(main);
+    const vault = this.app.vault;
+    this.registerEvent(
+      vault.on("raw", (path) => {
+        if (path !== main && path !== `${dir}/manifest.json`) return;
+        if (soon !== null) window.clearTimeout(soon);
+        soon = window.setTimeout(check, 2e3);
+      })
+    );
+    this.register(() => {
+      if (soon !== null) window.clearTimeout(soon);
+    });
+    this.registerInterval(window.setInterval(check, SELF_UPDATE_CHECK_SECONDS * 1e3));
+    check();
+  }
+  async checkOwnBuild(main) {
+    const adapter = this.app.vault.adapter;
+    let text;
+    try {
+      const st = await adapter.stat(main);
+      if (st === null || st.mtime === this.selfUpdateMtime) return;
+      this.selfUpdateMtime = st.mtime;
+      text = await adapter.read(main);
+    } catch {
+      return;
+    }
+    const verdict = compareBuilds(BUILD_STAMP, readBuildStamp(text));
+    if (verdict.kind !== "differs" || verdict.onDisk === this.selfUpdateSeen) return;
+    this.selfUpdateSeen = verdict.onDisk;
+    if (this.selfStore("get") === verdict.onDisk) {
+      this.log.add(
+        "warn",
+        "plugin",
+        `main.js on disk says build ${verdict.onDisk}, but after a reload into it build ${verdict.running} runs; not reloading again. Restart Obsidian or reinstall the plugin.`
+      );
+      return;
+    }
+    this.log.add(
+      "info",
+      "plugin",
+      `main.js on disk is build ${verdict.onDisk} (${verdict.newer ? "newer" : "older"}), running ${verdict.running}.`
+    );
+    if (this.deviceSettings.reloadWhenUpdatedOnDisk) {
+      this.reloadSelfWhenIdle(verdict.onDisk);
+      return;
+    }
+    const frag = document.createDocumentFragment();
+    const msg = document.createElement("div");
+    msg.textContent = verdict.newer ? `Native Git Bridge was updated in this vault (build ${verdict.onDisk}); the one running is build ${verdict.running}. Reload it to use the new one.` : `The Native Git Bridge files in this vault are an older build (${verdict.onDisk}) than the one running (${verdict.running}), probably from a pull. Reloading runs the files in the vault.`;
+    const btn = document.createElement("button");
+    btn.textContent = "Reload plugin";
+    frag.append(msg, btn);
+    const notice = new import_obsidian20.Notice(frag, 0);
+    btn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      notice.hide();
+      this.reloadSelfWhenIdle(verdict.onDisk);
+    });
+  }
+  /**
+   * The build the last self-reload went to, kept across the reload in
+   * Obsidian's vault-scoped local storage; the loop guard of checkOwnBuild.
+   */
+  selfStore(op, value = "") {
+    const app = this.app;
+    const key = `${STORAGE_PREFIX}:selfReloadTo`;
+    try {
+      if (op === "set") {
+        app.saveLocalStorage?.(key, value);
+        return value;
+      }
+      return app.loadLocalStorage?.(key) ?? null;
+    } catch {
+      return null;
+    }
+  }
+  /** Reload once nothing is running; asks again every few seconds until then. */
+  reloadSelfWhenIdle(build) {
+    const attempt = () => {
+      if (this.selfUpdateSeen !== build) return;
+      if (!mayReloadNow({ requestsInFlight: this.inFlight.size, operationActive: this.lock.active !== null })) {
+        const t = window.setTimeout(attempt, 5e3);
+        this.register(() => window.clearTimeout(t));
+        return;
+      }
+      void this.reloadSelf();
+    };
+    attempt();
+  }
+  /**
+   * Disabling unloads this instance and saves its views. Enabling reads the
+   * replacement main.js from disk.
+   */
+  async reloadSelf() {
+    const plugins = this.app.plugins;
+    if (plugins === void 0) return;
+    const id = this.manifest.id;
+    this.log.add("info", "plugin", "Reloading to run the build on disk.");
+    this.selfStore("set", this.selfUpdateSeen);
+    try {
+      await plugins.loadManifests?.();
+      await plugins.disablePlugin(id);
+      await plugins.enablePlugin(id);
+    } catch (e) {
+      new import_obsidian20.Notice(`Native Git Bridge could not reload itself: ${String(e)}. Restart Obsidian to use the new build.`);
+    }
+  }
+  /**
+   * Build the file menu synchronously from cached status. Opening it must not
+   * wait for Termux.
    */
   registerFileMenu() {
     this.registerEvent(
@@ -10837,12 +13258,7 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
     const scope = kind === "folder" ? { kind: "folder", path: p, group, count: this.pathsUnder(p, group).length } : { kind: "file", path: p, group };
     this.addMenuEntries(menu, scope);
   }
-  /**
-   * The path as this DEVICE spells it, from the repository path hint in
-   * settings ("Copy path (from system root)"), or null while the hint is
-   * unset — the entry is not offered then, because a guessed root is worse
-   * than no entry.
-   */
+  /** Omit Copy path when the device's absolute repository root is unknown. */
   absolutePathOf(rel) {
     const root = this.vaultPathOnDevice();
     if (root === null) return null;
@@ -10881,9 +13297,9 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
     return long ? "enabled (companion app)" : "companion app";
   }
   /**
-   * Whether a request can leave this device at all. The master switch is off
-   * on every new device and on every new computer, and nothing automatic
-   * runs until its user switches it on. Android needs its pairing as well.
+   * Whether a request can leave this device at all. The master switch is on
+   * from the start and kept per device; while it is off nothing automatic
+   * runs. Android needs its pairing as well.
    */
   bridgeReady() {
     const s = this.deviceSettings;
@@ -10910,6 +13326,7 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
       absolutePathAvailable: this.absolutePathOf(".") !== null
     });
     const head = this.sharedPrefs.showMenuHeader ? menuHeader(scope) : null;
+    const submoduleMenu = scope.kind === "file" || scope.kind === "folder";
     if (head !== null) {
       menu.addItem((i) => {
         const frag = createFragment((f) => {
@@ -10921,6 +13338,7 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
       });
       menu.addSeparator();
     }
+    if (submoduleMenu) this.addSubmoduleEntries(menu, path);
     for (const e of entries) {
       menu.addItem((i) => {
         i.setTitle(e.title).setIcon(e.icon);
@@ -10962,17 +13380,17 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
           const url = remoteFileUrl(this.lastRemoteUrl, scope.path, scope.hash);
           if (url !== null) {
             void navigator.clipboard.writeText(url);
-            new import_obsidian17.Notice("Remote link copied.");
+            new import_obsidian20.Notice("Remote link copied.");
           }
           return;
         }
         case "copy-path":
           void navigator.clipboard.writeText(scope.path);
-          new import_obsidian17.Notice("Path copied.");
+          new import_obsidian20.Notice("Path copied.");
           return;
         case "copy-path-absolute":
           void navigator.clipboard.writeText(this.absolutePathOf(scope.path) ?? scope.path);
-          new import_obsidian17.Notice("Absolute path copied.");
+          new import_obsidian20.Notice("Absolute path copied.");
           return;
         default:
           return;
@@ -11010,17 +13428,17 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
         return;
       case "open-external": {
         const inVault = this.vaultPathOf(path);
-        if (inVault === null) new import_obsidian17.Notice(this.outsideVaultMessage(path));
+        if (inVault === null) new import_obsidian20.Notice(this.outsideVaultMessage(path));
         else this.openWithDefaultApp(inVault);
         return;
       }
       case "copy-path":
         void navigator.clipboard.writeText(path);
-        new import_obsidian17.Notice("Path copied.");
+        new import_obsidian20.Notice("Path copied.");
         return;
       case "copy-path-absolute":
         void navigator.clipboard.writeText(this.absolutePathOf(path) ?? path);
-        new import_obsidian17.Notice("Absolute path copied.");
+        new import_obsidian20.Notice("Absolute path copied.");
         return;
       case "abort-merge":
         void this.cmdAbortMerge();
@@ -11083,11 +13501,8 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
     ).open();
   }
   /**
-   * Obsidian reported a vault change since the last successful sync — inside
-   * the repository and outside the protected paths. The freshest evidence the
-   * periodic sync's gate has (`localWorkPending`); cleared by a sync that
-   * pushed, never by a commit, because a commit the remote does not have is
-   * still work to send.
+   * Track edits inside the repository but outside protected paths. Unpushed
+   * commits also count as pending work.
    */
   get editsSinceSync() {
     return this.editCount > this.editsSyncedUpTo;
@@ -11122,7 +13537,7 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
       const inRepo = paths.map(counts);
       if (inRepo.every((p) => p === null)) return;
       this.editCount++;
-      if (f instanceof import_obsidian18.TFolder) return;
+      if (f instanceof import_obsidian21.TFolder) return;
       const eligible = inRepo.map((p) => p !== null && !this.ignoredByRules(p));
       let guess = event;
       if (event.kind === "rename") {
@@ -11151,7 +13566,7 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
   /**
    * (Re)start the status auto-refresh timer (Settings → "Auto-refresh
    * status"). Fires only while the status panel exists, Obsidian is visible
-   * and nothing is in flight — every refresh is a Termux round trip.
+   * and nothing is in flight: every refresh is a Termux round trip.
    */
   restartStatusPoll() {
     if (this.statusPollId !== null) {
@@ -11183,6 +13598,7 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
     if (document.visibilityState === "hidden") return;
     if (this.lock.active || this.runningAction !== null) return;
     if (this.app.workspace.getLeavesOfType(NGB_STATUS_VIEW).length === 0) return;
+    if (syncTickIsNear(Date.now(), this.nextPeriodicSyncAt, this.lastPeriodicSyncTickAt)) return;
     await this.cmdStatus(true);
   }
   /** Restart the periodic timer when its setting changes. */
@@ -11191,11 +13607,16 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
       window.clearInterval(this.periodicSyncId);
       this.periodicSyncId = null;
     }
+    this.nextPeriodicSyncAt = null;
     const minutes = Math.floor(this.deviceSettings.periodicSyncMinutes);
     if (!Number.isFinite(minutes) || minutes <= 0) return;
+    const everyMs = minutes * 6e4;
+    this.nextPeriodicSyncAt = Date.now() + everyMs;
     this.periodicSyncId = window.setInterval(() => {
+      this.lastPeriodicSyncTickAt = Date.now();
+      this.nextPeriodicSyncAt = this.lastPeriodicSyncTickAt + everyMs;
       void this.maybeAutoSync("periodic");
-    }, minutes * 6e4);
+    }, everyMs);
     this.registerInterval(this.periodicSyncId);
   }
   registerAutomaticActions() {
@@ -11244,10 +13665,8 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
     await this.cmdSync(this.renderedSlotMessage("auto-commit"), true);
   }
   /**
-   * Queue a sync request without waiting (used only when leaving the
-   * foreground). `moment` is which signal fired it — logged, because the
-   * device's log is the only place that shows whether the blur path wins the
-   * race against onStop.
+   * Queue without waiting on background transitions. Log which signal arrived
+   * before Android stopped the activity.
    */
   async queueSyncAndForget(moment = "hide") {
     const s = this.deviceSettings;
@@ -11261,7 +13680,10 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
     this.lastAutoSyncMs = Date.now();
     try {
       const args = { protectedPaths: this.effectiveProtectedPaths() };
-      if (action === "sync" || action === "commit") args["message"] = this.renderedSlotMessage("sync-on-close");
+      if (action === "sync" || action === "commit") {
+        args["message"] = this.renderedSlotMessage("sync-on-close");
+        Object.assign(args, largeCommitArgs(this.deviceSettings, false));
+      }
       const req = createRequest(action, args, s.authToken, s.opTimeoutSeconds);
       this.makeTransport().trigger(req.id, { quiet: true });
       await this.client.submit(req);
@@ -11293,16 +13715,13 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
     this.notify(message);
   }
   /**
-   * Route a short informational message according to the device setting.
-   * Failures never go through here — they always surface as a modal.
-   *
-   * Note: an Obsidian plugin cannot raise native Android toasts; the choices are
-   * an in-app notice, the status panel, or the log only.
+   * Apply the display preference only to informational messages. Failures remain
+   * visible.
    */
   notify(message) {
     const mode = this.deviceSettings.notificationMode;
     this.log.add("info", "notify", message);
-    if (mode === "notice") new import_obsidian17.Notice(message);
+    if (mode === "notice") new import_obsidian20.Notice(message);
     else if (mode === "status-only") {
       this.progressText = message;
       this.updateProgressInView(message);
@@ -11357,7 +13776,7 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
     await this.tryImportPairing();
     await this.reconcileAfterRestart();
     this.offerInterruptedRepair();
-    if (import_obsidian17.Platform.isAndroidApp && !this.deviceSettings.authToken && !this.store.getValue("setup-guide-shown")) {
+    if (import_obsidian20.Platform.isAndroidApp && !this.deviceSettings.authToken && !this.store.getValue("setup-guide-shown")) {
       this.store.setValue("setup-guide-shown", "1");
       this.openSetupGuide("First run: this device is not set up yet.");
     }
@@ -11408,7 +13827,7 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
     return disabled !== "true";
   }
   warnIfObsidianGitEnabledOnAndroid() {
-    if (!import_obsidian17.Platform.isAndroidApp) return;
+    if (!import_obsidian20.Platform.isAndroidApp) return;
     if (this.deviceSettings.suppressObsidianGitWarning) return;
     if (!this.isObsidianGitActiveOnDevice()) return;
     this.log.add("warn", "compat", "obsidian-git ACTIVE on this Android device alongside Native Git Bridge.");
@@ -11452,7 +13871,7 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
           profileId: pairing.profileId ?? this.deviceSettings.profileId,
           // The layout comes from the side that knows both directories. A
           // pairing file without the fields is an older installer, and its
-          // profile has one root — which is what empty means.
+          // profile has one root, which is what empty means.
           vaultInRepo: pairing.vaultInRepo ?? "",
           repoInVault: pairing.repoInVault ?? "",
           termuxIntegrationEnabled: true
@@ -11495,11 +13914,8 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
     }
   }
   /**
-   * A result names the profile that answered. The first one teaches this vault
-   * its own id; after that the id travels in every request and the runner
-   * rejects anything that names a different profile. A mismatch is never
-   * silently adopted — that would be the plugin re-pointing itself at another
-   * vault's repository.
+   * Learn the profile ID from the first result. Reject later mismatches to
+   * prevent switching repositories silently.
    */
   async learnProfileId(result) {
     const id = typeof result.profileId === "string" ? result.profileId : "";
@@ -11518,18 +13934,12 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
     );
   }
   /**
-   * `repoInVault` names a folder INSIDE this vault as the repository (ADR-003
-   * stage C); absent, the vault itself is the repository, as always. The
-   * choice is made here, at pairing, and not at "create" or "clone": the
-   * profile the runner writes carries the repository directory, and the
-   * runner never re-points a profile on a request's say-so (ADR-002). A
-   * relative, downward-only offset is the whole of what a claim may say
-   * about location — the other arrangement, a repository ABOVE the vault, is
-   * the installer's alone, where the user types both paths at a terminal.
+   * repoInVault accepts only a descendant. Pairing an ancestor requires explicit
+   * paths in the Termux installer.
    */
   async cmdPairThisVault(opts = {}) {
-    if (!import_obsidian17.Platform.isAndroidApp) {
-      new import_obsidian17.Notice("Native Git Bridge works on Android only (it delegates git to Termux).");
+    if (!import_obsidian20.Platform.isAndroidApp) {
+      new import_obsidian20.Notice("Native Git Bridge works on Android only (it delegates git to Termux).");
       return false;
     }
     const adapter = this.app.vault.adapter;
@@ -11581,7 +13991,7 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
     }
     this.log.add("info", "pairing", "Pairing request written; asking Termux to pick it up.");
     this.makeTransport().trigger(`r-${(/* @__PURE__ */ new Date()).toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z")}-pair`);
-    new import_obsidian17.Notice("Asked Termux to pair this vault\u2026");
+    new import_obsidian20.Notice("Asked Termux to pair this vault\u2026");
     const deadline = Date.now() + this.pairingWaitMs;
     for (; ; ) {
       await new Promise((r) => window.setTimeout(r, this.pairingPollMs));
@@ -11681,13 +14091,8 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
     return out2.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
   }
   /**
-   * Once a day, if a re-clone left a repository behind, say so.
-   *
-   * It is invisible (inside a dot-folder inside the config directory) and it
-   * can be hundreds of megabytes on a vault of a few thousand files. Nobody
-   * goes looking for it; the plugin that created it should be the one to
-   * mention it — once a day, never twice in a session, and never again about a
-   * copy the user has decided to keep.
+   * Remind at most once a day about a hidden backup until the user decides to
+   * keep it.
    */
   async remindAboutPreviousRepos() {
     const repos = await this.listPreviousRepos();
@@ -11707,11 +14112,11 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
   /** The reminder and the settings entry share one window. */
   showPreviousRepoModal(repos, title) {
     const root = new RuntimePaths(this.app.vault.configDir).root;
-    const total = repos.reduce((n, r) => n + r.sizeKb, 0);
+    const total = repos.reduce((n2, r) => n2 + r.sizeKb, 0);
     const lines = [
       repos.length === 1 ? "Re-cloning this vault put the repository it replaced aside instead of deleting it, because it may hold commits that exist nowhere else." : `Re-cloning this vault put ${repos.length} earlier repositories aside instead of deleting them.`,
       "",
-      ...repos.map((r) => `${r.dir} \u2014 ${describePreviousRepo(r)}${r.lastCommit ? `, last: ${r.lastCommit}` : ""}`),
+      ...repos.map((r) => `${r.dir} - ${describePreviousRepo(r)}${r.lastCommit ? `, last: ${r.lastCommit}` : ""}`),
       "",
       `Total: ${formatSize(total)}, in ${root}/`,
       "",
@@ -11745,8 +14150,8 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
     new ResultModal(this.app, title, lines, { actions }).open();
   }
   confirmDeletePreviousRepos(repos) {
-    const total = repos.reduce((n, r) => n + r.sizeKb, 0);
-    const commits = repos.reduce((n, r) => n + r.commits, 0);
+    const total = repos.reduce((n2, r) => n2 + r.sizeKb, 0);
+    const commits = repos.reduce((n2, r) => n2 + r.commits, 0);
     new ConfirmModal(
       this.app,
       {
@@ -11754,7 +14159,7 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
         body: [
           `${repos.length === 1 ? "One repository" : `${repos.length} repositories`}, ${formatSize(total)}, ${commits} commit${commits === 1 ? "" : "s"} in total.`,
           "Only the history goes: your notes are the files in the vault and are not touched.",
-          "This cannot be undone from here. Any commit that exists only in this copy \u2014 anything never pushed \u2014 is gone with it."
+          "This cannot be undone from here. Any commit that exists only in this copy, anything never pushed, is gone with it."
         ],
         confirmLabel: "Delete permanently",
         icon: "trash",
@@ -11821,8 +14226,8 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
     const path = `${new RuntimePaths(this.app.vault.configDir).root}/${SETUP_FILE}`;
     try {
       if (!await this.app.vault.adapter.exists(path)) return;
-      const n = JSON.parse(await this.app.vault.adapter.read(path)).repoAbove;
-      if (typeof n === "number" && Number.isInteger(n) && n >= 1 && n <= 8) this.setupIntentAbove = n;
+      const n2 = JSON.parse(await this.app.vault.adapter.read(path)).repoAbove;
+      if (typeof n2 === "number" && Number.isInteger(n2) && n2 >= 1 && n2 <= 8) this.setupIntentAbove = n2;
     } catch {
     }
   }
@@ -11849,18 +14254,15 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
     ).open();
   }
   /**
-   * Second question: is there a remote to clone? With a URL the installer
-   * clones in the same Termux session the paste opens — git's own credential
-   * prompt appears there if the remote needs one, and the answer is saved for
-   * the repository — so nothing is left for the plugin to fetch afterwards.
-   * Empty means "create it later from here".
+   * An empty URL defers repository creation. Otherwise the installer can clone
+   * in the same Termux session.
    */
   promptParentClone(levels) {
     new CommitMessageModal(
       this.app,
       {
         title: "Clone a remote into it?",
-        placeholder: "https://github.com/you/project.git \u2014 or leave empty",
+        placeholder: "https://github.com/you/project.git, or leave empty",
         submitLabel: "Continue",
         initial: ""
       },
@@ -11964,6 +14366,10 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
    * vault immediately.
    */
   async runSetupChoice(choice, route) {
+    if (this.bridgeKind === "direct" && this.desktop !== null) {
+      await this.runDesktopSetupChoice(choice);
+      return;
+    }
     if (route === "paste") {
       await this.writeIntentFile(intentFor(choice, this.app.vault.getName(), /* @__PURE__ */ new Date()));
       return;
@@ -12017,6 +14423,46 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
       ).open();
     });
   }
+  /**
+   * The wizard's answer on a computer: the layout is saved for this device,
+   * git looks again there, and a repository it finds is used as it is;
+   * otherwise it is created or cloned there.
+   */
+  async runDesktopSetupChoice(choice) {
+    const layout = choice.layout === "above" ? { kind: "above", levels: choice.above } : choice.layout === "inside" ? { kind: "inside", folder: choice.inside } : { kind: "vault" };
+    this.store.setValue(DESKTOP_LAYOUT_KEY, JSON.stringify(layout));
+    this.desktop.forget();
+    this.rootOffset = parseRootOffset({ vaultInRepo: "", repoInVault: layout.kind === "inside" ? layout.folder : "" });
+    this.lastStatus = null;
+    const facts = await this.desktop.discover();
+    this.log.add("info", "pairing", `Repository place on this computer: ${JSON.stringify(layout)} (${facts.repoDir || "none yet"})`);
+    if (facts.repoDir !== "") {
+      new import_obsidian20.Notice(`There is a repository there already (${facts.repoDir}); this vault now uses it.`);
+      await this.cmdStatus(false, false);
+      return;
+    }
+    if (choice.mode === "create") {
+      await this.runInitDirect();
+      return;
+    }
+    const branch = await this.chooseBranch(choice.url);
+    if (branch === null) return;
+    await this.runClone(choice.url, false, choice.lightweight ? "blob:none" : void 0, branch);
+  }
+  /** Where this computer keeps its repository, in words, for the setup window. */
+  desktopLayoutLine() {
+    const l = parseDesktopLayout(this.store.getValue(DESKTOP_LAYOUT_KEY));
+    switch (l.kind) {
+      case "auto":
+        return "Where the repository is: the nearest one above this vault, the vault's own included (not chosen yet).";
+      case "vault":
+        return "Where the repository is: this vault.";
+      case "above":
+        return l.levels === 1 ? "Where the repository is: the folder that contains this vault." : `Where the repository is: ${l.levels} folders above this vault.`;
+      case "inside":
+        return `Where the repository is: the folder ${l.folder} inside this vault.`;
+    }
+  }
   /** Create the repository on `main`, the vault's files staged and nothing committed. */
   async runInitDirect() {
     const result = await this.runOperation("init-repo", {
@@ -12050,7 +14496,8 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
     new SetupWizardModal(this.app, {
       vaultName: this.app.vault.getName(),
       configDir: this.app.vault.configDir,
-      paired: this.deviceSettings.authToken !== "",
+      paired: this.bridgeKind === "direct" || this.deviceSettings.authToken !== "",
+      desktop: this.bridgeKind === "direct",
       onDone: (choice, route) => void this.runSetupChoice(choice, route),
       onAdvanced: () => void this.cmdSetupRepositoryAdvanced()
     }).open();
@@ -12065,7 +14512,7 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
    */
   async cmdHideOutsideVault() {
     if (this.rootOffset.kind !== "vault-in-repo") {
-      new import_obsidian17.Notice("This vault is not a folder inside a larger repository, so there is nothing outside it to hide.");
+      new import_obsidian20.Notice("This vault is not a folder inside a larger repository, so there is nothing outside it to hide.");
       return;
     }
     const top = this.rootOffset.offset.split("/")[0] ?? this.rootOffset.offset;
@@ -12153,17 +14600,8 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
     ).open();
   }
   /**
-   * Does this vault hold a repository? Answered from the vault itself, without
-   * a Termux round trip: `.git` is either a directory (normal) or a file (a
-   * worktree link), at the REPOSITORY root — the vault root, or the folder
-   * inside the vault the profile was paired to. Used to decide which
-   * bootstrap steps make sense.
-   *
-   * With the vault INSIDE the repository, `.git` lies above the vault where
-   * Obsidian cannot look, so the answer is the runner's last word
-   * (`repoMissingReported`): the installer pairs such a vault for bootstrap
-   * too, and the first status then says `REPO_MISSING`, which is what turns
-   * the setup window's buttons into Create / Clone.
+   * Check for a local repository before offering Create or Clone. This avoids a
+   * round trip to Termux.
    */
   async vaultHasRepository() {
     if (this.bridgeKind === "direct" && this.desktop !== null) return (await this.desktop.discover()).repoDir !== "";
@@ -12192,7 +14630,7 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
   /** Look for the repository and tell the panel when the answer changed. */
   async probeRepository() {
     let missing = false;
-    const canLook = this.bridgeKind === "direct" ? this.deviceSettings.enabledOnThisDevice && this.desktop !== null : import_obsidian17.Platform.isAndroidApp;
+    const canLook = this.bridgeKind === "direct" ? this.deviceSettings.enabledOnThisDevice && this.desktop !== null : import_obsidian20.Platform.isAndroidApp;
     if (canLook) {
       try {
         missing = !await this.vaultHasRepository();
@@ -12228,7 +14666,7 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
     if (!this.noRemote()) return false;
     this.log.add("info", action, "Not run: this repository has no remote.");
     if (!silent) {
-      new import_obsidian17.Notice(`No remote is set. Add one to ${action}.`);
+      new import_obsidian20.Notice(`No remote is set. Add one to ${action}.`);
       this.promptSetRemote(resume ? { action, run: resume } : void 0);
     }
     return true;
@@ -12259,17 +14697,21 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
   }
   /**
    * "Set up the repository for this vault": the missing beginning of the
-   * story, in the same shape as the setup guide — a short list of steps, one
+   * story, in the same shape as the setup guide: a short list of steps, one
    * action each, decided from what this vault actually is right now.
    */
   async cmdSetupRepository() {
     if (this.bridgeKind === "direct") {
       if (!await this.setupPrecondition()) return;
+      if (!await this.vaultHasRepository()) {
+        this.openSetupWizard();
+        return;
+      }
       await this.cmdSetupRepositoryAdvanced();
       return;
     }
-    if (!import_obsidian17.Platform.isAndroidApp) {
-      new import_obsidian17.Notice("Native Git Bridge works on Android, and on macOS and Windows where git is installed.");
+    if (!import_obsidian20.Platform.isAndroidApp) {
+      new import_obsidian20.Notice("Native Git Bridge works on Android, and on macOS, Windows and Linux where git is installed.");
       return;
     }
     if (this.deviceSettings.authToken === "" || !await this.vaultHasRepository()) {
@@ -12301,7 +14743,7 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
         "1. Pair this vault (Termux generates the token and answers).",
         "2. Then come back here to create or clone the repository.",
         "",
-        "The repository is normally the vault itself. It can instead be one folder inside the vault \u2014 the rest of the vault then stays outside git \u2014 and that is decided when pairing, because Termux writes the folder into the profile it creates."
+        "The repository is normally the vault itself. It can instead be one folder inside the vault, the rest of the vault then stays outside git, and that is decided when pairing, because Termux writes the folder into the profile it creates."
       );
       actions.push(...this.pairActions());
       new ResultModal(this.app, "Set up the repository", lines, { actions }).open();
@@ -12310,10 +14752,10 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
     if (!hasRepo) {
       lines.push(
         "Two ways to give it one:",
-        `\u2022 Start fresh \u2014 create an empty repository in ${place} and, if you want, commit what ${place === "this vault" ? "the vault" : "that folder"} already contains. You can add a remote afterwards.`,
-        `\u2022 Clone an existing one \u2014 ${place === "this vault" ? "the vault" : "the folder"} keeps the files it already has; anything that exists on both sides is reported and you decide, nothing is overwritten silently.`,
+        `\u2022 Start fresh: create an empty repository in ${place} and, if you want, commit what ${place === "this vault" ? "the vault" : "that folder"} already contains. You can add a remote afterwards.`,
+        `\u2022 Clone an existing one: ${place === "this vault" ? "the vault" : "the folder"} keeps the files it already has; anything that exists on both sides is reported and you decide, nothing is overwritten silently.`,
         "",
-        desktop ? "Credentials never come through the plugin. It uses a login this computer already has: Git Credential Manager, the keychain, an SSH key, or `gh auth login`." : "Credentials never come through the plugin. Set them up once in Termux (a credential helper, an SSH key, or `gh auth login`) \u2014 see docs/setup.md."
+        desktop ? "Credentials never come through the plugin. It uses a login this computer already has: Git Credential Manager, the keychain, an SSH key, or `gh auth login`." : "Credentials never come through the plugin. Set them up once in Termux (a credential helper, an SSH key, or `gh auth login`): see docs/setup.md."
       );
       actions.push(
         { label: "Create a repository here", cta: true, keepOpen: true, onClick: () => this.promptInitRepo() },
@@ -12321,7 +14763,7 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
       );
     } else {
       lines.push(
-        `Remote, as of the last status: ${this.lastRemoteUrl || "not seen yet \u2014 run Status to find out"}`,
+        `Remote, as of the last status: ${this.lastRemoteUrl || "not seen yet: run Status to find out"}`,
         "",
         "Fetch, pull and push need one. Set it if the repository has none, or change it if it moved or was set up with the wrong account."
       );
@@ -12338,6 +14780,10 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
         onClick: () => this.promptClone(true)
       });
     }
+    if (desktop) {
+      lines.push("", this.desktopLayoutLine());
+      actions.push({ label: "Choose where the repository is\u2026", onClick: () => this.openSetupWizard() });
+    }
     new ResultModal(this.app, "Set up the repository", lines, { actions }).open();
   }
   /**
@@ -12348,13 +14794,13 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
   async setupPrecondition() {
     if (this.bridgeKind === "direct") {
       if (!this.deviceSettings.enabledOnThisDevice) {
-        new import_obsidian17.Notice("Native Git Bridge is switched off on this computer. Switch it on in the plugin's settings first.");
+        new import_obsidian20.Notice("Native Git Bridge is switched off on this device. Switch it on in its settings.");
         return false;
       }
       return true;
     }
-    if (!import_obsidian17.Platform.isAndroidApp) {
-      new import_obsidian17.Notice("Native Git Bridge works on Android, and on macOS and Windows where git is installed.");
+    if (!import_obsidian20.Platform.isAndroidApp) {
+      new import_obsidian20.Notice("Native Git Bridge works on Android, and on macOS, Windows and Linux where git is installed.");
       return false;
     }
     if (this.deviceSettings.authToken === "") {
@@ -12503,7 +14949,7 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
           body: [
             "The repository will be cloned again from a remote you give next.",
             "Your notes are not touched: files that exist on both sides keep your version and show up as local changes, files that exist only here stay untracked.",
-            "The repository that is here now is NOT deleted \u2014 it is set aside in the plugin's runtime folder, with its history intact, and you decide later what to do with it.",
+            "The repository that is here now is NOT deleted: it is set aside in the plugin's runtime folder, with its history intact, and you decide later what to do with it.",
             "Nothing happens until the clone succeeds: a clone that fails leaves everything exactly as it is."
           ],
           confirmLabel: "Choose the remote",
@@ -12566,14 +15012,8 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
     ).open();
   }
   /**
-   * Clone into a vault that already holds files.
-   *
-   * Nothing the vault already has is written over: the repository's tree goes
-   * into the index, everything the vault does not have is written out of it,
-   * and the files that exist on both sides stay as they are and appear in the
-   * panel as ordinary local changes. So the decision the user faces is not a
-   * blind "keep mine or take theirs" before they can see anything — it is the
-   * per-file one they already know, with a diff, after the fact.
+   * Materialize only missing files. Show overlapping vault files as local
+   * changes for individual review.
    */
   /**
    * Setting a remote is where the two ways of attaching a repository either
@@ -12596,7 +15036,7 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
       const empty = remoteBranches.length === 0;
       const fits = empty ? resume.action === "sync" || resume.action === "push" && localCommits : localCommits;
       if (fits) {
-        new import_obsidian17.Notice(`Remote saved: ${shown}.`);
+        new import_obsidian20.Notice(`Remote saved: ${shown}.`);
         resume.run();
         return;
       }
@@ -12604,7 +15044,7 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
     if (d.remoteReachable !== "true") {
       new ResultModal(this.app, "Remote saved", [
         `Origin is now ${shown}.`,
-        "It could not be reached just now, so there is nothing more to say about it yet \u2014 usually credentials that are not set up in Termux, or no connection. Run Fetch once they are."
+        "It could not be reached just now, so there is nothing more to say about it yet: usually credentials that are not set up in Termux, or no connection. Run Fetch once they are."
       ]).open();
       return;
     }
@@ -12618,10 +15058,10 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
     if (!localCommits) {
       new ResultModal(
         this.app,
-        "Remote saved \u2014 it already has content",
+        "Remote saved: it already has content",
         [
           `Origin is now ${shown}, and it already contains: ${remoteBranches.join(", ")}.`,
-          "This vault has no commits yet, so it can simply take that history over. Your existing files are kept: the ones that also exist in the repository become ordinary local changes, and the rest of the repository is checked out around them \u2014 the same result cloning would have given."
+          "This vault has no commits yet, so it can simply take that history over. Your existing files are kept: the ones that also exist in the repository become ordinary local changes, and the rest of the repository is checked out around them, the same result cloning would have given."
         ],
         {
           actions: [
@@ -12640,7 +15080,7 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
       "Remote saved; histories are unrelated",
       [
         `Origin is now ${shown}, and it already contains: ${remoteBranches.join(", ")}.`,
-        "This vault also has commits of its own, made here. Git treats the two as unrelated histories: pull will refuse to merge them, and push will be rejected. Nothing is broken \u2014 but they cannot simply be joined.",
+        "This vault also has commits of its own, made here. Git treats the two as unrelated histories: pull will refuse to merge them, and push will be rejected. Nothing is broken, but they cannot simply be joined.",
         "",
         "The clean way out: open a NEW empty vault and clone the repository into it, then move your notes across.",
         "The deliberate way: in Termux, either `git pull --allow-unrelated-histories` (keeps both, expect conflicts) or reset onto the remote branch (throws your local commits away). This plugin does neither for you."
@@ -12723,17 +15163,8 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
     ).open();
   }
   /**
-   * The manual route: the DOWNLOAD half is a plain `git clone` command the
-   * user pastes into Termux — git's own prompts and git's own progress meter,
-   * because the first design (an interactive runner run) hid both behind the
-   * progress redirection and read as a hang the moment the credential prompt
-   * was answered. What the user types is saved per repository by the
-   * clone-time credential helper, in Termux. The FINISH half stays the
-   * runner's collision-safe clone-into-vault: pressing Continue queues it,
-   * and a v15 runner adopts the repository already downloaded in
-   * `runtime/clone-tmp/` instead of downloading again. Nothing is queued
-   * until Continue, so nothing can expire or be claimed while the user is
-   * still typing a token.
+   * Run the manual download in Termux before queuing follow-up work so
+   * credential entry cannot outlast the request.
    */
   runCloneViaTermux(args) {
     if (this.lastRunnerVersion > 0 && this.lastRunnerVersion < 15) {
@@ -12767,20 +15198,20 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
       depth: typeof args.depth === "number" ? args.depth : void 0
     });
     if (cmd === null) {
-      new import_obsidian17.Notice(
-        "Set the repository path in settings first \u2014 the clone command addresses the vault by its absolute path in Termux."
+      new import_obsidian20.Notice(
+        "Set the repository path in settings first: the clone command addresses the vault by its absolute path in Termux."
       );
       return;
     }
     void navigator.clipboard.writeText(cmd);
-    new import_obsidian17.Notice("Clone command copied - long-press in Termux to paste, then Enter.");
+    new import_obsidian20.Notice("Clone command copied - long-press in Termux to paste, then Enter.");
     new ResultModal(
       this.app,
       "Clone in Termux, then continue here",
       [
         // Two short lines; the command itself sits collapsed below. The previous inline command filled the screen.
         "1. The command is copied. In Termux: paste, Enter, answer git's username/token prompts (saved and reused). Keep Termux visible until the download finishes.",
-        "2. Come back and press Continue \u2014 the repository is moved into the vault, nothing is downloaded twice, your notes are kept."
+        "2. Come back and press Continue: the repository is moved into the vault, nothing is downloaded twice, your notes are kept."
       ],
       {
         collapsed: { label: "The copied command", text: cmd },
@@ -12794,7 +15225,7 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
             }
           },
           {
-            label: "Continue \u2014 finish the clone",
+            label: "Continue: finish the clone",
             cta: true,
             onClick: () => void this.finishManualClone(args)
           }
@@ -12822,7 +15253,7 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
       "The clone needs credentials",
       [
         "The remote asked for credentials and none are saved for this repository. Credentials live only in Termux, and git can only ask for them at a terminal.",
-        "Download the repository in Termux instead: the button opens the instructions \u2014 a plain git clone command to paste, with git's own prompts and progress \u2014 and the clone is finished here afterwards without a second download.",
+        "Download the repository in Termux instead: the button opens the instructions, a plain git clone command to paste, with git's own prompts and progress, and the clone is finished here afterwards without a second download.",
         ...summarizeGitError(result.error?.stderr, result.error?.stdout, 3)
       ],
       {
@@ -12849,7 +15280,7 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
     } else {
       lines.push(
         `The repository's files are in the vault, and ${collisions.length} of them also existed here.`,
-        "Your versions were kept \u2014 they now show in the panel as local changes:",
+        "Your versions were kept: they now show in the panel as local changes:",
         ...collisions.slice(0, 10),
         collisions.length > 10 ? `\u2026and ${collisions.length - 10} more` : "",
         "",
@@ -12866,7 +15297,7 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
     if (result.data?.previousGit) {
       lines.push(
         "",
-        `The repository that was here is not deleted \u2014 it is set aside as ${result.data.previousGit} in the plugin's runtime folder. The plugin will remind you about the disk it uses; delete it once you are sure nothing in it is needed.`
+        `The repository that was here is not deleted: it is set aside as ${result.data.previousGit} in the plugin's runtime folder. The plugin will remind you about the disk it uses; delete it once you are sure nothing in it is needed.`
       );
     }
     if (result.data?.configDirTracked === "true" && result.data?.empty !== "true") {
@@ -12934,10 +15365,8 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
     await this.client.cleanupOld();
   }
   /**
-   * A repair the last session never finished. Offered, not resumed: nothing
-   * that touches the object store restarts by itself. Continuing
-   * reruns the job from the scan — the scan is idempotent, and whatever an
-   * earlier step already fetched stays fetched.
+   * Offer to resume interrupted repair only after confirmation. Completed
+   * fetches remain available.
    */
   offerInterruptedRepair() {
     const raw = this.store.getValue(REPAIR_JOB_KEY);
@@ -12983,7 +15412,7 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
     this.restartStatusPoll();
     this.restartPeriodicSync();
     this.refreshStatusBarIdle();
-    new import_obsidian17.Notice("Native Git Bridge: device-local settings reset.");
+    new import_obsidian20.Notice("Native Git Bridge: device-local settings reset.");
   }
   refreshStatusBarIdle() {
     if (!this.statusBar) return;
@@ -13016,6 +15445,8 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
       { id: "commit", name: "Commit", cb: () => void this.cmdCommit() },
       { id: "sync", name: "Sync", cb: () => void this.cmdSync() },
       { id: "fetch", name: "Fetch", cb: () => void this.cmdFetch() },
+      { id: "choose-account", name: "Choose the account for the remote", cb: () => void this.cmdChooseAccount() },
+      { id: "sign-in", name: "Sign in to the remote", cb: () => void this.cmdSignIn() },
       { id: "stage-all", name: "Stage all changes", cb: () => void this.cmdStageAll() },
       { id: "unstage-all", name: "Unstage all changes", cb: () => void this.cmdUnstageAll() },
       { id: "discard-all", name: "Discard all local changes (keep staged)", cb: () => this.cmdDiscardAll() },
@@ -13031,6 +15462,12 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
       { id: "open-operation-log", name: "Open operation log", cb: () => this.openOperationLog() },
       { id: "open-status-panel", name: "Open status panel", cb: () => void this.openStatusPanel() },
       { id: "open-history-panel", name: "Open history panel", cb: () => void this.openHistoryPanel() },
+      { id: "branches", name: "Branches (switch, create, merge, delete)", cb: () => this.cmdBranches() },
+      { id: "toggle-side-by-side-diff", name: "Toggle side-by-side diff", cb: () => {
+        const on = !this.sharedPrefs.sideBySideDiff;
+        void this.setSharedPref({ sideBySideDiff: on });
+        this.notify(on ? "Native Git: side-by-side diff on (in panes wide enough for it)." : "Native Git: side-by-side diff off.");
+      } },
       { id: "open-output-panel", name: "Show what Termux is doing (output panel)", cb: () => void this.openOutputPanel() },
       { id: "open-file-history-panel", name: "Open history panel for the current file", cb: () => {
         const p = this.activeFilePath();
@@ -13055,11 +15492,13 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
       // The palette command can edit an existing identity because git config overwrites
       // the current value.
       { id: "set-git-identity", name: "Set or change the git identity (typed in Termux, never read here)", cb: () => this.cmdSetGitIdentity() },
-      // The unified repair (0.6.6): one command walks every known problem in
-      // sequence. The routes that start from an error window stay where they
-      // are — a window that caught a specific failure is the shortest path to
-      // its fix — but this is the one place to start from nothing.
-      { id: "repair-repository", name: "Repair the repository (walk every problem)", cb: () => void this.cmdRepairObjects() }
+      // Keep repair available before the first successful status.
+      { id: "repair-repository", name: "Repair the repository (walk every problem)", cb: () => void this.cmdRepairObjects() },
+      // Submodules (0.7.0): palette commands only; the panel's toolbar stays
+      // as it is, and the per-submodule entries live in the
+      // menu of its row and of its folder in the file explorer.
+      { id: "submodule-add", name: "Add a submodule (another repository in a folder)", cb: () => this.cmdAddSubmodule() },
+      { id: "submodule-update", name: "Update submodules (download them, or bring them to the recorded version)", cb: () => void this.cmdUpdateSubmodules() }
     ];
     for (const c of cmds) this.addCommand({ id: c.id, name: c.name, callback: c.cb });
     this.registerObsidianProtocolHandler("native-git-bridge-ack", (params) => {
@@ -13071,25 +15510,22 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
   /** Guard + queue + trigger + await one bridge operation. */
   async runOperation(action, args = {}, fromRepairJob = false) {
     const s = this.deviceSettings;
+    if (action === "pull" || action === "sync" || action === "clone-into-vault") this.submoduleHintArmed = true;
     if (this.repairJobStep !== null && !fromRepairJob) {
-      new import_obsidian17.Notice(`A repair is running (${this.repairJobStep}). Wait for it to finish.`);
+      new import_obsidian20.Notice(`A repair is running (${this.repairJobStep}). Wait for it to finish.`);
       return null;
     }
     if (this.bridgeKind === "none") {
-      new import_obsidian17.Notice(
-        "Native Git Bridge works on Android, and on macOS and Windows for the repository's state and syncing. On this computer, use git directly or the obsidian-git plugin."
+      new import_obsidian20.Notice(
+        "Native Git Bridge works on Android, and on macOS, Windows and Linux where it can start git. On this device, use git directly or the obsidian-git plugin."
       );
       return null;
     }
-    if (this.bridgeKind === "direct" && !s.enabledOnThisDevice) {
-      new import_obsidian17.Notice("Native Git Bridge is switched off on this computer. Switch it on in its settings.");
+    if (!s.enabledOnThisDevice) {
+      new import_obsidian20.Notice("Native Git Bridge is switched off on this device. Switch it on in its settings.");
       return null;
     }
     if (this.bridgeKind === "companion") {
-      if (!s.enabledOnThisDevice) {
-        this.openSetupGuide("Native Git Bridge is not enabled on this device yet.");
-        return null;
-      }
       if (!s.termuxIntegrationEnabled) {
         this.openSetupGuide("Termux integration is switched off on this device.");
         return null;
@@ -13133,11 +15569,11 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
     );
     const mutating = MUTATING_ACTIONS.has(action);
     if (mutating && !this.lock.tryAcquire(req.id, action)) {
-      new import_obsidian17.Notice(`Another operation is running (${this.lock.active?.action}). Try again later.`);
+      new import_obsidian20.Notice(`Another operation is running (${this.lock.active?.action}). Try again later.`);
       return null;
     }
     if (!mutating && this.lock.active && MUTATING_ACTIONS.has(this.lock.active.action)) {
-      new import_obsidian17.Notice(`A ${this.lock.active.action} operation is running; try again when it finishes.`);
+      new import_obsidian20.Notice(`A ${this.lock.active.action} operation is running; try again when it finishes.`);
       return null;
     }
     const cancel = new CancelToken();
@@ -13178,7 +15614,12 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
       await this.client.submit(req);
       const ackBaseline = this.lastCompanionAckMs;
       this.makeTransport().trigger(req.id);
-      const waited = await this.client.awaitResult(req.id, req.timeoutSeconds * 1e3, cancel);
+      const waited = await this.client.awaitResult(
+        req.id,
+        req.timeoutSeconds * 1e3 + (this.bridgeKind === "direct" ? DIRECT_WAIT_GRACE_MS : 0),
+        cancel,
+        NETWORK_ACTIONS.has(action) ? NETWORK_WAIT_CAP_SECONDS * 1e3 : void 0
+      );
       if (waited.kind === "timeout") {
         await this.client.requestCancel(req.id);
         if (mutating) this.statusStale = true;
@@ -13220,7 +15661,7 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
         if (mutating) this.statusStale = true;
         this.lastVerdict = `${action} cancelled`;
         this.log.add("warn", action, `Request ${req.id} cancelled by user.`);
-        new import_obsidian17.Notice(`Native Git: ${action} cancelled.`);
+        new import_obsidian20.Notice(`Native Git: ${action} cancelled.`);
         return null;
       }
       const result = waited.result;
@@ -13293,12 +15734,8 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
     this.progressDetail = this.liveProgress?.id === next.id ? this.liveProgress.line : null;
   }
   /**
-   * Take the newest line out of the runner's progress stream for one request.
-   *
-   * Silent about everything: no such file (an older runner, or a request that
-   * never started), an unreadable one, a stream with nothing in it yet. This
-   * decorates a status line — an operation that works without it must not be
-   * made to look broken because a decoration failed.
+   * Progress is optional. A missing stream must not turn a running operation
+   * into an error.
    */
   async refreshLiveProgress(id) {
     try {
@@ -13322,7 +15759,7 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
       this.app,
       "Termux runner is outdated",
       [
-        `Runner version: ${version} \u2014 this plugin needs ${RUNNER_MIN_VERSION}.`,
+        `Runner version: ${version}, this plugin needs ${RUNNER_MIN_VERSION}.`,
         RUNNER_OUTDATED_HINT
       ],
       { isError: true }
@@ -13331,19 +15768,27 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
   /** Derive the transport once. An unsupported platform has no fallback. */
   get bridgeKind() {
     const kind = bridgeKindFor({
-      isAndroidApp: import_obsidian17.Platform.isAndroidApp,
-      isDesktopApp: import_obsidian17.Platform.isDesktopApp,
-      isMacOS: import_obsidian17.Platform.isMacOS,
-      isWin: import_obsidian17.Platform.isWin
+      isAndroidApp: import_obsidian20.Platform.isAndroidApp,
+      isDesktopApp: import_obsidian20.Platform.isDesktopApp,
+      isMacOS: import_obsidian20.Platform.isMacOS,
+      isWin: import_obsidian20.Platform.isWin,
+      isLinux: import_obsidian20.Platform.isLinux
     });
     if (kind !== "direct") return kind;
     return this.desktop !== null ? "direct" : "none";
   }
   setUpBridgeKind() {
-    if (!import_obsidian17.Platform.isDesktopApp || !(import_obsidian17.Platform.isMacOS || import_obsidian17.Platform.isWin)) return;
+    if (!import_obsidian20.Platform.isDesktopApp || !(import_obsidian20.Platform.isMacOS || import_obsidian20.Platform.isWin || import_obsidian20.Platform.isLinux)) return;
     const adapter = this.app.vault.adapter;
     const vaultDir = typeof adapter.getBasePath === "function" ? adapter.getBasePath() : "";
-    const desktop = new DesktopBridge(import_obsidian17.Platform.isWin ? "win32" : "darwin", vaultDir, () => this.store.getValue(DESKTOP_GIT_PATH_KEY) ?? "", void 0, new RuntimePaths(this.app.vault.configDir).root);
+    const desktop = new DesktopBridge(
+      import_obsidian20.Platform.isWin ? "win32" : import_obsidian20.Platform.isLinux ? "linux" : "darwin",
+      vaultDir,
+      () => this.store.getValue(DESKTOP_GIT_PATH_KEY) ?? "",
+      void 0,
+      new RuntimePaths(this.app.vault.configDir).root,
+      () => parseDesktopLayout(this.store.getValue(DESKTOP_LAYOUT_KEY))
+    );
     if (vaultDir !== "" && desktop.available) this.desktop = desktop;
   }
   makeTransport() {
@@ -13370,32 +15815,14 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
     );
   }
   /**
-   * Open an https URL the most reliable way available.
-   *
-   * Obsidian routes https to a Chrome Custom Tab, whose download session is
-   * ephemeral — APK downloads started there frequently never reach Downloads.
-   * The companion, being a real app, can fire a plain ACTION_VIEW that lands
-   * in the default browser, where downloads behave normally. So: if a
-   * companion has answered at least once, ask IT to open the URL; otherwise
-   * fall back to Obsidian's own handling.
-   *
-   * `companionUri` must be a fixed companion host (the URL itself lives in the
-   * companion), which keeps the "URI carries intent, never payload" property.
+   * Prefer the external browser for downloads. The companion accepts a fixed
+   * destination rather than an arbitrary URL.
    */
   openUrlPreferCompanion(companionUri, directUrl) {
     if (this.lastCompanionAckMs > 0) this.openExternalUri(companionUri);
     else this.openExternalUri(directUrl);
   }
-  /**
-   * Bring Termux to the foreground — the ONE place every "open Termux"
-   * goes through. When the companion has reported Termux missing, opening
-   * it is impossible, so route to getting it instead: the companion opens
-   * Termux's page inside F-Droid (one Install tap) and falls back to the
-   * official site when F-Droid is not installed either; without a companion
-   * ack the site is the only reliable target. When the report is "installed"
-   * or nothing has answered yet, send open-termux — a current companion
-   * applies the same F-Droid-then-site fallback on its side.
-   */
+  /** Use the companion's install fallback when Termux is missing. */
   openTermux() {
     if (this.lastAckTermuxInstalled === false) {
       this.openUrlPreferCompanion(COMPANION_GET_TERMUX_URI, TERMUX_SITE_URL);
@@ -13417,11 +15844,8 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
     }
   }
   /**
-   * The companion (>= 0.4.0) bounces obsidian://native-git-bridge-ack back for
-   * every URI it receives, giving a DETERMINISTIC "companion is installed and
-   * reachable" signal — and, since 0.4.1, whether Termux itself is installed
-   * (the WebView cannot query other packages; the companion can). Registered
-   * in onload.
+   * Companion 0.4.0+ acknowledges received URIs. Use the acknowledgement to
+   * distinguish delivery from runner completion.
    */
   onCompanionAck(src, termux, companionVersion) {
     this.lastCompanionAckMs = Date.now();
@@ -13453,11 +15877,8 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
     });
   }
   /**
-   * Secondary signal: the WebView losing visibility when another activity
-   * comes to the front. Kept alongside the ack because a pre-0.4.0 companion
-   * never acks — visibility is the only evidence it opened. Noisy by nature
-   * (Obsidian goes background for many reasons), which is why the ack, when
-   * available, decides first.
+   * A visibility change can come from another app. Prefer an explicit
+   * acknowledgement.
    */
   awaitAppSwitch() {
     return new Promise((resolve) => {
@@ -13491,12 +15912,12 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
   }
   /**
    * Open the companion app's setup checklist. When nothing opens (no handler
-   * for the scheme), the companion is not installed — explain and hand the
+   * for the scheme), the companion is not installed: explain and hand the
    * user the APK download link.
    */
   async openCompanionSetup() {
-    if (!import_obsidian17.Platform.isAndroidApp) {
-      new import_obsidian17.Notice("The companion app exists only on Android.");
+    if (!import_obsidian20.Platform.isAndroidApp) {
+      new import_obsidian20.Notice("The companion app exists only on Android.");
       return;
     }
     this.log.add("info", "companion", "Opening companion setup checklist.");
@@ -13510,7 +15931,7 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
       [
         "Nothing opened, which usually means the Git Bridge Companion app is not installed on this device.",
         "The companion is the only supported trigger: it holds the Android permission to run the Termux runner. Without it, requests just time out.",
-        "Copy the link below and paste it into your browser (Chrome/Firefox). That is the reliable route here: with no companion installed, Obsidian can only open its built-in browser tab, whose downloads are often discarded when the tab closes \u2014 so the APK never reaches Downloads.",
+        "Copy the link below and paste it into your browser (Chrome/Firefox). That is the reliable route here: with no companion installed, Obsidian can only open its built-in browser tab, whose downloads are often discarded when the tab closes, so the APK never reaches Downloads.",
         `Latest release (companion APK): ${COMPANION_RELEASES_URL}`,
         "After installing, grant the 'Run commands in Termux environment' permission in the companion, then try again."
       ],
@@ -13522,7 +15943,7 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
             keepOpen: true,
             onClick: () => {
               void navigator.clipboard.writeText(COMPANION_RELEASES_URL);
-              new import_obsidian17.Notice("Release link copied - open it in Chrome or Firefox and download the APK there.");
+              new import_obsidian20.Notice("Release link copied - open it in Chrome or Firefox and download the APK there.");
             }
           },
           {
@@ -13571,7 +15992,7 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
   async cmdVerifySparseSafety() {
     const protectedPaths = this.effectiveProtectedPaths();
     if (protectedPaths.length === 0) {
-      new import_obsidian17.Notice("No protected sparse paths configured (see settings).");
+      new import_obsidian20.Notice("No protected sparse paths configured (see settings).");
       return;
     }
     const result = await this.runOperation("verify-sparse-safety", { protectedPaths });
@@ -13666,17 +16087,8 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
     return { moved, failed, absent };
   }
   /**
-   * Carry out a sparse repair plan and say exactly what happened.
-   *
-   * The order matters. The index entries go first: `git rm --cached` needs
-   * nothing from the worktree, while trashing a file that is still in the index
-   * turns a staged addition into a staged addition of a missing file — the
-   * precise state this repair exists to clear.
-   *
-   * Every branch reports. The old code counted a trash failure as "not a
-   * failure" whenever the file turned out not to exist, so a plan that could do
-   * nothing at all announced "Moved 0 files to the trash" and left the user to
-   * re-run the same dead end.
+   * Repair the index before trashing files. Otherwise a staged addition can
+   * point to a missing file. Report failures even when nothing was moved.
    */
   async runSparseRepair(plan) {
     const done = [];
@@ -13692,10 +16104,10 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
         this.renderMutationError("Native Git: could not clear the index entries", result);
         return;
       }
-      const n = Number(result.data?.unstagedProtectedCount ?? plan.unstage.length);
+      const n2 = Number(result.data?.unstagedProtectedCount ?? plan.unstage.length);
       this.absorbStatusData(result.data ?? {});
-      if (n > 0) {
-        done.push(`${n} index entr${n === 1 ? "y" : "ies"} removed (nothing was deleted from disk).`);
+      if (n2 > 0) {
+        done.push(`${n2} index entr${n2 === 1 ? "y" : "ies"} removed (nothing was deleted from disk).`);
       }
       const r = Number(result.data?.resolvedProtectedCount ?? 0);
       if (r > 0) {
@@ -13756,21 +16168,21 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
         }
         if (plan.unstage.length > 0) {
           body.push(
-            `Remove from the index only (${plan.unstage.length}) \u2014 staged additions with no file on disk:`,
+            `Remove from the index only (${plan.unstage.length}): staged additions with no file on disk:`,
             ...plan.unstage.slice(0, 8),
             plan.unstage.length > 8 ? `\u2026and ${plan.unstage.length - 8} more` : ""
           );
         }
         if (plan.resolveToHead.length > 0) {
           body.push(
-            `Restore to the committed version (${plan.resolveToHead.length}) \u2014 conflicted inside a protected folder:`,
+            `Restore to the committed version (${plan.resolveToHead.length}): conflicted inside a protected folder:`,
             ...plan.resolveToHead.slice(0, 8),
             plan.resolveToHead.length > 8 ? `\u2026and ${plan.resolveToHead.length - 8} more` : "",
             "These are files this device is not allowed to edit, so the committed version is the one to keep. Restoring it clears the conflict and lets the merge be finished; nothing on disk is touched."
           );
         }
         body.push(
-          "Trashed files go to .trash in the vault and can be restored from there. Index entries are removed with 'git rm --cached', which only undoes a staged addition \u2014 nothing in the last commit is touched, and no file is deleted by it."
+          "Trashed files go to .trash in the vault and can be restored from there. Index entries are removed with 'git rm --cached', which only undoes a staged addition: nothing in the last commit is touched, and no file is deleted by it."
         );
         new ConfirmModal(
           this.app,
@@ -13826,7 +16238,7 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
         return;
       }
       this.absorbStatusData(result.data ?? {});
-      new import_obsidian17.Notice(exclude ? `Hidden via sparse checkout: ${path}` : `Materialized again: ${path}`);
+      new import_obsidian20.Notice(exclude ? `Hidden via sparse checkout: ${path}` : `Materialized again: ${path}`);
     };
     if (exclude && !skipConfirm) {
       new ConfirmModal(
@@ -13847,6 +16259,28 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
       await go();
     }
   }
+  /** Confirm before revealing a hidden path. Wait for the choice to take effect. */
+  cmdSparseShowAgain(path) {
+    if (this.releaseStaleSparseProtection(path)) return Promise.resolve();
+    return new Promise((resolve) => {
+      new ConfirmModal(
+        this.app,
+        {
+          title: "Show this path again?",
+          body: [
+            `'${path}' is checked out on this device again and stops being protected, so its files become ordinary files that this device commits and pushes.`,
+            "Nothing changes in the repository or on other devices. On a lightweight clone the content is downloaded first."
+          ],
+          confirmLabel: "Show again",
+          icon: "eye"
+        },
+        async (ok) => {
+          if (ok) await this.cmdSparseExclude(path, false);
+          resolve();
+        }
+      ).open();
+    });
+  }
   /**
    * Only flag a mismatch when status confirms that a protected path is no longer
    * hidden.
@@ -13860,7 +16294,7 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
     const remaining = this.deviceSettings.derivedProtectedPaths.filter((p) => p !== path);
     this.deviceSettings = this.store.write({ derivedProtectedPaths: remaining });
     this.log.add("info", "sparse", `Protection released for ${path}: the repository no longer hides it.`);
-    new import_obsidian17.Notice(`No longer protected: ${path}. This repository was not hiding it any more.`);
+    new import_obsidian20.Notice(`No longer protected: ${path}. This repository was not hiding it any more.`);
     this.refreshRulePagesIfChanged(before);
     this.pushStatusToView();
     return true;
@@ -13884,19 +16318,11 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
       return;
     }
     this.absorbExcludeList(result.data?.excludeList);
-    new import_obsidian17.Notice(add ? `Added to .git/info/exclude: /${path}` : `Removed from exclude: ${path}`);
+    new import_obsidian20.Notice(add ? `Added to .git/info/exclude: /${path}` : `Removed from exclude: ${path}`);
     if (standalone && add) this.warnIfRuleTargetsTracked([path]);
     if (standalone) await this.refreshAfterRuleChange(result.data);
   }
-  /**
-   * Bring the panel in step after an ignore-rule change (.gitignore, sparse,
-   * .git/info/exclude). A result that carried fresh status fields is absorbed
-   * for free — since runner v16 that includes exclude-add/remove; one that
-   * did not (an older runner's exclude change, and .gitignore, which the
-   * plugin writes itself) costs one status round trip. That cost is
-   * deliberate: every route that changes a rule must leave the panel
-   * agreeing with git, or the rule looks like it did nothing.
-   */
+  /** Refresh status after ignore rules change so the panel reflects Git's view. */
   async refreshAfterRuleChange(data) {
     if (data?.branchInfo) {
       this.absorbStatusData(data);
@@ -13924,7 +16350,154 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
       this.offerUntrack(tracked[0], explanation);
       return;
     }
-    new import_obsidian17.Notice(explanation);
+    new import_obsidian20.Notice(explanation);
+  }
+  /**
+   * Offer submodule updates only after pull or clone. Local commits can also
+   * move a submodule away from its recorded version.
+   */
+  maybeHintSubmodules(before, now) {
+    if (!this.submoduleHintArmed) return;
+    this.submoduleHintArmed = false;
+    const was = new Map(before.map((s) => [s.path, s.state]));
+    const stale = now.filter(
+      (s) => s.state === "not-checked-out" || s.state === "other-commit" && was.get(s.path) !== "other-commit"
+    );
+    if (stale.length === 0) return;
+    const frag = document.createDocumentFragment();
+    const msg = document.createElement("div");
+    msg.textContent = stale.length === 1 ? `The submodule '${stale[0].path}' is ${describeSubmodule(stale[0])}. Update downloads it at the version this vault records.` : `${stale.length} submodules are not downloaded or not at the version this vault records. Update brings them there.`;
+    const btn = document.createElement("button");
+    btn.textContent = "Update submodules";
+    frag.append(msg, btn);
+    const notice = new import_obsidian20.Notice(frag, 0);
+    btn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      notice.hide();
+      void this.cmdUpdateSubmodules();
+    });
+    this.log.add("info", "submodules", `Submodules to update: ${stale.map((s) => `${s.path} (${s.state})`).join(", ")}`);
+  }
+  /** Whether the bridge answering here can serve the submodule actions (runner v18 or the desktop). */
+  submodulesSupported() {
+    if (this.bridgeKind === "direct") return true;
+    if (this.lastRunnerVersion > 0 && this.lastRunnerVersion < 18) {
+      new import_obsidian20.Notice("Submodules need the Termux runner from this plugin version (v18). Update the runner first (Setup guide).");
+      return false;
+    }
+    return true;
+  }
+  /** Download submodules, or bring them to the recorded version: all of them, or the one at `path`. */
+  async cmdUpdateSubmodules(path) {
+    if (!this.submodulesSupported()) return;
+    const result = await this.runOperation("submodule-update", path === void 0 ? {} : { path });
+    if (!result) return;
+    if (!result.ok) {
+      this.renderMutationError("Native Git: could not update the submodules", result);
+      return;
+    }
+    this.absorbStatusData(result.data ?? {});
+    const left = (this.lastStatus?.submodules ?? []).filter(needsUpdate);
+    this.notify(
+      left.length === 0 ? path === void 0 ? "Submodules are up to date." : `Submodule '${path}' is up to date.` : `Updated; still not at the recorded version: ${left.map((s) => s.path).join(", ")}.`
+    );
+  }
+  /**
+   * Add another repository as a submodule: its address, then the folder it
+   * goes in (a new or empty one). Committed with the next commit or sync,
+   * like any other change: the panel shows `.gitmodules` and the folder.
+   */
+  cmdAddSubmodule() {
+    if (!this.submodulesSupported()) return;
+    new CommitMessageModal(
+      this.app,
+      {
+        title: "Add a submodule: its address",
+        placeholder: "https://example.com/team/notes-shared.git",
+        submitLabel: "Next",
+        subject: "Address"
+      },
+      (raw) => {
+        if (raw === null) return;
+        const url = raw.trim();
+        if (url === "") return;
+        const base = (url.replace(/[/\\]+$/, "").split(/[/:\\]/).pop() ?? "").replace(/\.git$/, "");
+        new CommitMessageModal(
+          this.app,
+          {
+            title: "Add a submodule: the folder",
+            placeholder: "Shared/notes",
+            submitLabel: "Add submodule",
+            subject: "Folder",
+            initial: this.vaultToRepoHint(base)
+          },
+          async (folderRaw) => {
+            if (folderRaw === null) return;
+            const folder = folderRaw.trim().replace(/^\/+|\/+$/g, "");
+            if (folder === "") return;
+            const result = await this.runOperation("submodule-add", { url, path: folder });
+            if (!result) return;
+            if (!result.ok) {
+              this.renderMutationError("Native Git: could not add the submodule", result);
+              return;
+            }
+            this.absorbStatusData(result.data ?? {});
+            this.notify(`Submodule added in '${folder}'. Commit or sync to record it in this vault.`);
+          }
+        ).open();
+      }
+    ).open();
+  }
+  /** The folder field's first value: inside the vault's folder of a repository that is bigger than the vault. */
+  vaultToRepoHint(name) {
+    if (this.rootOffset.kind === "vault-in-repo" && this.rootOffset.offset !== "") {
+      return `${this.rootOffset.offset.replace(/\/+$/, "")}/${name}`;
+    }
+    return name;
+  }
+  /** Commit what changed inside one submodule and stage its new link here. */
+  cmdCommitInSubmodule(path) {
+    if (!this.submodulesSupported()) return;
+    new CommitMessageModal(
+      this.app,
+      {
+        title: `Commit inside the submodule '${path}'`,
+        placeholder: "What changed",
+        submitLabel: "Commit",
+        initial: this.renderedSlotMessage("sync")
+      },
+      async (raw) => {
+        if (raw === null) return;
+        const message = raw.trim();
+        if (message === "") return;
+        const result = await this.runOperation("submodule-commit", { path, message });
+        if (!result) return;
+        if (!result.ok) {
+          this.renderMutationError("Native Git: could not commit inside the submodule", result);
+          return;
+        }
+        this.absorbStatusData(result.data ?? {});
+        this.notify(
+          result.data?.submoduleCommitted === "true" ? `Committed inside '${path}'; its new version is staged here. Commit or sync to record it, and push sends the submodule first.` : `Nothing to commit inside '${path}'.`
+        );
+      }
+    ).open();
+  }
+  /** The submodule entries of a row's or folder's menu, above the ordinary ones. */
+  addSubmoduleEntries(menu, path) {
+    const sub = submoduleAt(this.lastStatus?.submodules, path);
+    if (!sub) return false;
+    menu.addItem((i) => i.setTitle(`Submodule: ${describeSubmodule(sub)}`).setIsLabel(true));
+    menu.addItem(
+      (i) => i.setTitle(sub.state === "not-checked-out" ? "Download submodule" : "Update submodule to the recorded version").setIcon("download").onClick(() => void this.cmdUpdateSubmodules(sub.path))
+    );
+    if (sub.state !== "not-checked-out") {
+      menu.addItem(
+        (i) => i.setTitle("Commit inside submodule\u2026").setIcon("git-commit-horizontal").onClick(() => this.cmdCommitInSubmodule(sub.path))
+      );
+    }
+    menu.addSeparator();
+    return true;
   }
   /** The untrack confirmation, shared by the notice-upgrade and the menu entry. */
   offerUntrack(path, lead) {
@@ -13935,7 +16508,7 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
         body: [
           ...lead === void 0 ? [] : [lead],
           `'${path}' stays on disk; a deletion enters the index for you to commit.`,
-          "Once that commit reaches your other devices, their pull deletes their copy \u2014 or reports a conflict if it has local changes. The panel shows and resolves both.",
+          "Once that commit reaches your other devices, their pull deletes their copy, or reports a conflict if it has local changes. The panel shows and resolves both.",
           "Without an ignore rule for the path, the next sync or commit stages the file right back."
         ],
         confirmLabel: "Stop tracking",
@@ -13959,9 +16532,9 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
       return;
     }
     this.absorbStatusData(result.data ?? {});
-    new import_obsidian17.Notice(`No longer tracked (still on disk): ${path}. Commit the staged deletion to finish.`);
+    new import_obsidian20.Notice(`No longer tracked (still on disk): ${path}. Commit the staged deletion to finish.`);
     if (!this.isGitignored(path) && !this.isExcluded(path)) {
-      new import_obsidian17.Notice(`No ignore rule covers ${path} yet: the next sync or commit will track it again unless one is added.`);
+      new import_obsidian20.Notice(`No ignore rule covers ${path} yet: the next sync or commit will track it again unless one is added.`);
     }
   }
   /** Scan object storage and confirm the estimated savings before pruning and repacking. Interrupted downloads can leave large temporary files. */
@@ -13978,7 +16551,11 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
     }
     this.absorbStatusData(scan.data ?? {});
     const before = parseCountObjects(scan.data?.countObjects ?? "");
-    const rescue = (scan.data?.rescueBranches ?? "").split("\n").map((s) => s.trim()).filter((s) => s !== "");
+    this.confirmMaintenance(before, scan.data?.rescueBranches ?? "");
+  }
+  /** Reuse the scan totals so confirmation needs no extra round trip. */
+  confirmMaintenance(before, rescueBranches) {
+    const rescue = rescueBranches.split("\n").map((s) => s.trim()).filter((s) => s !== "");
     new ConfirmModal(
       this.app,
       {
@@ -14030,13 +16607,8 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
     return this.lastRunnerVersion >= 14;
   }
   /**
-   * The footprint state, read on demand. The settings toggles used to be dead
-   * until some OTHER action happened to fetch a status — on a fresh launch
-   * that read as buttons that do not press. Now the toggle itself asks: one
-   * silent status round trip when nothing has been heard yet this session,
-   * and the command proceeds from what the repository actually is. Null means
-   * handled — a repo-less vault got the setup window (the same offer every
-   * operation makes), a failure got its error window — and the caller stops.
+   * Read the repository state on demand so the toggles work before the first
+   * status refresh.
    */
   async ensureFootprintState() {
     const known = this.footprintState();
@@ -14057,7 +16629,7 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
   /**
    * All four footprint changes share one shape: confirm with the consequences
    * stated, run the action, and let the ABSORBED status decide what the toggle
-   * shows — a change the runner refused changes nothing on screen.
+   * shows: a change the runner refused changes nothing on screen.
    */
   footprintChange(title, body, confirmLabel, errTitle, action, args, danger, after) {
     return new Promise((resolve) => {
@@ -14087,7 +16659,7 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
     const fp = await this.ensureFootprintState();
     if (fp === null) return;
     if (fp.shallow) {
-      new import_obsidian17.Notice("History is already shallow on this device; the toggle now shows it.");
+      new import_obsidian20.Notice("History is already shallow on this device; the toggle now shows it.");
       return;
     }
     const depth = this.deviceSettings.shallowDepth;
@@ -14104,14 +16676,14 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
       "repo-shallow",
       { depth },
       true,
-      () => new import_obsidian17.Notice(`History limited to the newest ${depth} commits on this device. Run Clean up repository storage to free the space.`)
+      () => new import_obsidian20.Notice(`History limited to the newest ${depth} commits on this device. Run Clean up repository storage to free the space.`)
     );
   }
   async cmdUnshallow() {
     const fp = await this.ensureFootprintState();
     if (fp === null) return;
     if (!fp.shallow) {
-      new import_obsidian17.Notice("The full history is already on this device; the toggle now shows it.");
+      new import_obsidian20.Notice("The full history is already on this device; the toggle now shows it.");
       return;
     }
     await this.footprintChange(
@@ -14122,7 +16694,7 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
       "repo-unshallow",
       {},
       false,
-      () => new import_obsidian17.Notice("Full history restored on this device.")
+      () => new import_obsidian20.Notice("Full history restored on this device.")
     );
   }
   /**
@@ -14146,7 +16718,7 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
       `Re-request the newest ${depth} commits?`,
       [
         `One bounded download: git asks the remote for the newest ${depth} commits, which is the window this device already keeps, and rewrites the shallow boundary as it lands.`,
-        "Anything missing INSIDE that window comes back. Anything older was never on this device and still will not be \u2014 which is what the setting is for.",
+        "Anything missing INSIDE that window comes back. Anything older was never on this device and still will not be, which is what the setting is for.",
         "Nothing is deleted and the history stays shortened."
       ],
       `Re-request ${depth} commits`,
@@ -14154,14 +16726,14 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
       "repo-shallow",
       { depth },
       false,
-      () => new import_obsidian17.Notice(`Re-requested the newest ${depth} commits. Run the repair again to see what is left.`)
+      () => new import_obsidian20.Notice(`Re-requested the newest ${depth} commits. Run the repair again to see what is left.`)
     );
   }
   async cmdPartialEnable() {
     const fp = await this.ensureFootprintState();
     if (fp === null) return;
     if (fp.partial) {
-      new import_obsidian17.Notice("Partial clone is already enabled on this device; the toggle now shows it.");
+      new import_obsidian20.Notice("Partial clone is already enabled on this device; the toggle now shows it.");
       return;
     }
     await this.footprintChange(
@@ -14177,27 +16749,27 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
       "repo-partial-enable",
       {},
       true,
-      () => new import_obsidian17.Notice("Partial clone enabled on this device. Run Clean up repository storage to shed already-downloaded content.")
+      () => new import_obsidian20.Notice("Partial clone enabled on this device. Run Clean up repository storage to shed already-downloaded content.")
     );
   }
   async cmdPartialDisable() {
     const fp = await this.ensureFootprintState();
     if (fp === null) return;
     if (!fp.partial) {
-      new import_obsidian17.Notice("Partial clone is already off on this device; the toggle now shows it.");
+      new import_obsidian20.Notice("Partial clone is already off on this device; the toggle now shows it.");
       return;
     }
     await this.footprintChange(
       "Disable partial clone?",
       [
-        "Everything the filter skipped is fetched from the remote first \u2014 one large download \u2014 and the repository is unmarked only once nothing is missing."
+        "Everything the filter skipped is fetched from the remote first, one large download, and the repository is unmarked only once nothing is missing."
       ],
       "Disable partial clone",
       "Native Git: partial clone stays",
       "repo-partial-disable",
       {},
       false,
-      () => new import_obsidian17.Notice("Partial clone disabled; all content is local again.")
+      () => new import_obsidian20.Notice("Partial clone disabled; all content is local again.")
     );
   }
   /**
@@ -14314,7 +16886,7 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
   async gitignoreAdd(entry2, standalone = true) {
     const pattern = entry2.trim();
     if (pattern === "" || hasControlChars(pattern)) {
-      new import_obsidian17.Notice("Invalid .gitignore entry.");
+      new import_obsidian20.Notice("Invalid .gitignore entry.");
       return;
     }
     if (!this.gitignoreAvailable()) return this.gitignoreNeedsNewerRunner();
@@ -14322,7 +16894,7 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
     if (!result) return;
     if (!result.ok) return this.renderMutationError("Native Git: .gitignore change failed", result);
     this.absorbGitignoreList(result.data?.gitignoreList);
-    new import_obsidian17.Notice(`Added to .gitignore: ${pattern}`);
+    new import_obsidian20.Notice(`Added to .gitignore: ${pattern}`);
     if (standalone) {
       this.warnIfRuleTargetsTracked([pattern.replace(/^\//, "").replace(/\/$/, "")]);
       await this.refreshAfterRuleChange(result.data);
@@ -14336,7 +16908,7 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
     if (!result) return;
     if (!result.ok) return this.renderMutationError("Native Git: .gitignore change failed", result);
     this.absorbGitignoreList(result.data?.gitignoreList);
-    new import_obsidian17.Notice(`Removed from .gitignore: ${pattern}`);
+    new import_obsidian20.Notice(`Removed from .gitignore: ${pattern}`);
     if (standalone) await this.refreshAfterRuleChange(result.data);
   }
   isSparseExcluded(path) {
@@ -14464,13 +17036,8 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
     await leaf.loadIfDeferred?.();
   }
   /**
-   * The progress streams worth putting in a bundle: the newest few, whole.
-   *
-   * Newest first because a report is almost always about what just happened,
-   * and capped because these files exist to be watched, not archived — five of
-   * them at 8 KB each is a bundle that still opens on a phone and still fits in
-   * a message. Request ids begin with a sortable timestamp, so ordering them is
-   * a string comparison and needs no file stats.
+   * Keep the newest complete progress streams. Timestamped names sort without
+   * file metadata.
    */
   async collectProgressStreams(paths, limit = 5) {
     const adapter = this.app.vault.adapter;
@@ -14517,7 +17084,7 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
         "Plugin version": this.manifest.version,
         "Runner version": this.lastRunnerVersion > 0 ? String(this.lastRunnerVersion) : "(unknown)",
         "Runner minimum": String(RUNNER_MIN_VERSION),
-        Platform: import_obsidian17.Platform.isAndroidApp ? "Android app" : import_obsidian17.Platform.isMobile ? "mobile" : "desktop",
+        Platform: import_obsidian20.Platform.isAndroidApp ? "Android app" : import_obsidian20.Platform.isMobile ? "mobile" : "desktop",
         "Obsidian requires": this.manifest.minAppVersion,
         "Profile for this vault": s.profileId || "(none yet)",
         "Repository root": describeRootOffset(this.rootOffset) || "the vault root",
@@ -14593,37 +17160,20 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
     try {
       await this.app.vault.adapter.write(notePath, ["```", text, "```", ""].join("\n"));
     } catch (e) {
-      new import_obsidian17.Notice(`Could not write ${notePath}: ${String(e)}`);
+      new import_obsidian20.Notice(`Could not write ${notePath}: ${String(e)}`);
       return;
     }
     this.openVaultFile(notePath);
-    new import_obsidian17.Notice(
-      excluded ? `Saved as ${notePath}. ${LOG_NOTE_GLOB} is excluded from git on this device, so it is not a change.` : `Saved as ${notePath} \u2014 git was not told to ignore it, so it shows as untracked.`
+    new import_obsidian20.Notice(
+      excluded ? `Saved as ${notePath}. ${LOG_NOTE_GLOB} is excluded from git on this device, so it is not a change.` : `Saved as ${notePath}: git was not told to ignore it, so it shows as untracked.`
     );
     this.offerFileMenu(notePath);
   }
-  /**
-   * Open the note's own file menu, so Share is one tap away instead of a hunt
-   * through the pane header.
-   *
-   * EXPERIMENT, and it may not survive. Obsidian exposes no share API at all —
-   * the word does not occur in its typings — and the only automatic route would
-   * be `app.commands.executeCommandById`, which is not public, whose id is
-   * undocumented and mobile-only, and which would break silently for everyone
-   * the day it changed. This plugin already refused that class of bet once, for
-   * Version History Diff's internals (`docs/limitations.md`).
-   *
-   * What is used here is entirely public: `Workspace.trigger` and
-   * `Menu.showAtPosition`, with `file-menu`, the same documented event this
-   * plugin already handles. Whether Obsidian's own mobile Share is added
-   * THROUGH that event or hard-coded past it is the open question, and there is
-   * no public way to read a Menu's items back, so the plugin cannot tell either.
-   * If Share does not appear, this comes out.
-   */
+  /** Open the note's file menu when available so Share is easy to find. */
   offerFileMenu(path) {
     const file = this.app.vault.getAbstractFileByPath(path);
-    if (!(file instanceof import_obsidian18.TFile)) return;
-    const menu = new import_obsidian17.Menu();
+    if (!(file instanceof import_obsidian21.TFile)) return;
+    const menu = new import_obsidian20.Menu();
     this.app.workspace.trigger("file-menu", menu, file, "more-options");
     const win = this.app.workspace.containerEl.win;
     menu.showAtPosition({ x: Math.round(win.innerWidth / 2), y: 96 });
@@ -14739,10 +17289,12 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
         folders.length === 1 ? `'${folders[0]}' is a repository of its own and was left out of this one (added to .git/info/exclude).` : `${folders.length} folders are repositories of their own and were left out of this one (added to .git/info/exclude).`
       );
     }
-    this.rootOffset = parseRootOffset({
-      vaultInRepo: d.vaultInRepo,
-      repoInVault: d.repoInVault
-    });
+    if (d.branchInfo || d.vaultInRepo !== void 0 || d.repoInVault !== void 0) {
+      this.rootOffset = parseRootOffset({
+        vaultInRepo: d.vaultInRepo,
+        repoInVault: d.repoInVault
+      });
+    }
     if (d.vaultInRepo !== void 0 || d.repoInVault !== void 0) {
       const rememberVault = this.rootOffset.kind === "vault-in-repo" ? this.rootOffset.offset : "";
       const rememberRepo = this.rootOffset.kind === "repo-in-vault" ? this.rootOffset.offset : "";
@@ -14785,9 +17337,16 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
       lsFilesV: d.lsFilesV
     });
     this.absorbSparsePatterns(sparse);
+    const submodules = withEntryFlags(parseSubmoduleStatus(d.submoduleStatus), [
+      ...status.staged,
+      ...status.unstaged,
+      ...status.conflicted
+    ]);
+    const submodulesBefore = this.lastStatus?.submodules ?? [];
     this.lastStatus = {
       status,
       sparse,
+      submodules,
       lastCommit: parseLastCommit(d.lastCommit ?? ""),
       fetchedAt: (/* @__PURE__ */ new Date()).toLocaleString(),
       fetchedAtMs: Date.now(),
@@ -14800,11 +17359,17 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
       shallow: d.shallow === "true",
       partialFilter: d.partialFilter?.trim() ? d.partialFilter.trim() : void 0,
       // Tri-state on purpose: a runner older than v15 does not report the
-      // field, and "unknown" must not read as "no credentials" — that would
+      // field, and "unknown" must not read as "no credentials": that would
       // send every re-clone on an old runner to the Termux terminal.
       credsConfigured: d.credsConfigured === void 0 ? void 0 : d.credsConfigured === "true"
     };
     this.statusStale = false;
+    this.maybeHintSubmodules(submodulesBefore, submodules);
+    const merging = d.mergeInProgress === "true";
+    const changed = this.mergeSeen !== null && this.mergeSeen !== merging;
+    this.mergeSeen = merging;
+    if (!merging) this.historyMerge = null;
+    if (changed && this.sharedPrefs.historyGraph) window.setTimeout(() => this.refreshHistoryViews(), 0);
     this.confirmedSignTable = confirmedSigns(status, this.rootOffset);
     this.rebuildExplorerSigns();
     this.maybeOfferPartialForSparse();
@@ -14845,7 +17410,7 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
       this.app,
       "Protected paths are no longer hidden",
       [
-        `${missing.length} ${plural2} this device protects ${missing.length === 1 ? "is" : "are"} no longer excluded by the repository's sparse checkout \u2014 after a re-clone, or after the rules were changed outside the plugin:`,
+        `${missing.length} ${plural2} this device protects ${missing.length === 1 ? "is" : "are"} no longer excluded by the repository's sparse checkout: after a re-clone, or after the rules were changed outside the plugin:`,
         ...missing,
         "Hide & protect again puts the sparse exclusion back (this device only; the files leave the working tree, nothing leaves the repository). Release accepts the new state: the paths stay visible and lose the protection. Until you choose, the protection stays on."
       ],
@@ -14861,7 +17426,7 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
             onClick: () => {
               this.deviceSettings = this.store.write({ derivedProtectedPaths: remaining });
               this.log.add("info", "sparse", `Protection released for: ${missing.join(", ")}.`);
-              new import_obsidian17.Notice(`No longer protected: ${missing.join(", ")}.`);
+              new import_obsidian20.Notice(`No longer protected: ${missing.join(", ")}.`);
               this.pushStatusToView();
             }
           }
@@ -14882,7 +17447,7 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
   /**
    * The protected set actually enforced: manual paths plus (unless disabled)
    * the exclusions git itself reports. Every operation argument goes through
-   * here — never through deviceSettings.protectedPaths directly.
+   * here: never through deviceSettings.protectedPaths directly.
    */
   effectiveProtectedPaths() {
     const s = this.deviceSettings;
@@ -14893,12 +17458,8 @@ var NativeGitBridgePlugin = class extends import_obsidian17.Plugin {
     return merged;
   }
   /**
-   * The status-failed window, shared by every path that asks for one (the
-   * status command and the footprint toggles both used to build their own).
-   * The dubious-ownership offer rides here because a refused repository
-   * announces itself first through a failed status — the most common
-   * first-run failure on shared storage — and this window used to carry
-   * nothing but Copy details.
+   * Use the same recovery options for failed status requests from commands and
+   * settings.
    */
   renderStatusFailure(result) {
     const err = result.error;
@@ -14958,11 +17519,36 @@ ${err?.stderr ?? ""}`, err?.stdout);
 ${err?.stderr ?? ""}`, err?.stdout);
     const credentials = termux && !corrupt && !staleLock && !identity && !ownership && needsTermuxCredentials(`${err?.message ?? ""}
 ${err?.stderr ?? ""}`, err?.stdout);
+    const desktopLogin = this.bridgeKind === "direct" && this.desktop !== null && !staleLock && needsTermuxCredentials(`${err?.message ?? ""}
+${err?.stderr ?? ""}`, err?.stdout);
+    let tried = "";
+    let route = null;
+    if (desktopLogin) {
+      tried = loginPlacesTried(this.desktop.known()?.loginTried ?? []);
+      this.lastLoginHost = hostFromCredentialError(`${err?.stderr ?? ""}
+${err?.message ?? ""}`);
+      route = loginRoute(
+        this.desktop.platform,
+        this.desktop.known()?.repoDir ?? "",
+        hostFromCredentialError(`${err?.stderr ?? ""}
+${err?.message ?? ""}`),
+        this.desktop.lastCandidates,
+        this.desktop.known()?.git?.path ?? ""
+      );
+      this.desktop.forgetLogin();
+    }
+    const shallowCut = !corrupt && !staleLock && !identity && !ownership && !credentials && this.footprintState()?.shallow === true && looksLikeUnrelatedHistories(err?.stderr, err?.stdout);
     const lines = [err?.message ?? "Unknown error.", ...reason];
+    if (shallowCut) {
+      lines.push(
+        "",
+        "This device keeps a shortened history, and the cut fell above the last commit this branch shares with the remote's, so git sees two unrelated histories. Nothing is lost on either side. The repair fetches older commits until the two meet again; then pull works as before."
+      );
+    }
     if (corrupt) {
       lines.push(
         "",
-        "This is not about the operation you ran: the repository's object database is damaged. An empty object file is what git leaves when it was stopped mid-write \u2014 Android does that to Termux in the background, and a cancelled operation can do it too.",
+        "This is not about the operation you ran: the repository's object database is damaged. An empty object file is what git leaves when it was stopped mid-write: Android does that to Termux in the background, and a cancelled operation can do it too.",
         "The repair removes only files that are EMPTY, which cannot contain anything, and then fetches to bring the real objects back from the remote. Nothing that holds data is touched."
       );
     }
@@ -14975,19 +17561,27 @@ ${err?.stderr ?? ""}`, err?.stdout);
     if (identity) {
       lines.push(
         "",
-        "git has no name and email to sign this repository's commits with \u2014 a re-clone brings a fresh .git, and the local identity dies with the old one. The button copies the command that sets a LOCAL identity at the Termux terminal; what you type there never reaches the plugin."
+        "git has no name and email to sign this repository's commits with: a re-clone brings a fresh .git, and the local identity dies with the old one. The button copies the command that sets a LOCAL identity at the Termux terminal; what you type there never reaches the plugin."
       );
     }
     if (ownership) {
       lines.push(
         "",
-        "git refuses to touch this repository because its files belong to another uid \u2014 the normal state of Android shared storage. The one-line fix tells git to trust exactly this directory; the button copies it and opens Termux."
+        "git refuses to touch this repository because its files belong to another uid: the normal state of Android shared storage. The one-line fix tells git to trust exactly this directory; the button copies it and opens Termux."
       );
     }
     if (credentials) {
       lines.push(
         "",
-        "The remote refused the credentials this repository has saved \u2014 what a token that expired or was revoked looks like from here. Nothing but a terminal can fix it: the runner is never allowed to prompt, because a prompt nobody can answer is an operation that hangs. The button copies the command that asks again in Termux and opens it; what you type there is saved there and never reaches the plugin."
+        "The remote refused the credentials this repository has saved: what a token that expired or was revoked looks like from here. Nothing but a terminal can fix it: the runner is never allowed to prompt, because a prompt nobody can answer is an operation that hangs. The button copies the command that asks again in Termux and opens it; what you type there is saved there and never reaches the plugin."
+      );
+    }
+    if (desktopLogin) {
+      lines.push(
+        "",
+        "No login for this remote was found on this computer" + (tried !== "" ? ` (looked in: ${tried}).` : "."),
+        "A Git client's own sign-in (Sourcetree, Fork, GitHub Desktop) stays inside that client; other programs cannot use it.",
+        `Press Sign in: choose the account, then sign in through the browser (OAuth) or with an access token. The login is kept in ${this.desktop.loginStore.label}, and git takes it from there.`
       );
     }
     new ResultModal(this.app, title, lines, {
@@ -14997,8 +17591,203 @@ ${err?.stderr ?? ""}`, err?.stdout);
       // One cause, one button. The flags above are already mutually
       // exclusive, so the first match is the only match; a chain of five
       // ternaries was where that stopped being readable.
-      actions: this.mutationErrorAction({ corrupt, staleLock, identity, ownership, credentials })
+      actions: desktopLogin && route !== null ? this.desktopLoginActions(route) : this.mutationErrorAction({ corrupt: corrupt || shallowCut, staleLock, identity, ownership, credentials })
     }).open();
+  }
+  /** A desktop that found no login: sign in from the plugin, or fetch again after signing in elsewhere. */
+  desktopLoginActions(_route) {
+    return [
+      { label: "Sign in\u2026", cta: true, onClick: () => void this.cmdSignIn() },
+      { label: "Fetch again", onClick: () => void this.fetchAgainChecked() }
+    ];
+  }
+  /**
+   * Remember the selected login for this repository so future requests use the
+   * same account.
+   */
+  async cmdSignIn() {
+    const d = this.bridgeKind === "direct" ? this.desktop : null;
+    if (d === null) {
+      new import_obsidian20.Notice("Signing in from the plugin works on a computer. On Android the login is the one saved in Termux.");
+      return;
+    }
+    const remote = await d.remoteAccount();
+    if (remote === null) {
+      new import_obsidian20.Notice("This remote is not an https address (or there is none): with ssh, the key decides the account.");
+      return;
+    }
+    if (d.platform !== "darwin" && await d.keychainHelper() === null) {
+      new ResultModal(this.app, "Native Git: one step before signing in", [missingStoreAdvice(d.platform)], {
+        actions: d.platform === "win32" ? [{ label: "Open git-scm.com", cta: true, onClick: () => void window.open("https://git-scm.com/download/win") }] : void 0
+      }).open();
+      return;
+    }
+    if (d.platform === "darwin" && await d.keychainHelper() === null) {
+      new ResultModal(this.app, "Native Git: one step before signing in", [
+        "The git this plugin uses on this Mac cannot reach the keychain, so a login could not be kept.",
+        "Apple's command line developer tools bring a git that can. Press Install: macOS opens its own installer (a few minutes), then press Sign in again."
+      ], {
+        actions: [
+          {
+            label: "Install\u2026",
+            cta: true,
+            onClick: () => void d.installAppleTools().then((ok) => {
+              d.forget();
+              new import_obsidian20.Notice(ok ? "Follow Apple's installer, then press Sign in again." : "macOS did not open its installer.");
+            })
+          }
+        ]
+      }).open();
+      return;
+    }
+    const found = await d.accounts(remote.host);
+    const provider = oauthProviderFor(remote.host);
+    const done = (login, store) => {
+      new import_obsidian20.Notice(`Signed in to ${remote.host} as ${login}. The login is kept in ${store}.`);
+      void this.cmdFetch();
+    };
+    new SignInModal(this.app, {
+      host: remote.host,
+      choices: accountChoices(remote.user, remote.owner, found),
+      oauthLabel: oauthReady(provider) ? provider.label : "",
+      oauthNote: provider !== null && provider.app.clientId === "" || provider?.id === "github" && provider.app.clientSecret === "" ? `The browser sign-in to ${provider?.label ?? remote.host} is not set up in this build of the plugin yet. Use an access token below.` : void 0,
+      tokenName: tokenNameFor(remote.host),
+      tokenPage: tokenPageFor(remote.host),
+      storeLabel: d.loginStore.label,
+      openUrl: (url) => window.open(url),
+      onToken: async (account, token) => {
+        const r = await d.saveLogin(remote.host, account, token);
+        if (r.ok) done(account, r.store);
+        return r.ok ? "" : r.error;
+      },
+      onOAuth: async (account) => {
+        if (!oauthReady(provider)) return "The browser sign-in is not available for this host.";
+        const state = randomToken(16);
+        const loop = await openLoopback(state, void 0, void 0, loopbackPortFor(provider));
+        if (loop === null) return "The plugin could not open a local address for the browser to return to (is another sign-in still waiting?).";
+        const { verifier, challenge } = await pkcePair();
+        window.open(authorizeUrl(provider, loop.redirectUri, state, challenge, account));
+        const back = await loop.result;
+        if ("error" in back) {
+          return back.error === "access_denied" ? "Access was not allowed on the host's page." : back.error === "timeout" ? "The browser did not come back in ten minutes." : `The host answered: ${back.error}.`;
+        }
+        const http = async (req) => {
+          const r2 = await (0, import_obsidian20.requestUrl)({ url: req.url, method: req.method, headers: req.headers, body: req.body, throw: false });
+          return { status: r2.status, text: r2.text };
+        };
+        let token;
+        try {
+          token = await exchangeCode(provider, http, back.code, loop.redirectUri, verifier);
+        } catch (e) {
+          return `The host did not give a token: ${e.message}`;
+        }
+        const login = await fetchLogin(provider, http, token) || account;
+        const r = await d.saveLogin(remote.host, login, token);
+        if (!r.ok) return r.error;
+        if (login.toLowerCase() !== account.toLowerCase()) {
+          new import_obsidian20.Notice(`The browser was signed in as ${login}, not ${account}: this repository now uses ${login}.`, 1e4);
+        }
+        done(login, r.store);
+        return "";
+      }
+    }).open();
+  }
+  /**
+   * Which account the remote uses, chosen from those this computer is signed
+   * in with, or a new one to sign in as. Desktop only: on Android the login
+   * lives in Termux, where the plugin does not look.
+   */
+  async cmdChooseAccount() {
+    const d = this.bridgeKind === "direct" ? this.desktop : null;
+    if (d === null) {
+      new import_obsidian20.Notice("Choosing the account works on a computer. On Android the login is the one saved in Termux.");
+      return;
+    }
+    const remote = await d.remoteAccount();
+    if (remote === null) {
+      new import_obsidian20.Notice("This remote is not an https address (or there is none): with ssh, the key decides the account.");
+      return;
+    }
+    const accounts = await d.accounts(remote.host);
+    new AccountModal(this.app, {
+      host: remote.host,
+      current: remote.user,
+      accounts,
+      onPick: (user, known) => void this.useAccount(remote.host, user, known, accounts)
+    }).open();
+  }
+  async useAccount(host, user, known, all) {
+    const d = this.desktop;
+    const set = await d.setAccount(host, user);
+    if (!set.ok) {
+      new import_obsidian20.Notice("git could not write the account into this repository's settings.");
+      await set.undo();
+      return;
+    }
+    const ghHas = all.some((a) => a.source === "gh" && a.user.toLowerCase() === user.toLowerCase());
+    const ghActive = all.find((a) => a.source === "gh" && a.active === true);
+    if (ghHas && ghActive !== void 0 && ghActive.user.toLowerCase() !== user.toLowerCase()) {
+      const yes = await new Promise(
+        (resolve) => new ConfirmModal(
+          this.app,
+          {
+            title: "Switch GitHub CLI's account?",
+            body: [
+              `GitHub CLI gives its login only for its active account, now ${ghActive.user}.`,
+              `To use ${user} here, it has to become the active account. Other programs that use GitHub CLI (and gh in Terminal) will then use ${user} too.`
+            ],
+            confirmLabel: `Switch to ${user}`
+          },
+          resolve
+        ).open()
+      );
+      if (yes && !await d.ghSwitch(host, user)) new import_obsidian20.Notice("GitHub CLI did not switch the account.");
+    }
+    const found = await d.checkLogin();
+    if (found !== null) {
+      new import_obsidian20.Notice(`${host} accepts ${user} (login from ${found}).`);
+      void this.cmdFetch();
+      return;
+    }
+    if (known !== void 0) {
+      await set.undo();
+      new ResultModal(this.app, "Native Git: account not accepted", [
+        `${host} did not accept the login saved for ${user} (${accountSourceLabel(known.source)}). The previous account is back.`,
+        "The login may have expired, or this account has no access to the repository."
+      ], { isError: true }).open();
+      return;
+    }
+    new ResultModal(this.app, `Native Git: sign in as ${user}`, [
+      `This computer has no login for ${user} at ${host} yet. The repository now asks for ${user}.`,
+      "Press Sign in: through the browser (OAuth) or with an access token."
+    ], { actions: this.desktopLoginActions() }).open();
+  }
+  /**
+   * "Fetch again" after a sign-in: when GitHub CLI's active account is not
+   * the one this repository asks for (the browser was signed in to another
+   * one), say so and offer the ways out instead of failing the same way.
+   */
+  async fetchAgainChecked() {
+    const d = this.bridgeKind === "direct" ? this.desktop : null;
+    const remote = d !== null ? await d.remoteAccount() : null;
+    if (d === null || remote === null || remote.user === "") return void this.cmdFetch();
+    const all = await d.accounts(remote.host);
+    const active = all.find((a) => a.source === "gh" && a.active === true);
+    const wanted = remote.user;
+    if (active === void 0 || active.user.toLowerCase() === wanted.toLowerCase()) return void this.cmdFetch();
+    if (await d.checkLogin() !== null) return void this.cmdFetch();
+    const ghHasWanted = all.some((a) => a.source === "gh" && a.user.toLowerCase() === wanted.toLowerCase());
+    const actions = [
+      { label: `Use ${active.user} here`, cta: true, onClick: () => void this.useAccount(remote.host, active.user, active, all) }
+    ];
+    if (ghHasWanted) {
+      actions.push({ label: `Switch GitHub CLI to ${wanted}`, onClick: () => void this.useAccount(remote.host, wanted, all.find((a) => a.user.toLowerCase() === wanted.toLowerCase()), all) });
+    }
+    actions.push({ label: "Choose the account\u2026", onClick: () => void this.cmdChooseAccount() });
+    new ResultModal(this.app, "Native Git: another account signed in", [
+      `GitHub CLI is signed in as ${active.user}, and this repository uses ${wanted}.`,
+      `Use ${active.user} for this repository, or sign in as ${wanted}` + (ghHasWanted ? " (GitHub CLI already knows it)." : " (in the browser, switch to that account first).")
+    ], { isError: true, actions }).open();
   }
   /** The single button a recognised failure carries, or none. */
   mutationErrorAction(cause) {
@@ -15049,7 +17838,7 @@ ${err?.stderr ?? ""}`, err?.stdout);
       liveProcesses: procs
     });
     if (plan.kind === "no-lock") {
-      new import_obsidian17.Notice("No lock file is there \u2014 it may have been released already.");
+      new import_obsidian20.Notice("No lock file is there: it may have been released already.");
       return;
     }
     const desktop = this.bridgeKind === "direct";
@@ -15059,8 +17848,8 @@ ${err?.stderr ?? ""}`, err?.stdout);
       if (!result) return;
       if (!result.ok) return this.renderMutationError("Native Git: unlock failed", result);
       this.absorbStatusData(result.data ?? {});
-      new import_obsidian17.Notice(
-        result.data?.lockRemoved === "true" ? "Lock removed. Nothing was stopped. Run the operation again." : "No lock file was there \u2014 it may have been released already. Run the operation again."
+      new import_obsidian20.Notice(
+        result.data?.lockRemoved === "true" ? "Lock removed. Nothing was stopped. Run the operation again." : "No lock file was there: it may have been released already. Run the operation again."
       );
     };
     if (plan.kind === "corpse") {
@@ -15087,7 +17876,7 @@ ${err?.stderr ?? ""}`, err?.stdout);
         this.app,
         "A git command seems to be running",
         [
-          `The lock was written ${d.lockAgeSeconds ?? "?"} seconds ago and a live git process exists \u2014 that reads as a command still working, not a leftover. Waiting is the safe choice: interrupting a write is how object files end up empty.`,
+          `The lock was written ${d.lockAgeSeconds ?? "?"} seconds ago and a live git process exists: that reads as a command still working, not a leftover. Waiting is the safe choice: interrupting a write is how object files end up empty.`,
           `Running now:
 ${procs.join("\n")}`
         ],
@@ -15133,7 +17922,7 @@ ${procs.join("\n")}`
   }
   /**
    * The kill half, always behind this confirmation: it stops
-   * every Termux process — an open terminal session included — and the
+   * every Termux process, an open terminal session included, and the
    * window has to say so, every time.
    */
   confirmStaleLockKill(procs, age = "") {
@@ -15143,7 +17932,7 @@ ${procs.join("\n")}`
         title: "Delete the stale git lock?",
         body: [
           ".git/index.lock guards the repository while one git process writes. A process Android killed leaves it behind, and every operation then fails with 'another git process seems to be running'.",
-          "To make the removal safe, EVERY Termux process is stopped first \u2014 including a terminal session, if one is open \u2014 and the runner arrives in a fresh Termux started by the trigger. Only then is the lock file deleted.",
+          "To make the removal safe, EVERY Termux process is stopped first, including a terminal session, if one is open, and the runner arrives in a fresh Termux started by the trigger. Only then is the lock file deleted.",
           ...age === "" ? [] : [`The lock was written ${age}.`],
           procs.length > 0 ? `What is running in Termux and stops now (process, then how long it has run): ${procs.join(", ")}. A session that has sat there for hours is a forgotten one; one started a minute ago is somebody at work.` : "Do not run this while a download you started in Termux is still visibly working."
         ],
@@ -15158,8 +17947,8 @@ ${procs.join("\n")}`
         if (!result.ok) return this.renderMutationError("Native Git: unlock failed", result);
         this.absorbStatusData(result.data ?? {});
         const killed = (result.data?.killedProcesses ?? "").split("\n").filter((s) => s.trim() !== "").length;
-        new import_obsidian17.Notice(
-          result.data?.lockRemoved === "true" ? `Stale lock removed${killed > 0 ? ` (${killed} process${killed === 1 ? "" : "es"} stopped)` : ""}. Run the operation again.` : "No lock file was there \u2014 it may have been released already. Run the operation again."
+        new import_obsidian20.Notice(
+          result.data?.lockRemoved === "true" ? `Stale lock removed${killed > 0 ? ` (${killed} process${killed === 1 ? "" : "es"} stopped)` : ""}. Run the operation again.` : "No lock file was there: it may have been released already. Run the operation again."
         );
       }
     ).open();
@@ -15172,14 +17961,14 @@ ${procs.join("\n")}`
    */
   openTermuxCommandModal(opts) {
     if (opts.command === null) {
-      new import_obsidian17.Notice(
-        "Set the repository path in settings first \u2014 the command addresses the vault by its absolute path in Termux."
+      new import_obsidian20.Notice(
+        "Set the repository path in settings first: the command addresses the vault by its absolute path in Termux."
       );
       return;
     }
     const cmd = opts.command;
     void navigator.clipboard.writeText(cmd);
-    new import_obsidian17.Notice("Command copied - long-press in Termux to paste, then Enter.");
+    new import_obsidian20.Notice("Command copied - long-press in Termux to paste, then Enter.");
     new ResultModal(this.app, opts.title, opts.body, {
       collapsed: { label: "The copied command", text: cmd },
       actions: [
@@ -15205,45 +17994,37 @@ ${procs.join("\n")}`
       command: identitySetupCommand(this.deviceSettings.repoPathHint),
       title: "Set the git identity in Termux",
       body: [
-        "1. The command is copied. In Termux: paste, Enter, then type the name and the email git should sign this repository's commits with. git answers with the two keys it now has \u2014 the values stay in Termux.",
+        "1. The command is copied. In Termux: paste, Enter, then type the name and the email git should sign this repository's commits with. git answers with the two keys it now has: the values stay in Termux.",
         "2. Come back and run the operation again. The identity is LOCAL to this repository, so a global one is no longer needed for it."
       ]
     });
   }
   /**
    * The `safe.directory` fix as a button. A repository git refuses cannot be
-   * repaired through an ordinary action — the runner rejects the profile
-   * before the dispatcher — so the clipboard command avoids adding a dispatch state before validation.
+   * repaired through an ordinary action: the runner rejects the profile
+   * before the dispatcher, so the clipboard command avoids adding a dispatch state before validation.
    */
   cmdFixSafeDirectory() {
     this.openTermuxCommandModal({
       command: safeDirectoryCommand(this.deviceSettings.repoPathHint),
       title: "Allow git to use this repository",
       body: [
-        "1. The command is copied. In Termux: paste, Enter. It tells git to trust exactly this directory \u2014 the files on shared storage belong to another uid, which is why git refuses them.",
+        "1. The command is copied. In Termux: paste, Enter. It tells git to trust exactly this directory: the files on shared storage belong to another uid, which is why git refuses them.",
         "2. Come back and run the operation again."
       ]
     });
   }
   /**
-   * Remove the global credential helper, in Termux and by hand.
-   *
-   * The local reset beside it is the fix for THIS repository and touches
-   * nothing outside the vault; this one reaches every repository on the
-   * device, which is the point of it and also the reason it is not a one-tap
-   * action. The user runs it themselves, at a terminal, and the listing that
-   * follows shows what is left — key names only, never a value. Offered only
-   * while this repository has a helper of its own: stripping the global one
-   * from a repository with nothing else to authenticate with is the same
-   * mistake the identity's ordering rule exists to prevent.
+   * Removing a global helper affects other repositories. Keep that decision in
+   * Termux and offer a local reset separately.
    */
   cmdDropGlobalCredHelper() {
     this.openTermuxCommandModal({
       command: dropGlobalCredHelperCommand(),
       title: "Remove the global credential helper",
       body: [
-        "1. The command is copied. In Termux: paste, Enter. One line, no output \u2014 it removes credential.helper from the GLOBAL git configuration and reads no value.",
-        "2. Come back and press Check again: the helper is gone from the scope list. This affects every repository on the device, not only this vault \u2014 ones with a helper of their own keep working; any that relied on the global one asks for credentials again next time it reaches its remote."
+        "1. The command is copied. In Termux: paste, Enter. One line, no output: it removes credential.helper from the GLOBAL git configuration and reads no value.",
+        "2. Come back and press Check again: the helper is gone from the scope list. This affects every repository on the device, not only this vault: ones with a helper of their own keep working; any that relied on the global one asks for credentials again next time it reaches its remote."
       ]
     });
   }
@@ -15260,7 +18041,7 @@ ${procs.join("\n")}`
       }),
       title: "Enter the credentials in Termux",
       body: [
-        "1. The command is copied. In Termux: paste, Enter, then answer git's prompts \u2014 username and token for https, or the host-key question for ssh. The fetch that follows is the check: it either completes or says what is still wrong.",
+        "1. The command is copied. In Termux: paste, Enter, then answer git's prompts: username and token for https, or the host-key question for ssh. The fetch that follows is the check: it either completes or says what is still wrong.",
         "2. Come back and run the operation again. What you typed is saved for this repository, in Termux, and the plugin needs no prompt."
       ]
     });
@@ -15302,7 +18083,7 @@ ${procs.join("\n")}`
     const scopeTone = (scopes) => scopes.includes("local") ? "ok" : scopes.length === 0 ? "bad" : "warn";
     const lines = [
       {
-        note: hasAny ? "git can commit here." : "git has NO identity \u2014 the next commit or sync fails.",
+        note: hasAny ? "git can commit here." : "git has NO identity: the next commit or sync fails.",
         tone: hasAny ? "ok" : "bad"
       },
       {
@@ -15320,11 +18101,11 @@ ${procs.join("\n")}`
         value: helperScopes.join(", ") || "not set",
         tone: globalHelper ? "warn" : helperScopes.length === 0 ? "bad" : "ok"
       },
-      "Scopes only \u2014 no value is ever read."
+      "Scopes only: no value is ever read."
     ];
     if (!hasLocal) {
       lines.push({
-        note: hasGlobal ? "No LOCAL identity: commits use the global one, and will again after every re-clone. Set a local one first \u2014 only then is removing the global one safe." : "No LOCAL identity. Set one below; the values are typed in Termux and stay there.",
+        note: hasGlobal ? "No LOCAL identity: commits use the global one, and will again after every re-clone. Set a local one first: only then is removing the global one safe." : "No LOCAL identity. Set one below; the values are typed in Termux and stay there.",
         tone: hasGlobal ? "warn" : "bad"
       });
     } else if (hasGlobal) {
@@ -15340,7 +18121,7 @@ ${procs.join("\n")}`
       });
       if (localHelper) {
         lines.push({
-          note: "This repository has its own, so the global one can go \u2014 that ends it for every other repository too.",
+          note: "This repository has its own, so the global one can go: that ends it for every other repository too.",
           tone: "warn"
         });
       }
@@ -15388,7 +18169,7 @@ ${procs.join("\n")}`
         title: "Remove the global git identity?",
         body: [
           "Removes user.name and user.email from Termux's global git configuration. The values are not read or shown anywhere.",
-          "This repository keeps its own local identity. Any OTHER repository on this device without a local identity will refuse to commit until it gets one \u2014 that is the point: no more commits signed by accident."
+          "This repository keeps its own local identity. Any OTHER repository on this device without a local identity will refuse to commit until it gets one: that is the point: no more commits signed by accident."
         ],
         confirmLabel: "Remove global identity",
         danger: true
@@ -15399,7 +18180,7 @@ ${procs.join("\n")}`
         if (!result) return;
         if (!result.ok) return this.renderMutationError("Native Git: identity removal failed", result);
         this.absorbStatusData(result.data ?? {});
-        new import_obsidian17.Notice("Global git identity removed.");
+        new import_obsidian20.Notice("Global git identity removed.");
       }
     ).open();
   }
@@ -15422,14 +18203,14 @@ ${procs.join("\n")}`
         if (!result) return;
         if (!result.ok) return this.renderMutationError("Native Git: credential reset failed", result);
         this.absorbStatusData(result.data ?? {});
-        new import_obsidian17.Notice("This repository's own credential file now answers first.");
+        new import_obsidian20.Notice("This repository's own credential file now answers first.");
       }
     ).open();
   }
   openVaultFile(path) {
     const f = this.app.vault.getAbstractFileByPath(path);
-    if (f instanceof import_obsidian18.TFile) void this.app.workspace.getLeaf(false).openFile(f);
-    else new import_obsidian17.Notice(`Cannot open ${path} (not found in vault).`);
+    if (f instanceof import_obsidian21.TFile) void this.app.workspace.getLeaf(false).openFile(f);
+    else new import_obsidian20.Notice(`Cannot open ${path} (not found in vault).`);
   }
   async cmdFetch() {
     if (this.refuseWithoutRemote("fetch", false, () => void this.cmdFetch())) return;
@@ -15489,13 +18270,14 @@ ${procs.join("\n")}`
   refuseSwitchedOff(step, silent) {
     this.log.add("info", step, `Not run: ${step} is switched off on this device.`);
     if (!silent) {
-      new import_obsidian17.Notice(`Native Git: ${step} is switched off on this device (Settings, Automatic actions, Allow ${step}).`);
+      new import_obsidian20.Notice(`Native Git: ${step} is switched off on this device (Settings, Automatic actions, Allow ${step}).`);
     }
   }
   /**
    * Clear a denial only after a successful push. Transport errors do not change
    * the permission verdict.
    */
+  /** True when it opened a window of its own about the failure, so the caller shows no second one. */
   notePushOutcome(result, automatic, quiet = false) {
     if (result.ok) {
       if (this.lastRemoteUrl !== "") this.store.setValue(PUSH_OK_KEY, this.lastRemoteUrl);
@@ -15503,17 +18285,20 @@ ${procs.join("\n")}`
         this.store.setValue(PUSH_DENIED_KEY, "");
         this.log.add("info", "push", "A push succeeded; the record of the refused push is cleared.");
       }
-      return;
+      this.sizeRefusalNoticed = false;
+      return false;
     }
     const err = result.error;
     if (!looksLikePushDenied(err?.stderr, `${err?.stdout ?? ""}
-${err?.message ?? ""}`)) return;
+${err?.message ?? ""}`)) {
+      return this.noteSizeRefusal(result, automatic, quiet);
+    }
     const known = this.pushDeniedRemote() !== "";
     const remote = this.lastRemoteUrl || "the remote";
     this.store.setValue(PUSH_DENIED_KEY, remote);
     this.store.setValue(PUSH_OK_KEY, "");
     this.log.add("warn", "push", `The remote refused the push: this account has no right to write to ${remote}.`);
-    if (quiet || known && automatic) return;
+    if (quiet || known && automatic) return false;
     if (result.data?.branchInfo) this.absorbStatusData(result.data);
     const ahead = this.lastStatus?.status.ahead ?? 0;
     new ResultModal(
@@ -15532,7 +18317,7 @@ ${err?.message ?? ""}`)) return;
             cta: true,
             onClick: () => {
               void this.updateDeviceSettings({ allowCommit: false, allowPush: false }).then(
-                () => new import_obsidian17.Notice("Native Git: this device only pulls now. Change it in Settings, Automatic actions.")
+                () => new import_obsidian20.Notice("Native Git: this device only pulls now. Change it in Settings, Automatic actions.")
               );
             }
           },
@@ -15548,6 +18333,64 @@ ${err?.message ?? ""}`)) return;
         ]
       }
     ).open();
+    return false;
+  }
+  /**
+   * Keep local files and back up the commits before undoing a push rejected for
+   * size.
+   */
+  noteSizeRefusal(result, automatic, quiet) {
+    const err = result.error;
+    const kind = pushRefusedForSize(err?.stderr, `${err?.stdout ?? ""}
+${err?.message ?? ""}`);
+    if (kind === null) return false;
+    this.log.add(
+      "warn",
+      "push",
+      kind === "certain" ? "The remote refused the push for its size." : "The push broke off while it was being sent; with a large push that is usually the host's size limit."
+    );
+    if (quiet) return false;
+    if (automatic) {
+      if (!this.sizeRefusalNoticed) {
+        this.sizeRefusalNoticed = true;
+        this.notify("Native Git: the push did not go through, probably for its size. Press Push to see the choices.");
+      }
+      return false;
+    }
+    if (result.data?.branchInfo) this.absorbStatusData(result.data);
+    const ahead = this.lastStatus?.status.ahead ?? 0;
+    const undo = ahead > 0 ? [
+      {
+        label: `Undo the ${ahead === 1 ? "commit" : `${ahead} commits`} that cannot be pushed`,
+        onClick: () => void this.cmdUndoUnpushedCommits(ahead)
+      }
+    ] : [];
+    const takeApart = "Undoing them keeps every file as it is and turns what they contained back into uncommitted changes, so the large file can be left out or the work committed in smaller parts.";
+    if (kind === "certain") {
+      new ResultModal(
+        this.app,
+        "The push is too large for the remote",
+        [
+          "The remote said that a file or the push as a whole is over its limit. Trying again will end the same way: the commit that holds it has to change first.",
+          `${ahead === 1 ? "The commit" : "The commits"} made here ${ahead === 1 ? "stays" : "stay"} on this device until then. ${takeApart}`
+        ],
+        { isError: true, actions: undo }
+      ).open();
+      return true;
+    }
+    new ResultModal(
+      this.app,
+      "The push broke off partway",
+      [
+        "The connection was closed before the remote had everything. A weak link does that, and so does a host that drops a push of a few gigabytes.",
+        `Try once more first. If it breaks off again, the push is too large for the remote. ${takeApart}`
+      ],
+      {
+        isError: true,
+        actions: [{ label: "Push again", cta: true, onClick: () => void this.cmdPush() }, ...undo]
+      }
+    ).open();
+    return true;
   }
   /**
    * Keep the rejected commits on a backup branch and preserve the files as
@@ -15602,28 +18445,46 @@ ${err?.message ?? ""}`)) return;
     if (!result.ok) return this.renderMutationError("Native Git: pull failed", result);
     this.absorbStatusData(result.data ?? {});
     if (!silent) {
-      this.reportSuccess("Native Git: pull", ["Pull completed."], result.data?.pullOutput);
+      if (result.data?.unpublished === "true") {
+        this.reportSuccess("Native Git: pull", ["This branch is not on the remote yet, so there was nothing to pull. A push publishes it."]);
+      } else this.reportSuccess("Native Git: pull", ["Pull completed."], result.data?.pullOutput);
     }
   }
   /**
-   * The last moment a too-long filename can still be fixed is before it is
-   * committed: it commits and pushes cleanly from here, and then every OTHER
-   * clone fails to check it out — "Filename too long" on Windows' 260-character
-   * paths, the 255-byte segment limit everywhere else. Resolves true when the
-   * operation may proceed. The rename goes through Obsidian's own rename so
-   * links keep working; folders it will not rename automatically, it names.
+   * Check names before committing because another device may fail to check them
+   * out. Rename through Obsidian to update links.
    */
-  guardPathLimits() {
+  /**
+   * Skip paths known to be excluded. If Git cannot verify a path, keep the
+   * warning.
+   */
+  async committableIssues(issues) {
+    if (issues.length === 0) return issues;
+    const protectedPaths = this.effectiveProtectedPaths();
+    const inRepo = /* @__PURE__ */ new Map();
+    for (const issue of issues) {
+      const repoPath = this.repoPathOf(issue.path);
+      if (repoPath === null) continue;
+      if (protectedPaths.some((p) => repoPath === p || repoPath.startsWith(`${p}/`))) continue;
+      inRepo.set(repoPath, issue);
+    }
+    if (inRepo.size === 0 || !this.bridgeReady()) return [...inRepo.values()];
+    const result = await this.runOperation("check-ignore", { paths: [...inRepo.keys()] });
+    if (!result?.ok) return [...inRepo.values()];
+    for (const ignored of (result.data?.ignoredPaths ?? "").split("\n")) inRepo.delete(ignored);
+    return [...inRepo.values()];
+  }
+  async guardPathLimits() {
     const candidates = this.app.vault.getFiles().map((f) => f.path);
-    const issues = checkPathLimits(candidates);
-    if (issues.length === 0) return Promise.resolve(true);
+    const issues = await this.committableIssues(checkPathLimits(candidates));
+    if (issues.length === 0) return true;
     return new Promise((resolve) => {
       let handled = false;
       const shown = issues.slice(0, 8);
       const lines = [
         `${issues.length === 1 ? "One path is" : `${issues.length} paths are`} too long for other machines: the commit would succeed here and every other clone would fail to check it out ("Filename too long").`,
         ...shown.map(
-          (i) => `\u2022 ${i.path}` + (i.needsFolderRename ? " \u2014 a FOLDER name is the problem; rename it in Obsidian first" : "")
+          (i) => `\u2022 ${i.path}` + (i.needsFolderRename ? ": a FOLDER name is the problem; rename it in Obsidian first" : "")
         ),
         ...issues.length > shown.length ? [`\u2026and ${issues.length - shown.length} more.`] : []
       ];
@@ -15695,18 +18556,20 @@ ${err?.message ?? ""}`)) return;
     ).open();
   }
   /**
-   * The commit itself, split from the modal so the substitution rule is
-   * testable: the RAW message (variables visible) goes into the recents, the
-   * RENDERED one goes to git — what lands in history is the value, never the
-   * braces. The merge prefill is git's own, one-off: not remembered.
+   * Save the raw template in recents and send the expanded text to Git. Keep
+   * merge prefills out of recents.
    */
   async performCommit(message, mergeMsg) {
     if (!this.deviceSettings.allowCommit) return this.refuseSwitchedOff("commit", false);
     if (message !== mergeMsg) this.rememberCommitMessage(message);
-    const result = await this.runOperation("commit", {
-      protectedPaths: this.effectiveProtectedPaths(),
-      message: renderCommitTemplate(message, this.sharedPrefs.commitDateFormat)
-    });
+    const result = await this.runAskingAboutSize(
+      "commit",
+      {
+        protectedPaths: this.effectiveProtectedPaths(),
+        message: renderCommitTemplate(message, this.sharedPrefs.commitDateFormat)
+      },
+      false
+    );
     if (!result) return;
     if (!result.ok) return this.renderMutationError("Native Git: commit failed", result);
     this.absorbStatusData(result.data ?? {});
@@ -15719,6 +18582,43 @@ ${err?.message ?? ""}`)) return;
       result.data?.commitOutput
     );
   }
+  /**
+   * Retry LARGE_COMMIT only after approval. Return null when the caller has
+   * nothing left to report.
+   */
+  async runAskingAboutSize(action, args, silent) {
+    const limits = this.deviceSettings;
+    const first = await this.runOperation(action, { ...args, ...largeCommitArgs(limits, false) });
+    if (!first || first.ok || first.error?.code !== "LARGE_COMMIT") {
+      if (first?.ok) this.largeAutoNoticed = false;
+      return first;
+    }
+    if (first.data?.branchInfo) this.absorbStatusData(first.data);
+    const report = readLargeCommit(first.data);
+    this.log.add("warn", action, `Not committed, over the size limit: ${largeCommitSummary(report)}.`);
+    if (silent) {
+      if (!this.largeAutoNoticed) {
+        this.largeAutoNoticed = true;
+        this.notify(
+          `Native Git: the automatic sync did not commit (${largeCommitSummary(report)}). Press Commit or Sync to decide.`
+        );
+      }
+      return null;
+    }
+    const goAhead = await new Promise((resolve) => {
+      new ConfirmModal(
+        this.app,
+        {
+          title: "This commit is large",
+          body: largeCommitBody(report, limits),
+          confirmLabel: "Commit anyway"
+        },
+        (confirmed) => resolve(confirmed)
+      ).open();
+    });
+    if (!goAhead) return null;
+    return this.runOperation(action, { ...args, ...largeCommitArgs(limits, true) });
+  }
   async cmdPush() {
     if (!this.deviceSettings.allowPush) return this.refuseSwitchedOff("push", false);
     if (this.refuseWithoutRemote("push", false, () => void this.cmdPush())) return;
@@ -15726,8 +18626,14 @@ ${err?.message ?? ""}`)) return;
       protectedPaths: this.effectiveProtectedPaths()
     });
     if (!result) return;
-    this.notePushOutcome(result, false);
-    if (!result.ok) return this.renderMutationError("Native Git: push failed", result);
+    const explained = this.notePushOutcome(result, false);
+    if (!result.ok) {
+      if (explained) {
+        this.absorbStatusData(result.data ?? {});
+        return;
+      }
+      return this.renderMutationError("Native Git: push failed", result);
+    }
     this.absorbStatusData(result.data ?? {});
     this.reportSuccess("Native Git: push", ["Push completed."], result.data?.pushOutput);
   }
@@ -15773,19 +18679,29 @@ ${err?.message ?? ""}`)) return;
         localOnly ? "Not run: this repository has no remote, and commit is switched off or held back on this device." : "Not run: pull, commit and push are all switched off on this device."
       );
       if (!silent) {
-        new import_obsidian17.Notice("Native Git: pull, commit and push are all switched off on this device (Settings, Automatic actions).");
+        new import_obsidian20.Notice("Native Git: pull, commit and push are all switched off on this device (Settings, Automatic actions).");
       }
       return;
     }
     if (plan.kind === "steps") {
       return this.runSyncSteps(plan.steps, message ?? mergeMsg ?? this.renderedSlotMessage("sync"), silent, editsAtStart, localOnly);
     }
-    const result = await this.runOperation("sync", {
-      protectedPaths: this.effectiveProtectedPaths(),
-      message: message ?? mergeMsg ?? this.renderedSlotMessage("sync")
-    });
+    const result = await this.runAskingAboutSize(
+      "sync",
+      {
+        protectedPaths: this.effectiveProtectedPaths(),
+        message: message ?? mergeMsg ?? this.renderedSlotMessage("sync"),
+        // An automatic sync never publishes a branch made on this device.
+        ...silent ? { keepUnpublished: true } : {}
+      },
+      silent
+    );
     if (!result) return;
-    if (result.ok ? result.data?.pushed === "true" : true) this.notePushOutcome(result, silent);
+    const explained = (result.ok ? result.data?.pushed === "true" : true) && this.notePushOutcome(result, silent);
+    if (!result.ok && explained) {
+      this.absorbStatusData(result.data ?? {});
+      return;
+    }
     if (!result.ok) {
       if ((result.data?.steps ?? "").includes("committed-before-merge")) {
         this.log.add(
@@ -15803,7 +18719,11 @@ ${err?.message ?? ""}`)) return;
       `Steps: ${(result.data?.steps ?? "").split(",").join(" \u2192 ")}`,
       `Committed: ${result.data?.committed ?? "false"} \xB7 Pushed: ${result.data?.pushed ?? "false"}`
     ];
-    this.log.add("info", "sync", "Sync completed successfully.");
+    this.log.add(
+      "info",
+      "sync",
+      result.data?.unpublished === "true" ? "Sync completed. This branch is not on the remote; an automatic sync does not publish it. Press Sync to publish." : "Sync completed successfully."
+    );
     if (silent) this.notify("Native Git: sync completed.");
     else this.reportSuccess("Native Git: sync completed", lines, result.data?.pullOutput);
   }
@@ -15816,13 +18736,14 @@ ${err?.message ?? ""}`)) return;
     for (const step of steps) {
       const args = { protectedPaths: this.effectiveProtectedPaths() };
       if (step === "commit") args["message"] = message;
-      const result = await this.runOperation(step, args);
+      if (step === "push" && silent) args["keepUnpublished"] = true;
+      const result = step === "commit" ? await this.runAskingAboutSize("commit", args, silent) : await this.runOperation(step, args);
       if (!result) return;
       if (step === "push") this.notePushOutcome(result, silent);
       if (!result.ok) return this.renderMutationError(`Native Git: sync stopped at ${step}`, result);
       this.absorbStatusData(result.data ?? {});
       if (step === "pull") done.push("pulled");
-      else if (step === "push") done.push("pushed");
+      else if (step === "push") done.push(result.data?.unpublished === "true" ? "branch kept on this device" : "pushed");
       else done.push(result.data?.committed === "true" ? "committed" : "nothing to commit");
     }
     if (steps.includes("push")) {
@@ -15836,13 +18757,8 @@ ${err?.message ?? ""}`)) return;
     else this.reportSuccess("Native Git: partial sync", [summary]);
   }
   /**
-   * Clear away object files that are empty, then refetch.
-   *
-   * Confirmed rather than silent, because it touches `.git` — but the thing it
-   * removes is by construction empty, so there is nothing to set aside and
-   * nothing to lose. Anything corrupt that is NOT empty is reported and left
-   * alone: it may still hold recoverable data, and that is a decision for a
-   * person at a terminal.
+   * Confirm removal of empty loose objects. Preserve nonempty corrupt files for
+   * manual recovery.
    */
   /**
    * One implementation of "put this block back", for both surfaces that offer
@@ -15856,7 +18772,7 @@ ${err?.message ?? ""}`)) return;
       writeFile: (p, content) => this.writeRepoTextFile(p, content),
       stagePatch: (patch) => this.applyHunkPatch(patch, "index", false)
     });
-    new import_obsidian17.Notice(describeRestore(outcome, commitish.replace(/\^+$/, "").slice(0, 8)));
+    new import_obsidian20.Notice(describeRestore(outcome, commitish.replace(/\^+$/, "").slice(0, 8)));
     if (outcome.kind === "restored") void this.cmdStatus(true);
   }
   async cmdRepairObjects(skipConfirm = false) {
@@ -15870,7 +18786,7 @@ ${err?.message ?? ""}`)) return;
       {
         title: "Repair the repository?",
         body: [
-          "One repair walks every known problem in order: a leftover lock, the git identity and credential scopes, the sparse definition, then the object database \u2014 short steps, so a repair Android interrupts loses one step and not the whole run.",
+          "One repair walks every known problem in order: a leftover lock, the git identity and credential scopes, the sparse definition, a shortened history that lost the link between this branch and the remote's, then the object database, short steps, so a repair Android interrupts loses one step and not the whole run.",
           "Safe fixes happen by themselves and are narrated in the output panel; anything irreversible, expensive or needing Termux is asked about or listed at the end with its exact fix.",
           "Nothing that holds data is deleted. Objects that are damaged but not empty are reported instead, because they may still be recoverable.",
           "Your files, your commits and your remote are untouched by the repair itself; if a step needs anything more it asks before doing it."
@@ -15883,12 +18799,8 @@ ${err?.message ?? ""}`)) return;
     ).open();
   }
   /**
-   * Steps 1–5 and 7 of the unified repair (v16): triage once, fix what is
-   * safe to fix, and carry everything that needs the user into the final
-   * window as a note plus a button. Returns null when the repair must stop —
-   * a refused repository (nothing else can run), a running git command (the
-   * choice is to wait), or a failed step. The object-database steps follow in
-   * the caller; they have their own decision table.
+   * Run the shared checks once. Leave decisions that depend on the combined
+   * findings to the caller.
    */
   async runRepairPreSteps() {
     const summary = [];
@@ -15903,7 +18815,7 @@ ${err?.stderr ?? ""}`, err?.stdout)) {
           this.app,
           "Repository blocked: ownership",
           [
-            "git refuses this repository because its files belong to another uid \u2014 the normal state of Android shared storage \u2014 and every other repair step is blocked behind it.",
+            "git refuses this repository because its files belong to another uid, the normal state of Android shared storage, and every other repair step is blocked behind it.",
             "The one-line fix tells git to trust exactly this directory. Run it in Termux, then start the repair again."
           ],
           {
@@ -15954,6 +18866,8 @@ ${err?.stderr ?? ""}`, err?.stdout)) {
         // somebody's hand-made definition and the repair must not touch it.
         foreign: sparsePatterns.some((p) => !p.startsWith("!") && p !== "/*" || p === "!/*")
       },
+      // Absent from a runner older than this field: no step, as before.
+      historyCut: d.historyCut === "true",
       rescueBranches: list(d.rescueBranches),
       previousGitDirs: list(d.previousGitDirs)
     };
@@ -15968,7 +18882,7 @@ ${err?.stderr ?? ""}`, err?.stdout)) {
           if (r !== null) this.renderMutationError("Native Git: unlock failed", r);
           return null;
         }
-        summary.push("Removed a leftover index.lock \u2014 nothing was holding it, nothing was stopped.");
+        summary.push("Removed a leftover index.lock: nothing was holding it, nothing was stopped.");
         continue;
       }
       if (item.step === "lock" && item.act === "wait-running") {
@@ -15976,7 +18890,7 @@ ${err?.stderr ?? ""}`, err?.stdout)) {
           this.app,
           "A git command seems to be running",
           [
-            `The lock was written ${d.lockAgeSeconds ?? "?"} seconds ago and a live git process exists \u2014 that reads as a command still working. The repair stops here: waiting is the safe choice, and interrupting a write is how object files end up empty.`,
+            `The lock was written ${d.lockAgeSeconds ?? "?"} seconds ago and a live git process exists: that reads as a command still working. The repair stops here: waiting is the safe choice, and interrupting a write is how object files end up empty.`,
             `Running now:
 ${procs.join("\n")}`,
             "Run the repair again once it finishes."
@@ -15998,7 +18912,7 @@ ${procs.join("\n")}`,
       }
       if (item.step === "identity" && item.act === "offer-set") {
         summary.push(
-          facts.identity.any ? "This repository has no LOCAL git identity: commits fall back to the global one, silently, and again after every re-clone." : "git has NO identity to commit with \u2014 the next commit or sync will fail."
+          facts.identity.any ? "This repository has no LOCAL git identity: commits fall back to the global one, silently, and again after every re-clone." : "git has NO identity to commit with: the next commit or sync will fail."
         );
         actions.push({
           label: "Set the git identity\u2026",
@@ -16031,7 +18945,7 @@ ${procs.join("\n")}`,
       }
       if (item.step === "cred-helper" && item.act === "offer-drop-global") {
         summary.push(
-          "This repository has a credential helper of its own, so the global one is only shadowing it \u2014 here and in every other repository on this device that has none."
+          "This repository has a credential helper of its own, so the global one is only shadowing it: here and in every other repository on this device that has none."
         );
         actions.push({
           label: "Remove the global credential helper\u2026",
@@ -16067,9 +18981,50 @@ ${procs.join("\n")}`,
         );
         continue;
       }
+      if (item.step === "history" && item.act === "deepen") {
+        const r = await this.repairStep("repair-deepen", {}, "repair 3/7: shortened history");
+        if (r === null) return null;
+        const cutLine = "The shortened history had cut this branch off from the remote's: the cut hid the last commit the two share, so git saw two unrelated histories, pull refused to merge them and the ahead count was this device's whole history.";
+        if (!r.ok) {
+          const err = r.error;
+          const credentials = needsTermuxCredentials(`${err?.message ?? ""}
+${err?.stderr ?? ""}`, err?.stdout);
+          summary.push(
+            `${cutLine} Fetching the older commits failed, so it is not fixed yet: ${[
+              err?.message ?? "",
+              ...summarizeGitError(err?.stderr, err?.stdout, 2)
+            ].filter((l) => l !== "").join(" ")}`
+          );
+          if (credentials && this.bridgeKind === "companion") {
+            actions.push({
+              label: "Enter the credentials in Termux\u2026",
+              keepOpen: true,
+              onClick: () => this.cmdEnterCredentials()
+            });
+          }
+          continue;
+        }
+        const rd = r.data ?? {};
+        const by = Number(rd.deepenedBy ?? "0");
+        if (rd.historyCut === "false") {
+          summary.push(
+            `${cutLine} Fetched ${by} older commit${by === 1 ? "" : "s"} until the two met again; your files were not touched. The next sync pulls normally. The history on this device is now longer than its setting; once the pull is done, the setting can shorten it again.`
+          );
+        } else {
+          summary.push(
+            `${cutLine} ${by} older commits did not reach the shared commit, so this branch is further behind than the repair fetches on its own. Downloading the full history joins the two; it is one large download, asked about first.`
+          );
+          actions.push({
+            label: "Download the full history\u2026",
+            keepOpen: true,
+            onClick: () => void this.cmdUnshallow()
+          });
+        }
+        continue;
+      }
       if (item.step === "leftovers" && item.act === "rescue-branches") {
         summary.push(
-          `Repair backup branch${facts.rescueBranches.length === 1 ? "" : "es"} still there: ${facts.rescueBranches.join(", ")} \u2014 holding disk until deleted.`
+          `Repair backup branch${facts.rescueBranches.length === 1 ? "" : "es"} still there: ${facts.rescueBranches.join(", ")}: holding disk until deleted.`
         );
         actions.push({
           label: "Delete repair backup branch\u2026",
@@ -16089,7 +19044,7 @@ ${procs.join("\n")}`,
           );
           continue;
         }
-        const total = known.reduce((n, r) => n + r.sizeKb, 0);
+        const total = known.reduce((n2, r) => n2 + r.sizeKb, 0);
         summary.push(
           `A previous repository is still set aside (${known.map((r) => r.dir).join(", ")}), holding ${formatSize(total)} until it is deleted.`
         );
@@ -16116,6 +19071,9 @@ ${procs.join("\n")}`,
       `${stepLabel} finished ok=${result.ok}.`,
       [
         d.removedCount !== void 0 ? `removed: ${d.removedCount}` : "",
+        countLines(d.removedRefetched) > 0 ? `downloaded again: ${countLines(d.removedRefetched)}` : "",
+        countLines(d.removedPending) > 0 ? `waiting for the network:
+${(d.removedPending ?? "").trim()}` : "",
         d.commitGraphDropped === "true" ? "commit-graph cache: dropped (stale)" : "",
         (d.recoveredBy ?? "") !== "" ? `recovered by: ${d.recoveredBy}` : "",
         d.recoveredCount !== void 0 ? `recovered: ${d.recoveredCount}` : "",
@@ -16138,7 +19096,7 @@ ${(d.fsckMissing ?? "").trim()}` : "still missing: nothing"
    */
   async runRepairJob() {
     if (this.repairJobStep !== null) {
-      new import_obsidian17.Notice("A repair is already running.");
+      new import_obsidian20.Notice("A repair is already running.");
       return;
     }
     try {
@@ -16168,7 +19126,7 @@ ${(d.fsckMissing ?? "").trim()}` : "still missing: nothing"
         shallow: this.footprintState()?.shallow === true
       };
       const graphLine = sd.commitGraphDropped === "true" ? " Dropped a stale commit-graph cache; git rebuilds it once the history is whole." : "";
-      const removedLine = (removed === 0 ? "No empty object files were found; nothing needed removing." : `Removed ${removed} empty object file${removed === 1 ? "" : "s"}.`) + graphLine;
+      const removedLine = (removed === 0 ? "No empty object files were found; nothing needed removing." : `Removed ${removed} empty object file${removed === 1 ? "" : "s"}.`) + repairRefetchLine(countLines(sd.removedRefetched), countLines(sd.removedPending)) + graphLine;
       let stage = "scan";
       let findings = {
         fsckMissing: (sd.fsckMissing ?? "").trim(),
@@ -16205,7 +19163,7 @@ ${(d.fsckMissing ?? "").trim()}` : "still missing: nothing"
               [
                 ...summary.length > 0 ? [...summary, ""] : [],
                 removedLine,
-                (recoveredBy === "" ? "The targeted fetch recovered nothing \u2014 this remote does not hand out single objects." : "The targeted fetch did not bring everything back.") + " The remaining step downloads the whole history again; run the repair again when you are ready for that.",
+                (recoveredBy === "" ? "The targeted fetch recovered nothing: this remote does not hand out single objects." : "The targeted fetch did not bring everything back.") + " The remaining step downloads the whole history again; run the repair again when you are ready for that.",
                 summarizeFsckMissing(findings.fsckMissing)
               ],
               {
@@ -16255,13 +19213,16 @@ ${(d.fsckMissing ?? "").trim()}` : "still missing: nothing"
             const exact = offer.reclaimKb === blobKb && blobKb > 0;
             lines.push(
               "",
-              `The object store is ${formatSize(totalKb(stats))} and ${exact ? "holds" : "carries"} ${formatSize(offer.reclaimKb)} of ${offer.reason}${recoveredBy === "refetch" || recoveredBy === "recovery copy" ? " \u2014 a refetch downloads the whole history again and leaves the previous copy behind" : ""}.${exact ? " The cleanup takes it back." : " How much the cleanup actually frees is measured while it runs; this is the upper bound."}`
+              `The object store is ${formatSize(totalKb(stats))} and ${exact ? "holds" : "carries"} ${formatSize(offer.reclaimKb)} of ${offer.reason}${recoveredBy === "refetch" || recoveredBy === "recovery copy" ? ": a refetch downloads the whole history again and leaves the previous copy behind" : ""}.${exact ? " The cleanup takes it back." : " How much the cleanup actually frees is measured while it runs; this is the upper bound."}`
             );
             finalActions = [
               ...finalActions,
               {
                 label: `Free up to ${formatSize(offer.reclaimKb)}\u2026`,
-                onClick: () => void this.runMaintenanceSteps(stats)
+                // Through the confirmation, like the command: the numbers,
+                // the rescue branches, and the warning a shortened history
+                // gets. The label's ellipsis promises it.
+                onClick: () => this.confirmMaintenance(stats, sd.rescueBranches ?? "")
               }
             ];
           }
@@ -16274,7 +19235,7 @@ ${(d.fsckMissing ?? "").trim()}` : "still missing: nothing"
         if (decision.kind === "damaged") {
           lines.push(
             "",
-            "Nothing is missing any more. What git still reports is damaged content in objects that are NOT empty, and those are left alone on purpose: they may hold recoverable data, and recovering them means working in Termux \u2014 `git cat-file`, or restoring that object from another clone.",
+            "Nothing is missing any more. What git still reports is damaged content in objects that are NOT empty, and those are left alone on purpose: they may hold recoverable data, and recovering them means working in Termux, `git cat-file`, or restoring that object from another clone.",
             findings.fsckRemaining
           );
           new ResultModal(this.app, "Damaged objects left alone", lines, {
@@ -16310,9 +19271,9 @@ ${(d.fsckMissing ?? "").trim()}` : "still missing: nothing"
           const depth = this.deviceSettings.shallowDepth;
           lines.push(
             "",
-            "Nothing you do needs these objects. Commit, push, pull, sync, the diffs and the history inside the window all walk refs and the index, and they are all working \u2014 the check that names these walks further than any operation does, which on a shortened history means it can reach objects this device was never meant to hold.",
+            "Nothing you do needs these objects. Commit, push, pull, sync, the diffs and the history inside the window all walk refs and the index, and they are all working: the check that names these walks further than any operation does, which on a shortened history means it can reach objects this device was never meant to hold.",
             "Why the refetch changed nothing: it asks the remote for the depth this repository is set to, so older objects were never requested. That says nothing about whether the remote still has them.",
-            `The bounded fix is to re-request the newest ${depth} commits \u2014 one download of the window you already keep, which also rewrites the shallow boundary. Anything missing inside the window comes back; anything older stays absent, which is what the setting is for.`,
+            `The bounded fix is to re-request the newest ${depth} commits: one download of the window you already keep, which also rewrites the shallow boundary. Anything missing inside the window comes back; anything older stays absent, which is what the setting is for.`,
             "Leaving it exactly as it is remains a legitimate answer while everything works.",
             summarizeFsckMissing(findings.fsckMissing)
           );
@@ -16336,7 +19297,7 @@ ${(d.fsckMissing ?? "").trim()}` : "still missing: nothing"
         }
         lines.push(
           "",
-          "The remote does not have these objects either, so nothing can bring them back: the history that referenced them is gone on both sides. Cloning the vault again is the way out \u2014 your notes on disk are not affected by it.",
+          "The remote does not have these objects either, so nothing can bring them back: the history that referenced them is gone on both sides. Cloning the vault again is the way out: your notes on disk are not affected by it.",
           summarizeFsckMissing(findings.fsckMissing)
         );
         new ResultModal(this.app, "Repository still incomplete", lines, {
@@ -16363,7 +19324,7 @@ ${(d.fsckMissing ?? "").trim()}` : "still missing: nothing"
   /** The palette command bypasses the daily reminder limit. */
   cmdRescueCleanup() {
     if (this.lastRescueBranches.length === 0) {
-      new import_obsidian17.Notice("No ngb-rescue backup branch is known. Run Status once if one should be here.");
+      new import_obsidian20.Notice("No ngb-rescue backup branch is known. Run Status once if one should be here.");
       return;
     }
     this.showRescueCleanup(this.lastRescueBranches);
@@ -16373,7 +19334,7 @@ ${(d.fsckMissing ?? "").trim()}` : "still missing: nothing"
       this.app,
       "A repair backup branch is still here",
       [
-        `${refs.length === 1 ? `The branch '${refs[0]}' keeps` : `${refs.length} ngb-rescue branches keep`} the history a rebuild abandoned. Once you have checked nothing is lost, delete ${refs.length === 1 ? "it" : "them"} \u2014 until then the repair check keeps naming the old objects.`
+        `${refs.length === 1 ? `The branch '${refs[0]}' keeps` : `${refs.length} ngb-rescue branches keep`} the history a rebuild abandoned. Once you have checked nothing is lost, delete ${refs.length === 1 ? "it" : "them"}: until then the repair check keeps naming the old objects.`
       ],
       {
         actions: refs.slice(0, 3).map((r) => ({
@@ -16389,7 +19350,7 @@ ${(d.fsckMissing ?? "").trim()}` : "still missing: nothing"
       {
         title: "Delete the backup branch?",
         body: [
-          `'${ref}' points at the history that was abandoned by the rebuild. Deleting it makes those commits unreachable \u2014 check first that everything you need is in your files or already synced.`,
+          `'${ref}' points at the history that was abandoned by the rebuild. Deleting it makes those commits unreachable: check first that everything you need is in your files or already synced.`,
           "Your files and the rebuilt branch are not touched by this."
         ],
         confirmLabel: "Delete",
@@ -16439,7 +19400,7 @@ ${(d.fsckMissing ?? "").trim()}` : "still missing: nothing"
       {
         title: "Rebuild on the remote state?",
         body: [
-          `This moves the branch to what the remote has and rebuilds the index from it. Every file on disk stays exactly as it is \u2014 nothing is deleted or reverted \u2014 and everything the ${ahead > 0 ? `${ahead} local commit${ahead === 1 ? "" : "s"}` : "local history"} contained shows up as uncommitted changes, for the next sync to commit once.`,
+          `This moves the branch to what the remote has and rebuilds the index from it. Every file on disk stays exactly as it is, nothing is deleted or reverted, and everything the ${ahead > 0 ? `${ahead} local commit${ahead === 1 ? "" : "s"}` : "local history"} contained shows up as uncommitted changes, for the next sync to commit once.`,
           "The old history stays reachable under a backup branch, so nothing becomes unrecoverable. The local commit messages are what is lost: the separate commits become one.",
           "Anything currently staged is unstaged by the rebuild."
         ],
@@ -16467,7 +19428,7 @@ ${(d.fsckMissing ?? "").trim()}` : "still missing: nothing"
           "Branch rebuilt on the remote state",
           [
             "Your files are untouched; what the local commits contained is now uncommitted changes. Run Sync to commit and push it as one commit.",
-            `The old history is kept under the branch '${backup}'. Once you have checked nothing is lost, delete it with the button below \u2014 the repair check keeps naming its objects until it is gone.`
+            `The old history is kept under the branch '${backup}'. Once you have checked nothing is lost, delete it with the button below: the repair check keeps naming its objects until it is gone.`
           ],
           {
             actions: backup !== "" ? [
@@ -16504,18 +19465,8 @@ ${(d.fsckMissing ?? "").trim()}` : "still missing: nothing"
     ).open();
   }
   /**
-   * `git merge --abort` is `git reset --merge`: it has to put the working tree
-   * back, and it cannot do that while the sparse state is out of step with the
-   * index — entries under an excluded path with no file on disk. It then fails
-   * with a bare "git merge --abort failed", which names neither the cause nor
-   * the way out, and the repository is left mid-merge with every pull refusing.
-   *
-   * Observed on the device: two aborts failed, `sparse-checkout reapply`
-   * succeeded, and the next abort went through on the first try.
-   *
-   * The reapply is OFFERED, never run for the user. It rewrites which files are
-   * materialised in the working tree, and this plugin does not repair
-   * destructively on its own.
+   * Aborting a merge also restores files. Leave destructive recovery to the user
+   * if Git cannot restore them safely.
    */
   reportAbortMergeFailure(result) {
     const plan = abortMergeFailure(result);
@@ -16572,12 +19523,12 @@ ${(d.fsckMissing ?? "").trim()}` : "still missing: nothing"
   activeFilePath() {
     const f = this.app.workspace.getActiveFile();
     if (!f) {
-      new import_obsidian17.Notice("No active file.");
+      new import_obsidian20.Notice("No active file.");
       return null;
     }
     const inRepo = this.repoPathOf(f.path);
     if (inRepo === null) {
-      new import_obsidian17.Notice(`${f.path} is in the vault but outside the repository, so git knows nothing about it.`);
+      new import_obsidian20.Notice(`${f.path} is in the vault but outside the repository, so git knows nothing about it.`);
       return null;
     }
     return inRepo;
@@ -16634,7 +19585,7 @@ ${(d.fsckMissing ?? "").trim()}` : "still missing: nothing"
         title: "Restore file version?",
         body: [
           `File: ${e.pathAtCommit}`,
-          `Version: ${e.hash.slice(0, 8)} (${e.date.slice(0, 16).replace("T", " ")}) \u2014 ${e.subject}`,
+          `Version: ${e.hash.slice(0, 8)} (${e.date.slice(0, 16).replace("T", " ")}): ${e.subject}`,
           renamed ? `Note: the file had a different name at that commit. The historical content will be written into the CURRENT file (${currentPath}); nothing is created at the old path.` : "The current working-tree content of this file will be overwritten. The version stays in Git history, but uncommitted edits to this file are lost."
         ],
         confirmLabel: "Restore this version",
@@ -16715,14 +19666,161 @@ ${(d.fsckMissing ?? "").trim()}` : "still missing: nothing"
     }
     return parseFileLog(result.data?.log ?? "", path);
   }
+  /**
+   * The graph and the two scope switches need parents, ref names and a wider
+   * set of branches, so any of them asks for the extended log. With all three
+   * off the request is the one it always was.
+   */
   async loadRepoLogPage(skip, limit) {
-    const result = await this.runOperation("repo-log", { skip, limit });
+    const p = this.sharedPrefs;
+    const extended = p.historyGraph || p.historyAllBranches || p.historyRemotes;
+    const result = await this.runOperation(
+      "repo-log",
+      extended ? { skip, limit, extended: true, scope: p.historyAllBranches ? "all" : "current", remotes: p.historyRemotes } : { skip, limit }
+    );
     if (!result) return null;
     if (!result.ok) {
       this.renderMutationError("Native Git: history failed", result);
       return null;
     }
-    return parseRepoLog(result.data?.log ?? "");
+    if (skip === 0) {
+      const mergeHead = (result.data?.mergeHead ?? "").trim();
+      const head = (result.data?.head ?? "").trim();
+      const counted = Number.parseInt(result.data?.mergeConflicts ?? "", 10);
+      this.historyMerge = mergeHead !== "" && head !== "" ? { head, mergeHead, conflicts: Number.isFinite(counted) ? counted : null } : null;
+    }
+    return parseRepoLog(result.data?.log ?? "", result.data?.extended === "1");
+  }
+  refreshHistoryViews() {
+    for (const leaf of this.app.workspace.getLeavesOfType(NGB_HISTORY_VIEW)) {
+      if (leaf.view instanceof HistoryView) void leaf.view.refresh();
+    }
+  }
+  // ---------------------------------------------------------------- branches
+  /** The branches window: switch, create, delete. All of it local. */
+  cmdBranches() {
+    new BranchesModal(this.app, {
+      load: async () => {
+        const result = await this.runOperation("branch-list", {});
+        if (!result) return null;
+        if (!result.ok) {
+          this.renderMutationError("Native Git: could not read the branches", result);
+          return null;
+        }
+        return parseBranchList(result.data?.branchList ?? "");
+      },
+      create: (name) => this.branchChange("branch-create", { name, switch: true }, `Created '${name}' and switched to it.`),
+      switchTo: (name, track) => this.branchChange("branch-switch", track ? { name, track } : { name }, `Switched to '${name}'.`),
+      remove: (name) => this.branchDelete(name),
+      merge: (name, track) => this.branchMerge(name, track),
+      publish: async () => {
+        await this.cmdPush();
+        const result = await this.runOperation("branch-list", {});
+        return result?.ok ? parseBranchList(result.data?.branchList ?? "") : null;
+      }
+    }).open();
+  }
+  /** One branch change: run it, take in the status that came back, reload the history. */
+  /**
+   * Merging asks first: it adds commits to the current branch, and a conflict
+   * leaves a merge open that the user then has to finish or abort.
+   */
+  async branchMerge(name, track) {
+    const yes = await new Promise((resolve) => {
+      new ConfirmModal(
+        this.app,
+        {
+          title: "Merge this branch?",
+          body: [
+            `The commits of '${track ?? name}' are added to the branch you are on, on this device. Nothing is pushed.`,
+            "If both branches changed the same lines, the merge stops and you resolve the conflicts before it is finished."
+          ],
+          confirmLabel: "Merge",
+          icon: "git-merge"
+        },
+        resolve
+      ).open();
+    });
+    if (!yes) return null;
+    return this.branchChange(
+      "branch-merge",
+      { name, protectedPaths: this.effectiveProtectedPaths(), ...track ? { track } : {} },
+      `Merged '${track ?? name}' into the current branch.`,
+      "Native Git: the merge stopped"
+    );
+  }
+  async branchChange(action, args, done, failTitle = "Native Git: the branch change failed") {
+    const result = await this.runOperation(action, args);
+    if (!result) return null;
+    this.absorbStatusData(result.data ?? {});
+    if (!result.ok) {
+      this.renderMutationError(failTitle, result);
+      if (action === "branch-merge") {
+        for (const leaf of this.app.workspace.getLeavesOfType(NGB_HISTORY_VIEW)) {
+          if (leaf.view instanceof HistoryView) void leaf.view.refresh();
+        }
+      }
+      return null;
+    }
+    this.log.add("info", action, done);
+    this.notify(`Native Git: ${done}`);
+    for (const leaf of this.app.workspace.getLeavesOfType(NGB_HISTORY_VIEW)) {
+      if (leaf.view instanceof HistoryView) void leaf.view.refresh();
+    }
+    return parseBranchList(result.data?.branchList ?? "");
+  }
+  /**
+   * Deleting asks first, and asks a second time when git says the branch has
+   * commits that are on no other branch: that is the one case where the
+   * commits themselves go.
+   */
+  branchDelete(name) {
+    const ask = (title, body, label2) => new Promise((resolve) => {
+      new ConfirmModal(this.app, { title, body, confirmLabel: label2, icon: "trash-2", danger: true }, resolve).open();
+    });
+    return (async () => {
+      const yes = await ask(
+        "Delete this branch?",
+        [
+          `The branch '${name}' is deleted on this device.`,
+          "The remote keeps its copy, if it has one. Your files do not change."
+        ],
+        "Delete the branch"
+      );
+      if (!yes) return null;
+      const result = await this.runOperation("branch-delete", { name });
+      if (!result) return null;
+      if (!result.ok && result.error?.code === "BRANCH_NOT_MERGED") {
+        const force = await ask(
+          "This branch has commits of its own",
+          [
+            `'${name}' has commits that are on no other branch. Deleting it loses them.`,
+            "Merge the branch or push it first if you may need them."
+          ],
+          "Delete it and lose them"
+        );
+        if (!force) return null;
+        return this.branchChange("branch-delete", { name, force: true }, `Deleted '${name}'.`);
+      }
+      this.absorbStatusData(result.data ?? {});
+      if (!result.ok) {
+        this.renderMutationError("Native Git: the branch change failed", result);
+        return null;
+      }
+      this.log.add("info", "branch-delete", `Deleted '${name}'.`);
+      this.notify(`Native Git: Deleted '${name}'.`);
+      for (const leaf of this.app.workspace.getLeavesOfType(NGB_HISTORY_VIEW)) {
+        if (leaf.view instanceof HistoryView) void leaf.view.refresh();
+      }
+      return parseBranchList(result.data?.branchList ?? "");
+    })();
+  }
+  /** A history switch changes what the log holds, so the panel reloads. */
+  async setHistoryPref(patch) {
+    await this.setSharedPref(patch);
+    for (const leaf of this.app.workspace.getLeavesOfType(NGB_HISTORY_VIEW)) {
+      if (leaf.view instanceof HistoryView) void leaf.view.refresh();
+    }
   }
   /** The diff a commit introduced for one file, in an Obsidian pane. */
   async openCommitDiff(file, entry2) {
@@ -16735,10 +19833,8 @@ ${(d.fsckMissing ?? "").trim()}` : "still missing: nothing"
     });
   }
   /**
-   * Tap on a changed file in the status panel. A STAGED row shows what would
-   * be committed (HEAD → index); an unstaged row shows what is NOT staged yet
-   * (index → worktree) — so a file staged and then edited again shows two
-   * genuinely different diffs.
+   * A path can have both staged and unstaged changes. Choose the diff from the
+   * row's group.
    */
   async openStatusDiff(path, group) {
     if (group === "staged") {
@@ -16759,18 +19855,8 @@ ${(d.fsckMissing ?? "").trim()}` : "still missing: nothing"
   }
   // --------------------------------------------- the adapter boundary
   /*
-   * Everything below converts between git's paths and Obsidian's, and it is
-   * the ONLY place in the plugin that does. Paths out of git are
-   * repository-relative; Obsidian's adapter is vault-relative by definition.
-   * While the two roots coincide the conversion is the identity function and
-   * these wrappers cost nothing, which is exactly why the assumption survived
-   * this long: with two roots, every one of these calls would address a
-   * different real file and report success.
-   *
-   * A path with no counterpart answers `null` rather than being guessed at.
-   * That case is real and not an error: with the vault inside the repository,
-   * repository files above it are listed, diffed and staged perfectly well
-   * through the runner — Obsidian simply has no name for them.
+   * Convert paths at the vault boundary. Only the runner can address repository
+   * files outside the vault.
    */
   /** Obsidian's name for a repository path, or null when it is outside the vault. */
   vaultPathOf(repoPath) {
@@ -16815,10 +19901,8 @@ ${(d.fsckMissing ?? "").trim()}` : "still missing: nothing"
     await this.app.vault.adapter.writeBinary(p, data);
   }
   /**
-   * Move a repository file to Obsidian's trash. The trash is always `.trash`
-   * at the VAULT root, so a file outside the vault cannot go there at all —
-   * and `trashExcludePattern` is what keeps whatever does land there from
-   * being committed straight back by `git add -A`.
+   * Exclude .trash relative to the vault before moving a file there, or git add
+   * -A can stage it again.
    */
   async trashRepoPath(repoPath) {
     const p = this.vaultPathOf(repoPath);
@@ -16829,7 +19913,7 @@ ${(d.fsckMissing ?? "").trim()}` : "still missing: nothing"
   openRepoFile(repoPath) {
     const p = this.vaultPathOf(repoPath);
     if (p === null) {
-      new import_obsidian17.Notice(this.outsideVaultMessage(repoPath));
+      new import_obsidian20.Notice(this.outsideVaultMessage(repoPath));
       return;
     }
     this.openVaultFile(p);
@@ -16866,7 +19950,7 @@ ${(d.fsckMissing ?? "").trim()}` : "still missing: nothing"
       await this.app.workspace.revealLeaf(leaf);
       return;
     }
-    const menu = new import_obsidian17.Menu();
+    const menu = new import_obsidian20.Menu();
     this.buildGitMenu(menu, path);
     menu.showAtPosition(pos);
   }
@@ -16910,7 +19994,7 @@ ${(d.fsckMissing ?? "").trim()}` : "still missing: nothing"
   openWithDefaultApp(path) {
     const anyApp = this.app;
     if (typeof anyApp.openWithDefaultApp === "function") anyApp.openWithDefaultApp(path);
-    else new import_obsidian17.Notice("Opening with the default app is not available in this Obsidian version.");
+    else new import_obsidian20.Notice("Opening with the default app is not available in this Obsidian version.");
   }
   /**
    * Unified diff text for the diff pane. A root commit has no parent: when
@@ -16935,8 +20019,8 @@ ${(d.fsckMissing ?? "").trim()}` : "still missing: nothing"
     }
     const d = result.data ?? {};
     const num = (k) => {
-      const n = Number(d[k]);
-      return Number.isFinite(n) ? n : 0;
+      const n2 = Number(d[k]);
+      return Number.isFinite(n2) ? n2 : 0;
     };
     return {
       diff: d.diff ?? "",
@@ -17004,6 +20088,7 @@ ${(d.fsckMissing ?? "").trim()}` : "still missing: nothing"
       rowsPerGroup: this.deviceSettings.rowsPerGroup,
       lastSyncAt: this.store.getValue(LAST_SYNC_KEY) ?? void 0,
       fetchedAt: this.lastStatus?.fetchedAt,
+      submodules: this.lastStatus?.submodules,
       bridge: this.bridgeLabel(false),
       repoMissing: this.noRepository,
       noRemote: this.noRemote()
@@ -17038,24 +20123,22 @@ ${(d.fsckMissing ?? "").trim()}` : "still missing: nothing"
   }
   /** Local bridge diagnosis that works even when nothing comes back from Termux. */
   /**
-   * The setup guide: three parts in order, each with a one-tap action. Shown
-   * whenever an operation is attempted before the bridge is usable — on a
-   * fresh install that is the FIRST thing the user sees, so it must name the
-   * companion app and Termux, not just the missing token.
+   * Show the full setup sequence when pairing is incomplete so missing
+   * prerequisites are visible.
    */
   openSetupGuide(reason) {
     const s = this.deviceSettings;
-    if (!import_obsidian17.Platform.isAndroidApp) {
-      new import_obsidian17.Notice("Native Git Bridge works on Android only (it delegates git to Termux).");
+    if (!import_obsidian20.Platform.isAndroidApp) {
+      new import_obsidian20.Notice("Native Git Bridge works on Android only (it delegates git to Termux).");
       return;
     }
     const lines = [
       reason,
       "",
       "Three parts are needed, in this order:",
-      "1. Termux (runs the real git) \u2014 the F-Droid build.",
+      "1. Termux (runs the real git): the F-Droid build.",
       "2. Git Bridge Companion app (the only way Obsidian can trigger Termux).",
-      "3. One command pasted into Termux \u2014 it installs the runner and pairs this plugin automatically (no token typing).",
+      "3. One command pasted into Termux: it installs the runner and pairs this plugin automatically (no token typing).",
       "",
       `Termux: ${TERMUX_SITE_URL} (direct: ${TERMUX_FDROID_URL})`,
       `Companion APK: ${COMPANION_RELEASES_URL}`,
@@ -17079,7 +20162,7 @@ ${(d.fsckMissing ?? "").trim()}` : "still missing: nothing"
         keepOpen: true,
         onClick: () => {
           void navigator.clipboard.writeText(COMPANION_RELEASES_URL);
-          new import_obsidian17.Notice("Release link copied - open it in Chrome or Firefox and download the APK there.");
+          new import_obsidian20.Notice("Release link copied - open it in Chrome or Firefox and download the APK there.");
         }
       },
       {
@@ -17116,11 +20199,11 @@ ${(d.fsckMissing ?? "").trim()}` : "still missing: nothing"
     }
     if (!s.enabledOnThisDevice || !s.termuxIntegrationEnabled) {
       actions.unshift({
-        label: "Enable on this device",
+        label: s.enabledOnThisDevice ? "Enable Termux integration" : "Enable on this device",
         keepOpen: true,
         onClick: () => {
           void this.updateDeviceSettings({ enabledOnThisDevice: true, termuxIntegrationEnabled: true }).then(
-            () => new import_obsidian17.Notice("Enabled. Now do steps 1-3 if you have not yet.")
+            () => new import_obsidian20.Notice("Enabled. Now do steps 1-3 if you have not yet.")
           );
         }
       });
@@ -17148,14 +20231,9 @@ ${(d.fsckMissing ?? "").trim()}` : "still missing: nothing"
     return compareVersions(this.manifest.version, companion) > 0;
   }
   /**
-   * Each part carries a floor and a shipped version, and the advice has four
-   * states: below the floor — refuse and name
-   * the part actually at fault; between the floor and the current version —
-   * an update is available and everything keeps working; matched — silence;
-   * NEWER than this build knows — not an error but a CHOICE, with both exits
-   * named (update the plugin, or reinstall the other half pinned to this
-   * plugin's version). `kind` is what lets a surface pick buttons without
-   * parsing the text.
+   * Block versions below the minimum. Suggest updates for older compatible
+   * versions and offer both upgrade paths for newer ones. Use kind to select
+   * buttons.
    */
   versionAdvice() {
     const out2 = [];
@@ -17166,19 +20244,19 @@ ${(d.fsckMissing ?? "").trim()}` : "still missing: nothing"
         out2.push({
           part: "companion",
           kind: "below-floor",
-          text: `The companion app (${companion}) is older than this plugin can work with (needs at least ${COMPANION_MIN_VERSION}). Install the newest APK from the latest release \u2014 it updates over the current one.`
+          text: `The companion app (${companion}) is older than this plugin can work with (needs at least ${COMPANION_MIN_VERSION}). Install the newest APK from the latest release: it updates over the current one.`
         });
       } else if (compareVersions(plugin, companion) > 0) {
         out2.push({
           part: "companion",
           kind: "update-available",
-          text: `A newer companion app (${plugin}) ships with this plugin; the installed one (${companion}) keeps working. Update the APK when convenient \u2014 or stay on it by installing the matching plugin (the button explains how).`
+          text: `A newer companion app (${plugin}) ships with this plugin; the installed one (${companion}) keeps working. Update the APK when convenient, or stay on it by installing the matching plugin (the button explains how).`
         });
       } else if (compareVersions(plugin, companion) < 0) {
         out2.push({
           part: "plugin",
           kind: "newer-half",
-          text: `The companion app (${companion}) is NEWER than this plugin (${plugin}). Either update the plugin from the latest release, or install the companion APK matching ${plugin} from that release's page \u2014 every release keeps its own APK.`
+          text: `The companion app (${companion}) is NEWER than this plugin (${plugin}). Either update the plugin from the latest release, or install the companion APK matching ${plugin} from that release's page: every release keeps its own APK.`
         });
       }
     }
@@ -17186,13 +20264,13 @@ ${(d.fsckMissing ?? "").trim()}` : "still missing: nothing"
       out2.push({
         part: "runner",
         kind: "below-floor",
-        text: `The Termux runner (v${this.lastRunnerVersion}) is older than this plugin needs (v${RUNNER_MIN_VERSION}). Re-run the install command in Termux \u2014 updating the plugin never updates the runner.`
+        text: `The Termux runner (v${this.lastRunnerVersion}) is older than this plugin needs (v${RUNNER_MIN_VERSION}). Re-run the install command in Termux: updating the plugin never updates the runner.`
       });
     } else if (this.lastRunnerVersion > RUNNER_SHIPPED_VERSION) {
       out2.push({
         part: "runner",
         kind: "newer-half",
-        text: `The Termux runner (v${this.lastRunnerVersion}) is NEWER than this plugin knows (it ships v${RUNNER_SHIPPED_VERSION}). Either update the plugin from the latest release, or reinstall the runner pinned to this plugin \u2014 the install command in settings does exactly that.`
+        text: `The Termux runner (v${this.lastRunnerVersion}) is NEWER than this plugin knows (it ships v${RUNNER_SHIPPED_VERSION}). Either update the plugin from the latest release, or reinstall the runner pinned to this plugin: the install command in settings does exactly that.`
       });
     }
     return out2;
@@ -17208,10 +20286,10 @@ ${(d.fsckMissing ?? "").trim()}` : "still missing: nothing"
       this.app,
       "Match this companion by hand",
       [
-        `1. Open the release page for ${cv} in a real browser (Chrome/Firefox) \u2014 the button copies the link.`,
+        `1. Open the release page for ${cv} in a real browser (Chrome/Firefox): the button copies the link.`,
         "2. From its assets, download main.js, manifest.json and styles.css into .obsidian/plugins/native-git-bridge/ (replacing the three files).",
         "3. Reload the plugin (Settings -> Community plugins: toggle it off and on).",
-        "4. Re-run the install command from THAT plugin's settings \u2014 it is pinned to the same release, so the runner ends up matching too.",
+        "4. Re-run the install command from THAT plugin's settings: it is pinned to the same release, so the runner ends up matching too.",
         "Profiles, tokens and the runtime folder need no changes: the wire protocol and the profile format are the same across these releases."
       ],
       {
@@ -17222,7 +20300,7 @@ ${(d.fsckMissing ?? "").trim()}` : "still missing: nothing"
             keepOpen: true,
             onClick: () => {
               void navigator.clipboard.writeText(url);
-              new import_obsidian17.Notice("Release link copied - open it in Chrome or Firefox.");
+              new import_obsidian20.Notice("Release link copied - open it in Chrome or Firefox.");
             }
           }
         ]
@@ -17232,7 +20310,7 @@ ${(d.fsckMissing ?? "").trim()}` : "still missing: nothing"
   /**
    * Whether the stay-on-this-companion route may be offered: the downgrade
    * claim (profiles, tokens, runtime all readable by the older release) holds
-   * from 0.6.0 onward — profiles and the claim/pairing flow arrived there.
+   * from 0.6.0 onward: profiles and the claim/pairing flow arrived there.
    */
   stayOnCompanionAvailable() {
     return this.lastCompanionVersion !== "" && compareVersions(this.lastCompanionVersion, "0.6.0") >= 0;
@@ -17244,7 +20322,7 @@ ${(d.fsckMissing ?? "").trim()}` : "still missing: nothing"
   copyMatchingApkLink() {
     const url = releaseTagUrl(this.manifest.version);
     void navigator.clipboard.writeText(url);
-    new import_obsidian17.Notice("Release link copied - open it in Chrome or Firefox and install the APK from that page.");
+    new import_obsidian20.Notice("Release link copied - open it in Chrome or Firefox and install the APK from that page.");
   }
   /**
    * Derive the vault path from the repository layout. Return null without an
@@ -17298,11 +20376,11 @@ ${(d.fsckMissing ?? "").trim()}` : "still missing: nothing"
   copyLocalCommandAndOpenTermux() {
     const cmd = this.installCommandLocal();
     if (cmd === null) {
-      new import_obsidian17.Notice("Set the repository path in settings first \u2014 Termux needs the vault's absolute path.");
+      new import_obsidian20.Notice("Set the repository path in settings first: Termux needs the vault's absolute path.");
       return;
     }
     void navigator.clipboard.writeText(cmd);
-    new import_obsidian17.Notice("Offline install command copied - long-press in Termux to paste, then Enter.");
+    new import_obsidian20.Notice("Offline install command copied - long-press in Termux to paste, then Enter.");
     this.openTermux();
   }
   /** Open the latest release page (companion APK + plugin files live there). */
@@ -17312,7 +20390,7 @@ ${(d.fsckMissing ?? "").trim()}` : "still missing: nothing"
   /** Copy the install command, then bring Termux to the front (via the companion). */
   copyCommandAndOpenTermux() {
     void navigator.clipboard.writeText(this.installCommand());
-    new import_obsidian17.Notice("Install command copied - long-press in Termux to paste, then Enter.");
+    new import_obsidian20.Notice("Install command copied - long-press in Termux to paste, then Enter.");
     this.openTermux();
   }
   async cmdSelfCheck(timedOut = false) {
@@ -17335,7 +20413,7 @@ ${(d.fsckMissing ?? "").trim()}` : "still missing: nothing"
     for (const a of this.versionAdvice()) lines.push("", a.text);
     this.log.add(report.ok ? "info" : "warn", "self-check", report.verdict);
     const actions = [];
-    if (import_obsidian17.Platform.isAndroidApp && (!report.ok || outdated || this.versionAdvice().length > 0)) {
+    if (import_obsidian20.Platform.isAndroidApp && (!report.ok || outdated || this.versionAdvice().length > 0)) {
       actions.push({
         label: "Copy command & open Termux",
         cta: true,
@@ -17357,7 +20435,7 @@ ${(d.fsckMissing ?? "").trim()}` : "still missing: nothing"
         lines.push(
           "",
           `Termux is NOT installed on this device. Official site: ${TERMUX_SITE_URL}`,
-          `Direct F-Droid page: ${TERMUX_FDROID_URL} \u2014 do not use the Play Store build, it is deprecated.`
+          `Direct F-Droid page: ${TERMUX_FDROID_URL}. Do not use the Play Store build, it is deprecated.`
         );
       }
       if (this.lastCompanionAckMs === 0) {
@@ -17366,7 +20444,7 @@ ${(d.fsckMissing ?? "").trim()}` : "still missing: nothing"
           keepOpen: true,
           onClick: () => {
             void navigator.clipboard.writeText(COMPANION_RELEASES_URL);
-            new import_obsidian17.Notice("Release link copied - open it in Chrome or Firefox and download the APK there.");
+            new import_obsidian20.Notice("Release link copied - open it in Chrome or Firefox and download the APK there.");
           }
         });
       } else if (this.companionOutdated()) {
@@ -17400,7 +20478,7 @@ ${(d.fsckMissing ?? "").trim()}` : "still missing: nothing"
     if (!result) return;
     if (!result.ok) return this.renderMutationError("Native Git: unstage all failed", result);
     this.absorbStatusData(result.data ?? {});
-    this.notifyStaging("Unstaged all changes.");
+    this.notifyStaging("Unstaged all changes." + hiddenPutBackLine(result.data?.protectedUnstagedTotal));
   }
   async cmdStageFile(path, mode = "all") {
     const result = await this.runOperation("stage-file", {
@@ -17413,12 +20491,8 @@ ${(d.fsckMissing ?? "").trim()}` : "still missing: nothing"
     this.absorbStatusData(result.data ?? {});
   }
   /**
-   * Tree-layout folder actions, scoped to the GROUP the folder row lives in:
-   * stage in "Changes" stages tracked changes only (`git add -u`), stage in
-   * "Untracked" stages the new files (`git add`), unstage touches only what
-   * was staged (`git restore --staged`), discard in "Untracked" moves the new
-   * files to Obsidian's trash (reversible), elsewhere it is the confirmed
-   * git discard. One request per folder — never one per file.
+   * Limit folder actions to the selected status group and send a single request
+   * per folder.
    */
   folderAction(group, folderPath, kind) {
     if (kind === "stage") {
@@ -17646,6 +20720,8 @@ ${(d.fsckMissing ?? "").trim()}` : "still missing: nothing"
     if (!result) return;
     if (!result.ok) return this.renderMutationError("Native Git: unstage failed", result);
     this.absorbStatusData(result.data ?? {});
+    const putBack = hiddenPutBackLine(result.data?.protectedUnstagedTotal);
+    if (putBack !== "") new import_obsidian20.Notice(putBack.trim());
   }
   /**
    * Discard every unstaged change at once (the Changes group as a whole).
@@ -17654,13 +20730,13 @@ ${(d.fsckMissing ?? "").trim()}` : "still missing: nothing"
    */
   cmdDiscardAll() {
     const st = this.lastStatus?.status;
-    const n = st?.unstaged.length ?? 0;
+    const n2 = st?.unstaged.length ?? 0;
     new ConfirmModal(
       this.app,
       {
         title: "Discard all local changes?",
         body: [
-          n > 0 ? `${n} file${n === 1 ? "" : "s"} with unstaged changes will go back to the staged version (or to HEAD when nothing is staged for them).` : "All unstaged changes will go back to the staged version (or to HEAD).",
+          n2 > 0 ? `${n2} file${n2 === 1 ? "" : "s"} with unstaged changes will go back to the staged version (or to HEAD when nothing is staged for them).` : "All unstaged changes will go back to the staged version (or to HEAD).",
           "Staged changes and untracked files are kept. Protected sparse paths are excluded.",
           "This cannot be undone: the discarded edits are not in Git history."
         ],
@@ -17687,13 +20763,13 @@ ${(d.fsckMissing ?? "").trim()}` : "still missing: nothing"
    */
   cmdResetAll() {
     const st = this.lastStatus?.status;
-    const n = (st?.staged.length ?? 0) + (st?.unstaged.length ?? 0);
+    const n2 = (st?.staged.length ?? 0) + (st?.unstaged.length ?? 0);
     new ConfirmModal(
       this.app,
       {
         title: "Reset everything to HEAD?",
         body: [
-          n > 0 ? `${n} staged and unstaged change${n === 1 ? "" : "s"} will be thrown away; the working tree and the index go back to the last commit.` : "The working tree and the index go back to the last commit.",
+          n2 > 0 ? `${n2} staged and unstaged change${n2 === 1 ? "" : "s"} will be thrown away; the working tree and the index go back to the last commit.` : "The working tree and the index go back to the last commit.",
           "Untracked files are kept, and protected sparse paths are excluded. The branch itself is not moved: commits are untouched.",
           "This cannot be undone: nothing being discarded here is in Git history."
         ],
@@ -17721,7 +20797,7 @@ ${(d.fsckMissing ?? "").trim()}` : "still missing: nothing"
         body: [
           `File: ${path}`,
           "Tracked files are reset to the last commit; untracked files are deleted.",
-          "This cannot be undone \u2014 the changes are not in Git history."
+          "This cannot be undone: the changes are not in Git history."
         ],
         confirmLabel: "Discard changes",
         danger: true
@@ -17743,7 +20819,7 @@ ${(d.fsckMissing ?? "").trim()}` : "still missing: nothing"
     const report = { pluginSide: {}, problems: [] };
     const s = this.deviceSettings;
     report.pluginSide["Plugin version"] = this.manifest.version;
-    report.pluginSide["Platform"] = import_obsidian17.Platform.isAndroidApp ? "Android app" : import_obsidian17.Platform.isMobile ? "mobile" : "desktop";
+    report.pluginSide["Platform"] = import_obsidian20.Platform.isAndroidApp ? "Android app" : import_obsidian20.Platform.isMobile ? "mobile" : "desktop";
     report.pluginSide["Enabled on this device"] = String(s.enabledOnThisDevice);
     const viaTermux = this.bridgeKind !== "direct";
     if (viaTermux) {
@@ -17760,7 +20836,7 @@ ${(d.fsckMissing ?? "").trim()}` : "still missing: nothing"
     report.pluginSide["Active operation"] = this.lock.active ? `${this.lock.active.action} (${this.lock.active.id})` : "none";
     if (this.bridgeKind === "none")
       report.problems.push(
-        "No way to reach git from here: the bridge exists on Android (companion app + Termux) and on macOS and Windows (git started directly), so all operations are disabled on this device."
+        "No way to reach git from here: the bridge exists on Android (companion app + Termux) and on macOS, Windows and Linux (git started directly), so all operations are disabled on this device."
       );
     if (this.bridgeKind === "direct" && this.desktop !== null) {
       const facts = await this.desktop.discover();
@@ -17771,7 +20847,7 @@ ${(d.fsckMissing ?? "").trim()}` : "still missing: nothing"
     }
     if (this.store.isVolatile) report.problems.push("Device-local storage is unavailable; settings will not persist.");
     if (viaTermux && !s.authToken) report.problems.push("No pairing token configured.");
-    if (import_obsidian17.Platform.isAndroidApp) {
+    if (import_obsidian20.Platform.isAndroidApp) {
       if (this.isObsidianGitActiveOnDevice()) {
         report.problems.push(
           "obsidian-git is ACTIVE on this device (not device-disabled): incompatible with a native sparse-checkout index. Use its 'Disable on this device' toggle."
@@ -17812,7 +20888,7 @@ ${(d.fsckMissing ?? "").trim()}` : "still missing: nothing"
   }
   async cmdCancel() {
     if (!this.activeCancel) {
-      new import_obsidian17.Notice("No operation is currently awaiting a result.");
+      new import_obsidian20.Notice("No operation is currently awaiting a result.");
       return;
     }
     this.activeCancel.cancel();
@@ -17847,10 +20923,10 @@ function getLocalStorageBackend() {
   }
 }
 function describeLockAge(seconds) {
-  const n = seconds === void 0 || seconds === "" ? NaN : Number(seconds);
-  if (!Number.isFinite(n) || n < 0) return "at a time that could not be read";
-  if (n < 90) return `${Math.round(n)} seconds ago`;
-  if (n < 5400) return `${Math.round(n / 60)} minutes ago`;
-  if (n < 172800) return `${Math.round(n / 3600)} hours ago`;
-  return `${Math.round(n / 86400)} days ago`;
+  const n2 = seconds === void 0 || seconds === "" ? NaN : Number(seconds);
+  if (!Number.isFinite(n2) || n2 < 0) return "at a time that could not be read";
+  if (n2 < 90) return `${Math.round(n2)} seconds ago`;
+  if (n2 < 5400) return `${Math.round(n2 / 60)} minutes ago`;
+  if (n2 < 172800) return `${Math.round(n2 / 3600)} hours ago`;
+  return `${Math.round(n2 / 86400)} days ago`;
 }

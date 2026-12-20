@@ -67,7 +67,7 @@ export class FileHistoryView extends ItemView {
   private moreBtn: HTMLButtonElement | null = null;
   /**
    * Diffs already fetched, by commit hash. Without it a theme switch or a
-   * colour tweak re-ran `diff-file` in Termux for every expanded commit —
+   * colour tweak re-ran `diff-file` in Termux for every expanded commit:
    * rerender() promises "no round trip" and now keeps that promise.
    */
   private diffCache = new Map<string, { diff: string; truncated: boolean } | null>();
@@ -118,7 +118,7 @@ export class FileHistoryView extends ItemView {
   }
 
   /**
-   * Redraw the loaded commits from memory — no Termux round trip. Used when a
+   * Redraw the loaded commits from memory: no Termux round trip. Used when a
    * display preference (wrap, invisibles, colours) or the theme changes, so
    * this panel follows them exactly like the diff pane does.
    */
@@ -134,11 +134,8 @@ export class FileHistoryView extends ItemView {
     const c = this.contentEl;
     c.empty();
     c.addClass("ngb-status-view", "ngb-history-view", "ngb-filehist-view");
-    // Same regions as the other two panels. This pane shares the
-    // `ngb-status-view` class, which stops `.view-content` from scrolling, so
-    // it MUST provide its own scrolling body — without one the commits past the
-    // fold become unreachable with no scrollbar anywhere. It has no controls of
-    // its own, so there is no bottom bar.
+    // Only the list scrolls. Keep the shared status layout without a bottom
+    // toolbar.
     const headEl = c.createDiv({ cls: "ngb-sv-head" });
     const body = c.createDiv({ cls: "ngb-sv-body" });
     // The full path, on ONE line: it is the only thing identifying which file
@@ -188,13 +185,8 @@ export class FileHistoryView extends ItemView {
   }
 
   /**
-   * The panel's own "the runner is working" indicator, repeated in place.
-   *
-   * Returns the timer it started, which the caller hands back to
-   * `stopWaitTicker`. There is one ticker for the whole panel but two things
-   * that wait — a page of history, and each expanded commit's diff — and
-   * nothing serialises them, so the indicator can change owner while a request
-   * is out.
+   * Return the timer to the caller so it can stop the indicator even if the
+   * panel changes during the request.
    */
   private renderWaiting(el: HTMLElement, what: string): number | null {
     el.empty();
@@ -228,7 +220,7 @@ export class FileHistoryView extends ItemView {
 
   /**
    * The plugin's per-second tick: what the runner said it is doing, on the
-   * reserved line, and only while the plugin's own operation runs — this
+   * reserved line, and only while the plugin's own operation runs: this
    * panel's page loads have no stream of their own.
    */
   updatePluginProgress(): void {
@@ -335,12 +327,8 @@ export class FileHistoryView extends ItemView {
     const hunks = parseHunks(res.diff);
     const pane = body.createDiv({ cls: "ngb-diff-view ngb-filehist-diff" });
     pane.toggleClass("ngb-diff-wrap", this.actions.wrapLines());
-    // The restore control goes in the hunk's own `@@` row, through the same
-    // hook the diff pane uses. It used to be a table row of its own inserted
-    // ABOVE that header, which put this panel's hunks in a different shape
-    // from the diff pane's for no reason — and, because that row was right
-    // aligned across a table as wide as the longest line of code, the button
-    // was pushed off the horizontal scroller and could not be seen at all.
+    // Put Restore in the hunk header so it stays visible while the code scrolls
+    // horizontally.
     renderUnifiedDiff(pane, res.diff, {
       unit: this.actions.inlineUnit(),
       hunkBar: (bar, _hunk, i) => {

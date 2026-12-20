@@ -3,14 +3,8 @@ import { describeMove } from "../src/ui/revealOnTap";
 import { menuHeader } from "../src/ui/gitMenu";
 
 /**
- * A move, told as a move.
- *
- * The rename hint used to reveal one string with an arrow inside it, which put
- * two nearly identical paths on one line and hid the part that actually
- * changed. Three lines — where it was, an arrow, where it is now — put the
- * difference where the eye lands. And when only the name changed, the directory
- * is stated once instead of twice: repeating an identical path is the same
- * failure in a different direction.
+ * A move hint must distinguish source and destination even when both files have
+ * the same name.
  */
 describe("describeMove", () => {
   it("puts the arrow on a line of its own", () => {

@@ -1,4 +1,4 @@
-import { POLL_INTERVAL_MS, RESULT_RETENTION_MS } from "../constants";
+import { POLL_INTERVAL_MS, PROGRESS_LOOK_MS, RESULT_RETENTION_MS } from "../constants";
 import type { BridgeRequest, BridgeResult } from "../types";
 import { parseResult, serializeRequest } from "./protocol";
 import type { RuntimePaths } from "./runtimePaths";
@@ -67,11 +67,20 @@ export class BridgeClient {
   }
 
   /**
-   * Poll for the result until timeout or cancellation. Polling happens only
-   * while an operation is in flight; nothing runs otherwise.
+   * Poll only while a request is pending. With whileProgressUpToMs, progress
+   * resets the idle timer up to the overall limit in milliseconds.
    */
-  async awaitResult(id: string, timeoutMs: number, cancel?: CancelToken): Promise<AwaitOutcome> {
-    const deadline = this.now() + timeoutMs;
+  async awaitResult(
+    id: string,
+    timeoutMs: number,
+    cancel?: CancelToken,
+    whileProgressUpToMs?: number
+  ): Promise<AwaitOutcome> {
+    const started = this.now();
+    let deadline = started + timeoutMs;
+    const hardStop = whileProgressUpToMs === undefined ? deadline : started + Math.max(timeoutMs, whileProgressUpToMs);
+    let seen: string | null = null;
+    let nextLook = started + PROGRESS_LOOK_MS;
     const interval = this.opts.pollIntervalMs ?? POLL_INTERVAL_MS;
     const file = this.paths.resultFile(id);
     for (;;) {
@@ -82,17 +91,28 @@ export class BridgeClient {
         // null => partial/corrupt write; retry next tick.
         if (result && result.id === id) return { kind: "result", result };
       }
-      if (this.now() >= deadline) return { kind: "timeout" };
+      const now = this.now();
+      if (whileProgressUpToMs !== undefined && (now >= nextLook || now >= deadline)) {
+        nextLook = now + PROGRESS_LOOK_MS;
+        // Length and tail, not the whole text: the stream is trimmed from the
+        // front as it grows, so its length alone can stand still.
+        const raw = await this.readProgress(id);
+        const mark = raw === null ? null : `${raw.length}:${raw.slice(-64)}`;
+        if (mark !== seen) {
+          // The first look only learns what is there: every request gets a
+          // line when it starts, and that is not yet a sign of life.
+          if (seen !== null) deadline = Math.min(now + timeoutMs, hardStop);
+          seen = mark;
+        }
+      }
+      if (now >= deadline) return { kind: "timeout" };
       await this.sleep(interval);
     }
   }
 
   /**
-   * What the runner has said so far about a request that is still running.
-   *
-   * Missing file means an older runner (it wrote no stream) or a request that
-   * was rejected before it began — both answer null, and neither is an error:
-   * this is decoration on top of an operation that works without it.
+   * Missing progress files are normal on older runners. Continue waiting for the
+   * result.
    */
   async readProgress(id: string): Promise<string | null> {
     const file = this.paths.progressFile(id);
@@ -139,7 +159,7 @@ export class BridgeClient {
     let removed = 0;
     const cutoff = this.now() - RESULT_RETENTION_MS;
     // requestsDir is swept too: a request that never reached Termux (companion
-    // missing, transport broken) must not linger forever — and must certainly
+    // missing, transport broken) must not linger forever, and must certainly
     // not execute days later when a trigger finally succeeds.
     for (const dir of [
       this.paths.requestsDir,

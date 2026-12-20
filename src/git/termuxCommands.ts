@@ -22,17 +22,8 @@ function enterRepo(repo: string): string {
 }
 
 /**
- * Set a LOCAL git identity, with git's own prompts. `read -p` is what makes
- * the values visible as they are typed, and the closing `--name-only` listing
- * is what makes git answer visibly that both keys now exist — without ever
- * printing a value into a log the plugin could see.
- *
- * The listing carries `--no-pager`: it runs at a real tty, where git pages
- * multi-line output, and a device with a broken `core.pager` (a program that
- * does not exist — a real phone has exactly that) dies with "unable to
- * execute pager" AFTER the identity was already written, which reads as the
- * whole command failing. The runner is immune via `-c core.pager=cat`; a
- * pasted command has to defend itself.
+ * Prompt in Termux for a repository-local identity. Disable paging explicitly
+ * because pasted commands bypass the runner.
  */
 export function identitySetupCommand(repoPathHint: string): string | null {
   const repo = termuxRepoPath(repoPathHint);

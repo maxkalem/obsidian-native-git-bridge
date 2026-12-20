@@ -1,14 +1,6 @@
 /**
- * Commit message templates. `{{date}}` is the one
- * placeholder, rendered in DEVICE-LOCAL time with a moment-style format —
- * match the default obsidian-git template and "YYYY-MM-DD HH:mm:ss" format. Local time means two devices in different zones write different
- * strings for the same moment; that is the accepted cost of matching what
- * the history already looks like.
- *
- * The formatter supports the moment tokens the format needs (YYYY, YY, MM,
- * DD, HH, mm, ss) rather than pulling in a date library: package.json
- * declares no runtime dependencies, and Obsidian's
- * bundled moment exists only at runtime, where a unit test cannot follow.
+ * Render {{date}} in device-local time. Inject the formatter so tests can run
+ * outside Obsidian.
  */
 
 export const DEFAULT_COMMIT_TEMPLATE = "Update {{date}}";
@@ -16,7 +8,7 @@ export const DEFAULT_COMMIT_DATE_FORMAT = "YYYY-MM-DD HH:mm:ss";
 
 /**
  * Default messages of the three automatic triggers, one each, matching the
- * fixed strings earlier releases used — which trigger made a commit must stay readable in the history, and the
+ * fixed strings earlier releases used: which trigger made a commit must stay readable in the history, and the
  * first cut of this feature had collapsed all three into one template.
  */
 export const DEFAULT_SYNC_ON_CLOSE_TEMPLATE = "vault sync on close (native git bridge)";
@@ -32,10 +24,8 @@ export const DEFAULT_COMMIT_TEMPLATES = [
 ];
 
 /**
- * The variables a commit message may carry, for the commit window's help
- * modal. Every one is substituted at COMMIT time — in the typed message, a
- * picked template, and the automatic slots alike — so what lands in history
- * is the value, never the braces.
+ * Expand variables at commit time for typed messages, templates and automatic
+ * actions alike.
  */
 export const TEMPLATE_VARIABLES: Array<{ token: string; description: string }> = [
   {

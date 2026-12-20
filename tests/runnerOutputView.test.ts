@@ -158,7 +158,7 @@ describe("the output panel", () => {
   });
 
   it("the live view has a visible tab of its own, so switching away is reversible", async () => {
-    // It used to be reachable only by tapping the ACTIVE tab a second time —
+    // It used to be reachable only by tapping the ACTIVE tab a second time:
     // an affordance nobody can discover. A user reading the idle view's newest
     // stream, who switched to another tab, had no visible way back to it.
     const { view } = viewFor({ runnerLog: "runner line" });

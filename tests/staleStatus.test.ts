@@ -2,19 +2,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { __resetObsidianMock, __textOf } from "./mocks/obsidian";
 import { StatusView, type StatusViewActions, type StatusViewData } from "../src/ui/StatusView";
 
-/**
- * A status nobody has read since the repository moved.
- *
- * `statusLoaded: false` was introduced for the case where nothing had ever been
- * read: the panel refused to render four empty lists as a clean tree. The other
- * way of not knowing was left out — an operation that FAILED, timed out or was
- * cancelled without bringing fresh status back. The panel kept rendering the
- * summary it already had, which after a failed sync announced a clean tree over
- * the very files that had stopped it.
- *
- * Both cases are the same claim: this is what the repository looked like when
- * somebody last looked, and nobody has looked since.
- */
+/** Distinguish an unread repository from a previous status that is now stale. */
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 type Any = any;

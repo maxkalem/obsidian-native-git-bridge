@@ -10,24 +10,12 @@ export const BUILD_STAMP: string =
   typeof __NGB_BUILD__ === "string" ? __NGB_BUILD__ : "dev";
 export const RUNNER_MIN_VERSION = 12;
 /**
- * The runner version this build SHIPS (RUNNER_VERSION in
- * native-git-bridge/termux/native-git-bridge-runner.sh; a test asserts the two
- * agree). Version advice compares against this, not against the minimum: any
- * runner in [min, shipped] is a correct installation, and comparing against
- * the floor branded every up-to-date runner "newer than expected" — the
- * released 0.6.3 showed that warning to every correctly installed device.
+ * Compare against the bundled runner for update advice. Versions from
+ * RUNNER_MIN_VERSION through the bundled version are compatible.
  */
 export const RUNNER_SHIPPED_VERSION = 18;
 
-/**
- * The oldest companion APK this plugin works with — the same floor model the
- * runner has had all along: anything in [floor, current] is a correct
- * installation, and only BELOW the floor is a refusal. The companion is
- * updated by hand (an APK install), so the floor moves only when the plugin
- * starts DEPENDING on a companion behavior, never just because a release
- * happened. 0.4.1 is where the ack gained the `termux=` flag, which
- * versionAdvice, the self-check and the setup guide all read.
- */
+/** Oldest supported companion APK. Only versions below this floor block setup. */
 export const COMPANION_MIN_VERSION = "0.4.1";
 
 /**
@@ -57,6 +45,22 @@ export const DONE_DIR = "done";
 export const PROGRESS_DIR = "progress";
 
 export const POLL_INTERVAL_MS = 400;
+/** How often a wait that follows the progress stream looks at it. */
+export const PROGRESS_LOOK_MS = 5000;
+/**
+ * The longest a network operation is waited for while its progress keeps
+ * changing. The runner stops git at the same figure (its clone limit).
+ */
+/**
+ * How often the plugin compares its main.js on disk with the running build
+ * (`ops/selfUpdate.ts`). A stat every five minutes; the file is read only
+ * when its modification time moved.
+ */
+export const SELF_UPDATE_CHECK_SECONDS = 300;
+
+export const NETWORK_WAIT_CAP_SECONDS = 3600;
+/** How much longer than git's own limit a desktop waits for the answer. */
+export const DIRECT_WAIT_GRACE_MS = 10_000;
 export const DEFAULT_TIMEOUT_SECONDS = 90;
 
 /**
@@ -81,10 +85,8 @@ export const ACTION_TIMEOUT_SECONDS: Readonly<Record<string, number>> = {
   "repair-fetch-missing": 900,
   "repair-refetch": 900,
   "repair-reset-upstream": 300,
-  // Storage maintenance. The repack rewrites every reachable object into one
-  // pack, which on a multi-gigabyte object database is tens of minutes of CPU
-  // on a phone — the longest budget in the file, and honestly so. Prune is
-  // I/O-bound and cheap next to it; the scan is one count-objects.
+  // Repacking rewrites reachable objects and needs a larger budget than a
+  // count-objects scan.
   "maintenance-scan": 300,
   "maintenance-prune": 600,
   "maintenance-repack": 3600,
@@ -93,22 +95,18 @@ export const ACTION_TIMEOUT_SECONDS: Readonly<Record<string, number>> = {
   // wholesale; partial-enable may shed and prefetch, both long on a real vault.
   "repo-shallow": 900,
   "repo-unshallow": 1800,
+  // Up to seven deepening fetches, each of commits only on a partial clone.
+  "repair-deepen": 1800,
+  // A submodule is a clone of its own, and an update may fetch several.
+  "submodule-add": 1800,
+  "submodule-update": 1800,
   "repo-partial-enable": 1800,
   "repo-partial-disable": 1800,
 };
 
 /**
- * Actions that talk to a remote, and the floor their budget may not go below.
- *
- * The setting is one number for every action, and it was the network ones that
- * paid for that. On a device where a local `status` takes seven seconds and
- * staging one file takes eight, a budget of ten leaves a pull no chance at all
- * — and what the user then sees is not "this took too long" but a bridge check
- * that says the runtime folder is healthy, because it is. The runner was
- * working the whole time.
- *
- * A floor rather than a fixed override: someone who raises the setting means it
- * for these too, and clone still has its own much larger number above.
+ * Remote actions need a minimum timeout even when the general limit is lower.
+ * Clone has a separate budget.
  */
 export const NETWORK_ACTIONS: ReadonlySet<string> = new Set(["fetch", "pull", "push", "sync"]);
 export const MIN_NETWORK_TIMEOUT_SECONDS = 120;
@@ -192,7 +190,7 @@ export const PAIRING_FILE = "pairing.json";
 
 /**
  * Written by this vault when it has no profile yet, read by the runner on an
- * otherwise idle run: it asks Termux to pair THIS vault. It carries no secret —
+ * otherwise idle run: it asks Termux to pair THIS vault. It carries no secret:
  * the token is generated in Termux and comes back in pairing.json.
  */
 export const CLAIM_FILE = "claim.json";
@@ -224,13 +222,7 @@ export const PAIRING_WAIT_MS = 20000;
 /** Opens the companion app's setup checklist (permission + Termux + round trip). */
 export const COMPANION_SETUP_URI = "nativegitbridge://setup";
 
-/**
- * The latest release page — where the companion APK (and the plugin files)
- * live. A direct asset link was tried and dropped: Obsidian opens https in a
- * Chrome Custom Tab whose download session is discarded when the tab closes,
- * so the APK never arrived. The release page works everywhere, needs no
- * fixed asset name, and lets the user pick the versioned APK.
- */
+/** Link to the release page so the APK filename can include its version. */
 export const COMPANION_RELEASES_URL =
   "https://github.com/maxkalem/obsidian-native-git-bridge/releases/latest";
 
@@ -238,19 +230,14 @@ export const COMPANION_RELEASES_URL =
 export const COMPANION_OPEN_TERMUX_URI = "nativegitbridge://open-termux";
 
 /**
- * Asks the companion to open the release page in the REAL default browser.
- * Carries no payload — the companion holds the URL itself, so the URI keeps
- * its "no content, only intent" property. Needed because a download started
- * inside Obsidian's Chrome Custom Tab is frequently discarded when the tab
- * closes (the file never reaches Downloads).
+ * Let the companion open its fixed release URL in the system browser. Obsidian's
+ * in-app tab can discard APK downloads.
  */
 export const COMPANION_DOWNLOAD_APK_URI = "nativegitbridge://download-apk";
 
 /**
- * The release page of ONE version — where its own APK and plugin files live.
- * The pinned counterpart of COMPANION_RELEASES_URL: the newer-half and
- * stay-on-this-version routes need the release matching a KNOWN number, not
- * whatever is newest today.
+ * Pin the release page to the plugin version so the APK matches the installed
+ * build.
  */
 export function releaseTagUrl(version: string): string {
   return `https://github.com/maxkalem/obsidian-native-git-bridge/releases/tag/${version}`;
@@ -259,7 +246,7 @@ export function releaseTagUrl(version: string): string {
 /** Official Termux site (the F-Droid build; Play Store build is deprecated). */
 export const TERMUX_SITE_URL = "https://termux.dev";
 
-/** Termux on F-Droid — the supported build, linked directly. */
+/** Termux on F-Droid: the supported build, linked directly. */
 export const TERMUX_FDROID_URL = "https://f-droid.org/packages/com.termux/";
 
 /**
@@ -272,7 +259,7 @@ export const COMPANION_GET_TERMUX_URI = "nativegitbridge://get-termux";
 
 /** Shown whenever the Termux-side runner is older than RUNNER_MIN_VERSION. */
 export const RUNNER_OUTDATED_HINT =
-  "The Termux runner script is outdated. Updating the plugin does not update it — " +
+  "The Termux runner script is outdated. Updating the plugin does not update it: " +
   "re-run the install command in Termux (Settings -> Native Git Bridge -> " +
   "Copy command & open Termux, or the 'Set up Termux' button in the companion app).";
 
@@ -281,6 +268,12 @@ export const RUNNER_OUTDATED_HINT =
  * places the plugin looks in by itself are not where it is. Desktop only.
  */
 export const DESKTOP_GIT_PATH_KEY = "desktop-git-path";
+/**
+ * Where this computer's repository is, as the setup wizard asked (0.7.0):
+ * JSON `{kind: "vault" | "above" | "inside", levels?, folder?}`; absent is
+ * what every desktop did before, the nearest repository above the vault.
+ */
+export const DESKTOP_LAYOUT_KEY = "desktop-repo-layout";
 
 /**
  * Device-local key: the remote (shown without its login part) that last

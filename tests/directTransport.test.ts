@@ -32,20 +32,24 @@ const request = (id: string): string => JSON.stringify({ protocolVersion: 1, id,
 
 describe("bridgeKindFor", () => {
   it("keeps Android on the companion transport whatever else is true", () => {
-    expect(bridgeKindFor({ isAndroidApp: true, isDesktopApp: false, isMacOS: false, isWin: false })).toBe("companion");
+    expect(bridgeKindFor({ isAndroidApp: true, isDesktopApp: false, isMacOS: false, isWin: false, isLinux: false })).toBe("companion");
   });
 
   it("starts git directly on a Mac", () => {
-    expect(bridgeKindFor({ isAndroidApp: false, isDesktopApp: true, isMacOS: true, isWin: false })).toBe("direct");
+    expect(bridgeKindFor({ isAndroidApp: false, isDesktopApp: true, isMacOS: true, isWin: false, isLinux: false })).toBe("direct");
   });
 
   it("starts git directly on Windows", () => {
-    expect(bridgeKindFor({ isAndroidApp: false, isDesktopApp: true, isMacOS: false, isWin: true })).toBe("direct");
+    expect(bridgeKindFor({ isAndroidApp: false, isDesktopApp: true, isMacOS: false, isWin: true, isLinux: false })).toBe("direct");
   });
 
-  it("offers nothing on a platform nobody has checked", () => {
-    expect(bridgeKindFor({ isAndroidApp: false, isDesktopApp: true, isMacOS: false, isWin: false })).toBe("none");
-    expect(bridgeKindFor({ isAndroidApp: false, isDesktopApp: false, isMacOS: false, isWin: false })).toBe("none");
+  it("starts git directly on Linux", () => {
+    expect(bridgeKindFor({ isAndroidApp: false, isDesktopApp: true, isMacOS: false, isWin: false, isLinux: true })).toBe("direct");
+  });
+
+  it("offers nothing where it is neither Android nor one of the three desktops", () => {
+    expect(bridgeKindFor({ isAndroidApp: false, isDesktopApp: true, isMacOS: false, isWin: false, isLinux: false })).toBe("none");
+    expect(bridgeKindFor({ isAndroidApp: false, isDesktopApp: false, isMacOS: false, isWin: false, isLinux: true })).toBe("none");
   });
 });
 

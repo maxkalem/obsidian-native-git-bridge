@@ -1,19 +1,6 @@
 /**
- * Remote URL validation, the plugin's half.
- *
- * The runner validates the same URL again with the same rules — this side
- * exists so a typo is answered instantly instead of after a Termux round trip,
- * and so the reason can be spelled out while the user is still looking at the
- * field they typed it into.
- *
- * The rules are deliberately narrow:
- *  - `https://`, `ssh://`, `user@host:path` and `file:///absolute/path` only;
- *  - nothing may start with `-`, which git would read as an option;
- *  - printable ASCII, no spaces, no control characters;
- *  - **no credentials in the URL**. A `https://user:token@host/…` would be
- *    written into the request file inside the vault and into `.git/config`,
- *    and this plugin's rule is that no secret ever reaches the plugin side.
- *    Authentication belongs to a credential helper or an SSH key, in Termux.
+ * Validate before sending and again in the runner. Keep credentials in Termux,
+ * out of the URL.
  */
 
 export const MAX_REMOTE_URL_LENGTH = 512;
@@ -43,7 +30,7 @@ const REASONS: Record<RemoteUrlProblem, string> = {
   "not-printable-ascii":
     "The URL contains a space or a character that is not plain ASCII. Copy it again from your git host.",
   credentials:
-    "This URL carries credentials before the '@'. Use the clean https://host/… form: credentials stay in Termux (asked for once and saved there), and this plugin never handles one. A token pasted as the username is still a token — a real vault lost its working setup to exactly that shape.",
+    "This URL carries credentials before the '@'. Use the clean https://host/… form: credentials stay in Termux (asked for once and saved there), and this plugin never handles one. A token pasted as the username is still a token: a real vault lost its working setup to exactly that shape.",
   "unsupported-scheme":
     "Use https://host/owner/repo.git, ssh://host/path, git@host:owner/repo.git, or file:///absolute/path for a local copy. Plain http and git:// are not accepted.",
 };
@@ -86,15 +73,8 @@ export function redactRemoteUrl(url: string): string {
 }
 
 /**
- * The web page of one file at one commit on the remote, or null when the
- * remote cannot be mapped. Deliberately narrow (a wrong
- * link is worse than no link): only github.com and gitlab.com, whose URL
- * shapes are published — a self-hosted instance cannot be told apart from an
- * arbitrary git server, so it gets no guess. Accepts the https form, the
- * scp-like ssh form, and the runner's REDACTED form (`***@`), whose userinfo
- * is dropped along with any other: the built URL is handed to another app,
- * so the no-credentials rule holds on the way out exactly as it does on the
- * way in.
+ * Return a web link only for recognized hosts and strip credentials before
+ * displaying it.
  */
 export function remoteFileUrl(remote: string, path: string, commit: string): string | null {
   if (!/^[0-9a-f]{7,40}$/i.test(commit)) return null;

@@ -15,6 +15,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
+import android.os.Looper
 import android.os.PowerManager
 import android.provider.Settings
 import android.view.Gravity
@@ -71,7 +72,7 @@ class SetupActivity : Activity() {
     private var probeInFlight = false
     /** True when the current probe was started by the Test button: its outcome is toasted. */
     private var probeIsManual = false
-    private val handler = Handler()
+    private val handler = Handler(Looper.getMainLooper())
 
     private val probeReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -136,11 +137,8 @@ class SetupActivity : Activity() {
             setPadding(pad, pad, pad, pad)
         }
 
-        // Title, then the three versions stacked underneath: companion first,
-        // plugin and runner below it; the lagging part is highlighted. The
-        // companion cannot read the vault, so plugin/runner numbers arrive as
-        // URI parameters when Obsidian opens this screen (display only) —
-        // otherwise they read "unknown".
+        // The companion cannot read the vault. Plugin and runner versions come
+        // from the launch URI and are for display only.
         root.addView(TextView(this).apply {
             text = getString(R.string.app_name)
             textSize = 22f
@@ -554,14 +552,8 @@ class SetupActivity : Activity() {
     }
 
     /**
-     * Version verdicts follow the floor model on every part: red means BELOW
-     * a declared floor (something actually refuses to work), a plain mismatch
-     * means an update exists while everything keeps working, and a missing
-     * floor number (an older plugin that never sent it) claims nothing. The
-     * old three-way comparison had one number per part and no floors, so it
-     * branded a correct runner "stale" (it compared against the FLOOR as if
-     * that were the expected version) and colored the plugin red for it —
-     * the wrong row, on a healthy install.
+     * Red marks a version below a required minimum. A newer compatible version
+     * only warrants an update hint.
      */
     private fun renderVersions() {
         val pv = prefs().getString(KEY_PLUGIN_VERSION, "") ?: ""
@@ -637,7 +629,7 @@ class SetupActivity : Activity() {
         private const val KEY_COMPANION_MIN = "companionMin"
 
         /**
-         * The oldest PLUGIN this companion works with — this app's own floor,
+         * The oldest PLUGIN this companion works with: this app's own floor,
          * mirroring the plugin's COMPANION_MIN_VERSION. 0.6.0 is where
          * profiles and the pairing flow this app's trigger serves arrived.
          */

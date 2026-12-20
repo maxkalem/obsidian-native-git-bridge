@@ -2,18 +2,8 @@ import { restoreHunk, type DiffHunk } from "./hunks";
 import { buildWholeFilePatch, needsNoNewlineMarker } from "./hunkPatch";
 
 /**
- * Put one block back the way it was at a commit, in the file on disk.
- *
- * Two surfaces offer this — the file-history panel's hunks and a diff opened
- * from the commit history — and they must not each have their own version of
- * it. The steps are subtle enough that a second copy would drift: the patch has
- * to be built from the texts as they are RIGHT NOW, before the file is written,
- * because afterwards `current` no longer describes what is on disk and git has
- * nothing to match the removals against.
- *
- * The file is written first and staged second, deliberately. Restoring is the
- * point; staging is a convenience, and when it fails the restore still stands,
- * so the outcome says which of the two happened rather than claiming success.
+ * Restore one historical block only while the file still matches the displayed
+ * diff.
  */
 
 export type RestoreBlockOutcome =

@@ -2,28 +2,9 @@ import type { App, Plugin } from "obsidian";
 import { folderTitle, signLetter, signTitle, type ExplorerSigns } from "./explorerSigns";
 
 /**
- * Paints git signs onto Obsidian's file explorer.
- *
- * The explorer is somebody else's DOM: Obsidian builds the rows, rebuilds
- * them when files come and go, and knows nothing about this plugin. So the
- * marks are decorations that have to be re-applied, not a render of our own,
- * and everything here is written for that:
- *
- * - Rows are found by class and read by their `data-path` attribute, which
- *   the explorer has carried on every title element for years. No private
- *   view internals are touched; if the attribute ever went away the signs
- *   would simply stop appearing, and nothing else would break.
- * - A `MutationObserver` on each explorer container re-applies after
- *   Obsidian re-renders (a created or renamed file rebuilds its subtree),
- *   debounced, and blind to its own writes: observer records are delivered
- *   asynchronously, so a flag set while painting would already be down by
- *   the time they arrive — instead the records a paint produced are taken
- *   and dropped (`takeRecords`) before the paint returns. A paint is also
- *   idempotent, so even a missed record costs one pass that changes nothing.
- * - The lookup is a `Map` built once per status (`computeExplorerSigns`);
- *   a pass costs one map lookup per row on screen and never walks the
- *   status. A real vault has thousands of rows and a status of a few dozen
- *   entries, so the pass has to be cheap on the row side.
+ * Obsidian rebuilds explorer rows. Reapply signs by data-path and drain the
+ * observer's own records before returning to avoid a feedback loop. Build the
+ * lookup once per status.
  */
 export class ExplorerSignsController {
   private observers: MutationObserver[] = [];
@@ -39,7 +20,7 @@ export class ExplorerSignsController {
   /**
    * Hooks in; the first paint is the plugin's `onLayoutReady` callback's job
    * (the explorer exists only once the layout does), and every layout change
-   * after that — an explorer opened later, a popout — schedules one here.
+   * after that, an explorer opened later, a popout, schedules one here.
    */
   attach(plugin: Plugin): void {
     plugin.registerEvent(this.app.workspace.on("layout-change", () => this.schedule()));

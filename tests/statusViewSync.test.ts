@@ -8,19 +8,7 @@ import {
 } from "./mocks/obsidian";
 import { StatusView, type StatusViewActions, type StatusViewData } from "../src/ui/StatusView";
 
-/**
- * A panel that appears while an operation is already running.
- *
- * The plugin pushes state into the panel; that push returns early when no panel
- * exists yet. So a panel restored by the workspace at startup, or opened by hand
- * a moment later, was built with no running action — and the per-second progress
- * update deliberately does NOT re-render, because a re-render restarts the
- * toolbar animations. The refresh icon therefore stayed still for the whole
- * operation while the progress line ticked beside it.
- *
- * The panel now asks for the state when it opens, which closes the case
- * whatever the order of events was.
- */
+/** A panel opened mid-operation must immediately reflect the running request. */
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 type Any = any;
@@ -74,7 +62,7 @@ describe("a panel opened during an operation", () => {
   });
 
   it("draws the runner's words on a reserved second line, and keeps the line when they stop", () => {
-    // The state line must stay `action… Ns` — the runner's step goes UNDER it,
+    // The state line must stay `action… Ns`: the runner's step goes UNDER it,
     // smaller and muted, and the line exists even while empty so the repository
     // state below never jumps when the first progress line arrives.
     const view = new StatusView({} as Any, actions()) as Any;
