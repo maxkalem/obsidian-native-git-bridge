@@ -223,7 +223,7 @@
    as a note, behaves as a button: it is the only way to see the rest of what the
    panel deliberately did not draw. */
 .ngb-sv-more-children {
-  cursor: pointer; text-decoration-line: underline; text-decoration-style: dotted;
+  cursor: pointer;
   color: var(--text-faint); font-size: var(--font-ui-smaller);
 }
 /* As a file row it would otherwise stretch its text across the whole width and
@@ -262,15 +262,17 @@
   color: var(--text-muted); font-variant-numeric: tabular-nums;
 }
 .ngb-sv-count-sm { font-size: var(--font-ui-smaller); letter-spacing: -0.02em; }
-/* Any label that had to be shortened and answers in full on tap: the count
-   badge and the "moved from" hint on a rename row. One affordance, because it
-   is one gesture.
-   Longhands rather than the `text-decoration: underline dotted` shorthand: the
-   catalogue's CSS lint reports the shorthand as only partially supported by the
-   Obsidian baseline it checks against. The rendering is identical. */
+.ngb-reveal-target { cursor: pointer; }
+
+/* Keep the dots under the label without changing row height. */
+.ngb-sv-more-children span,
 .ngb-reveal-target {
-  cursor: pointer; text-decoration-line: underline; text-decoration-style: dotted;
+  background-image: linear-gradient(to right, currentcolor 1px, transparent 1px);
+  background-size: 2px 1px;
+  background-position: left bottom;
+  background-repeat: repeat-x;
 }
+
 /* The revealed value (tap to show, hold to keep). */
 .ngb-reveal-pop {
   position: fixed; transform: translateY(-100%);
@@ -1066,10 +1068,7 @@ body:not(.is-phone) .modal.ngb-modal.ngb-has-help .modal-title {
   color: var(--text-muted);
   white-space: normal; overflow-wrap: anywhere;
 }
-/* The item that holds it must be allowed to grow with it: Obsidian sizes a
-   menu item for one line and clips the overflow. Scoped to this item through
-   the label's own class, so no other menu item anywhere changes shape. */
-.menu-item-title:has(.ngb-menu-head) { white-space: normal; overflow: visible; }
+.menu-item-title.ngb-menu-head-title { white-space: normal; overflow: visible; }
 
 /* Use text color for severity so the theme can still control the log background. */
 .ngb-status-error { color: var(--text-error); }

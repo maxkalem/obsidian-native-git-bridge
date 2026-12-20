@@ -140,7 +140,7 @@ export class NativeGitBridgeSettingTab extends PluginSettingTab {
       case "authToken":
       case "repoPathHint":
       case "companionUriTemplate":
-        return { [field]: String(value ?? "").trim() };
+        return { [field]: typeof value === "string" ? value.trim() : "" };
       case "opTimeoutSeconds":
         return { opTimeoutSeconds: clampInt(value, 10, 3600, d.opTimeoutSeconds) };
       case "statusRefreshSeconds":
@@ -162,13 +162,13 @@ export class NativeGitBridgeSettingTab extends PluginSettingTab {
       case "diffLimitKb":
         return { diffLimitKb: clampInt(value, 1, 100000, d.diffLimitKb) };
       default:
-        return { [field]: value } as Partial<DeviceLocalSettings>;
+        return { [field]: value };
     }
   }
 
   private sharedWrite(field: string, value: unknown): Record<string, unknown> {
     if (field === "commitDateFormat") {
-      const v = String(value ?? "");
+      const v = typeof value === "string" ? value : "";
       return { commitDateFormat: v.trim() === "" ? DEFAULT_COMMIT_DATE_FORMAT : v };
     }
     return { [field]: value };
@@ -1330,7 +1330,7 @@ const NUMERIC_DEVICE_FIELDS = new Set([
 ]);
 
 function clampInt(value: unknown, min: number, max: number, fallback: number): number {
-  const n = typeof value === "number" ? value : parseInt(String(value ?? ""), 10);
+  const n = typeof value === "number" ? value : parseInt(typeof value === "string" ? value : "", 10);
   if (!Number.isFinite(n)) return fallback;
   return Math.min(max, Math.max(min, Math.floor(n)));
 }

@@ -1,7 +1,3 @@
-/*
-Obsidian Native Git Bridge - bundled output.
-Build: 261220.0354787
-*/
 "use strict";
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -35,10 +31,10 @@ module.exports = __toCommonJS(main_exports);
 var import_obsidian20 = require("obsidian");
 
 // src/ops/selfUpdate.ts
-var BANNER_CHARS = 400;
 function readBuildStamp(mainJs) {
-  const m = /\bBuild: (\d{6}\.\d{7})\b/.exec(mainJs.slice(0, BANNER_CHARS));
-  return m ? m[1] : null;
+  const stamp = /^var BUILD_STAMP = (?:true \? )?"(\d{6}\.\d{7})"/m.exec(mainJs);
+  if (stamp) return stamp[1] ?? null;
+  return /^Build: (\d{6}\.\d{7})\r?$/m.exec(mainJs.slice(0, 400))?.[1] ?? null;
 }
 function compareBuilds(running, onDisk) {
   if (onDisk === null || !/^\d{6}\.\d{7}$/.test(running)) return { kind: "unknown" };
@@ -52,7 +48,7 @@ function mayReloadNow(state) {
 // src/constants.ts
 var PLUGIN_ID = "native-git-bridge";
 var PROTOCOL_VERSION = 1;
-var BUILD_STAMP = true ? "261220.0354787" : "dev";
+var BUILD_STAMP = true ? "261220.0527777" : "dev";
 var RUNNER_MIN_VERSION = 12;
 var RUNNER_SHIPPED_VERSION = 18;
 var COMPANION_MIN_VERSION = "0.4.1";
@@ -1747,7 +1743,7 @@ var NativeGitBridgeSettingTab = class extends import_obsidian4.PluginSettingTab 
       case "authToken":
       case "repoPathHint":
       case "companionUriTemplate":
-        return { [field]: String(value ?? "").trim() };
+        return { [field]: typeof value === "string" ? value.trim() : "" };
       case "opTimeoutSeconds":
         return { opTimeoutSeconds: clampInt(value, 10, 3600, d.opTimeoutSeconds) };
       case "statusRefreshSeconds":
@@ -1774,7 +1770,7 @@ var NativeGitBridgeSettingTab = class extends import_obsidian4.PluginSettingTab 
   }
   sharedWrite(field, value) {
     if (field === "commitDateFormat") {
-      const v = String(value ?? "");
+      const v = typeof value === "string" ? value : "";
       return { commitDateFormat: v.trim() === "" ? DEFAULT_COMMIT_DATE_FORMAT : v };
     }
     return { [field]: value };
@@ -2711,7 +2707,7 @@ var NUMERIC_DEVICE_FIELDS = /* @__PURE__ */ new Set([
   "diffLimitKb"
 ]);
 function clampInt(value, min, max, fallback) {
-  const n2 = typeof value === "number" ? value : parseInt(String(value ?? ""), 10);
+  const n2 = typeof value === "number" ? value : parseInt(typeof value === "string" ? value : "", 10);
   if (!Number.isFinite(n2)) return fallback;
   return Math.min(max, Math.max(min, Math.floor(n2)));
 }
@@ -3207,8 +3203,9 @@ function idleStopNote(idleTimeoutMs) {
   return `(stopped: nothing arrived from the remote for ${Math.round(idleTimeoutMs / 1e3)}s)`;
 }
 function nodeRequire() {
-  const g = globalThis;
-  return typeof g.require === "function" ? g.require : null;
+  if (typeof window === "undefined") return null;
+  const { require: require2 } = window;
+  return typeof require2 === "function" ? require2 : null;
 }
 function nodeExec() {
   const req = nodeRequire();
@@ -3243,9 +3240,9 @@ function nodeExec() {
     };
     let errSoFar = "";
     const giveUpWaiting = (note2) => {
-      setTimeout(() => {
-        if (idleTimer !== null) clearTimeout(idleTimer);
-        if (totalTimer !== null) clearTimeout(totalTimer);
+      window.setTimeout(() => {
+        if (idleTimer !== null) window.clearTimeout(idleTimer);
+        if (totalTimer !== null) window.clearTimeout(totalTimer);
         resolve({ code: -1, stdout: "", stderr: errSoFar === "" ? note2 : `${errSoFar}
 ${note2}` });
       }, STOP_ANSWER_MS);
@@ -3267,8 +3264,8 @@ ${note2}` });
       (error, rawOut, rawErr) => {
         const stdout = typeof rawOut === "string" ? rawOut : rawOut?.toString(opts.stdoutBase64 ? "base64" : "utf8") ?? "";
         const stderr = typeof rawErr === "string" ? rawErr : rawErr?.toString("utf8") ?? "";
-        if (idleTimer !== null) clearTimeout(idleTimer);
-        if (totalTimer !== null) clearTimeout(totalTimer);
+        if (idleTimer !== null) window.clearTimeout(idleTimer);
+        if (totalTimer !== null) window.clearTimeout(totalTimer);
         if (timedOut && !idleStopped) {
           const note2 = `(timed out after ${Math.round((opts.timeoutMs ?? 0) / 1e3)}s)`;
           resolve({ code: -1, stdout, stderr: stderr === "" ? note2 : `${stderr}
@@ -3292,8 +3289,8 @@ ${note2}` });
     const idleMs = opts.idleTimeoutMs ?? 0;
     const alive = () => {
       if (idleMs <= 0) return;
-      if (idleTimer !== null) clearTimeout(idleTimer);
-      idleTimer = setTimeout(() => {
+      if (idleTimer !== null) window.clearTimeout(idleTimer);
+      idleTimer = window.setTimeout(() => {
         idleStopped = true;
         stop(child);
         giveUpWaiting(idleStopNote(idleMs));
@@ -3301,7 +3298,7 @@ ${note2}` });
     };
     alive();
     if ((opts.timeoutMs ?? 0) > 0) {
-      totalTimer = setTimeout(() => {
+      totalTimer = window.setTimeout(() => {
         timedOut = true;
         stop(child);
         giveUpWaiting(`(timed out after ${Math.round((opts.timeoutMs ?? 0) / 1e3)}s)`);
@@ -3394,7 +3391,7 @@ async function probeLogin(exec, gitPath, repoDir, candidates, remote = "origin")
   return { source: null, tried };
 }
 function hostFromCredentialError(text) {
-  const m = /for '(?:[a-z+]+:\/\/)?(?:[^@'\/]*@)?([^\/':]+)/i.exec(text);
+  const m = /for '(?:[a-z+]+:\/\/)?(?:[^@'/]*@)?([^/':]+)/i.exec(text);
   return m === null ? "" : (m[1] ?? "").toLowerCase();
 }
 function shQuote(s) {
@@ -4179,8 +4176,8 @@ async function removeRuleLines(deps, file, lines, what) {
   const current = await deps.readText(file);
   if (current === null) return;
   const bom = current.startsWith("\uFEFF") ? "\uFEFF" : "";
-  const kept = current.slice(bom.length).split(/(?<=\n)/).filter((l) => !lines.includes(l.replace(/\r?\n$/, "")));
-  const next = bom + kept.join("");
+  const rules = current.slice(bom.length).match(/[^\n]*\n|[^\n]+$/g) ?? [];
+  const next = bom + rules.filter((line) => !lines.includes(line.replace(/\r?\n$/, ""))).join("");
   if (next === current) return;
   if (!await deps.writeText(file, next)) throw fail("GIT_FAILED", `Could not write ${what}.`);
 }
@@ -4686,7 +4683,8 @@ async function actionCloneIntoVault(req, deps, here) {
   const filter = strArg(req, "filter");
   if (filter !== "" && filter !== "blob:none") throw fail("BAD_REQUEST", "Invalid filter (only blob:none).");
   const rawDepth = req.args["depth"];
-  const depth = rawDepth === void 0 || rawDepth === null || rawDepth === "" ? "" : String(rawDepth);
+  const depth = typeof rawDepth === "number" ? String(rawDepth) : rawDepth ?? "";
+  if (typeof depth !== "string") throw fail("BAD_REQUEST", "Invalid depth.");
   if (depth !== "" && !/^[0-9]+$/.test(depth)) throw fail("BAD_REQUEST", "Invalid depth.");
   const tmp = deps.resolve(deps.runtimeDir, "clone-tmp");
   const tmpRepo = deps.resolve(tmp, "repo");
@@ -7017,12 +7015,12 @@ function base64url(bytes) {
 }
 function randomToken(bytes = 32) {
   const a = new Uint8Array(bytes);
-  globalThis.crypto.getRandomValues(a);
+  window.crypto.getRandomValues(a);
   return base64url(a);
 }
 async function pkcePair() {
   const verifier = randomToken(32);
-  const digest = await globalThis.crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier));
+  const digest = await window.crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier));
   return { verifier, challenge: base64url(new Uint8Array(digest)) };
 }
 function authorizeUrl(p, redirectUri, state, challenge, loginHint = "") {
@@ -7114,9 +7112,9 @@ async function openLoopback(state, timeoutMs = 10 * 60 * 1e3, httpModule = nodeR
     });
   });
   if (bound === null) return null;
-  const timer = setTimeout(() => finish({ error: "timeout" }), timeoutMs);
+  const timer = window.setTimeout(() => finish({ error: "timeout" }), timeoutMs);
   const close = () => {
-    clearTimeout(timer);
+    window.clearTimeout(timer);
     try {
       server.close();
     } catch {
@@ -8356,7 +8354,7 @@ var StatusView = class extends import_obsidian11.ItemView {
     const row = list.createDiv({
       cls: `ngb-sv-file ngb-sv-more-children ngb-ind-${Math.min(Math.max(depth + 1, 1), 6)}`
     });
-    row.setText(`${shown}/${items.length} files \u2022 Tap for more`);
+    row.createSpan({ text: `${shown}/${items.length} files \u2022 Tap for more` });
     row.setAttribute(
       "aria-label",
       `Showing ${shown} of ${items.length} files here; tap to show ${Math.min(rest, this.page())} more`
@@ -8384,7 +8382,7 @@ var StatusView = class extends import_obsidian11.ItemView {
     const page = this.data?.rowsPerGroup ?? DEFAULT_ROWS_PER_GROUP;
     const rest = total - shown;
     const row = list.createDiv({ cls: "ngb-sv-empty ngb-sv-more-children" });
-    row.setText(`${shown}/${total} rows \u2022 Tap for more`);
+    row.createSpan({ text: `${shown}/${total} rows \u2022 Tap for more` });
     row.setAttribute(
       "aria-label",
       `Showing ${shown} rows of ${total} files in this group; tap to show ${Math.min(rest, page)} more`
@@ -9594,23 +9592,18 @@ var HistoryView = class extends import_obsidian12.ItemView {
     graph.style.width = `${width}px`;
     if (width === 0) return;
     const height = list.offsetHeight;
-    const doc = graph.ownerDocument;
-    const el = (parent, tag, attrs) => {
-      const node = doc.createElementNS("http://www.w3.org/2000/svg", tag);
-      for (const [name, value] of Object.entries(attrs)) node.setAttribute(name, String(value));
-      parent.appendChild(node);
-      return node;
-    };
-    const svg = el(graph, "svg", {
-      class: "ngb-hist-graph-svg",
-      width,
-      height,
-      viewBox: `0 0 ${width} ${height}`
+    const svg = graph.createSvg("svg", {
+      attr: {
+        class: "ngb-hist-graph-svg",
+        width,
+        height,
+        viewBox: `0 0 ${width} ${height}`
+      }
     });
     layout.rows.forEach((row, i) => {
       const wrap = this.commitEls[i];
       const header = wrap?.firstElementChild;
-      if (!wrap || !(header instanceof HTMLElement)) return;
+      if (!wrap || !header?.instanceOf(HTMLElement)) return;
       const next = this.commitEls[i + 1];
       const box = {
         top: wrap.offsetTop,
@@ -9621,13 +9614,17 @@ var HistoryView = class extends import_obsidian12.ItemView {
       for (const stroke of rowStrokes(row, box)) {
         const side = mergeRow ? stroke.lane === row.outgoing[0] ? "mine" : "theirs" : stroke.kind === "out" ? void 0 : pending[i]?.get(stroke.lane);
         const extra = side === void 0 ? "" : side === "mine" ? " ngb-lane-pending" : " ngb-lane-pending ngb-lane-theirs";
-        el(svg, "path", { class: `ngb-lane ngb-lane-${stroke.lane % LANE_COLORS}${extra}`, d: stroke.d });
+        svg.createSvg("path", {
+          attr: { class: `ngb-lane ngb-lane-${stroke.lane % LANE_COLORS}${extra}`, d: stroke.d }
+        });
       }
-      el(svg, "circle", {
-        class: mergeRow ? "ngb-lane-dot ngb-lane-merge-dot" : `ngb-lane-dot ngb-lane-${row.lane % LANE_COLORS}`,
-        cx: laneX(row.lane),
-        cy: box.dot,
-        r: mergeRow ? LANE_DOT_RADIUS + 0.75 : LANE_DOT_RADIUS
+      svg.createSvg("circle", {
+        attr: {
+          class: mergeRow ? "ngb-lane-dot ngb-lane-merge-dot" : `ngb-lane-dot ngb-lane-${row.lane % LANE_COLORS}`,
+          cx: laneX(row.lane),
+          cy: box.dot,
+          r: mergeRow ? LANE_DOT_RADIUS + 0.75 : LANE_DOT_RADIUS
+        }
       });
     });
   }
@@ -10308,15 +10305,14 @@ function markInvisibles(root, selector = ".d2h-code-line-ctn") {
     for (const node of textNodes) {
       const text = node.nodeValue ?? "";
       if (!/[ \t\r]/.test(text)) continue;
-      const frag = ctn.ownerDocument.createDocumentFragment();
+      const frag = createFragment();
       for (const part of text.split(/([ \t\r]+)/)) {
         if (part === "") continue;
         if (/^[ \t\r]+$/.test(part)) {
-          const span = ctn.createSpan({
+          frag.createSpan({
             cls: "ngb-ws-glyph",
             text: part.replace(/ /g, "\xB7").replace(/\t/g, "\u2192").replace(/\r/g, "\u240D")
           });
-          frag.appendChild(span);
         } else {
           frag.appendChild(ctn.ownerDocument.createTextNode(part));
         }
@@ -12131,7 +12127,7 @@ function planRepair(f) {
   else if (lock.kind === "ask-kill") plan.push({ step: "lock", act: "ask-kill" });
   if (!f.identity.any || !f.identity.local) {
     plan.push({ step: "identity", act: "offer-set" });
-  } else if (f.identity.global) {
+  } else if (f.identity.hasGlobalKey) {
     plan.push({ step: "identity", act: "offer-drop-global" });
   }
   if (f.globalCredHelper) {
@@ -13170,12 +13166,10 @@ var NativeGitBridgePlugin = class extends import_obsidian20.Plugin {
       this.reloadSelfWhenIdle(verdict.onDisk);
       return;
     }
-    const frag = document.createDocumentFragment();
-    const msg = document.createElement("div");
+    const frag = createFragment();
+    const msg = frag.createDiv();
     msg.textContent = verdict.newer ? `Native Git Bridge was updated in this vault (build ${verdict.onDisk}); the one running is build ${verdict.running}. Reload it to use the new one.` : `The Native Git Bridge files in this vault are an older build (${verdict.onDisk}) than the one running (${verdict.running}), probably from a pull. Reloading runs the files in the vault.`;
-    const btn = document.createElement("button");
-    btn.textContent = "Reload plugin";
-    frag.append(msg, btn);
+    const btn = frag.createEl("button", { text: "Reload plugin" });
     const notice = new import_obsidian20.Notice(frag, 0);
     btn.addEventListener("click", (ev) => {
       ev.stopPropagation();
@@ -13329,12 +13323,12 @@ var NativeGitBridgePlugin = class extends import_obsidian20.Plugin {
     const submoduleMenu = scope.kind === "file" || scope.kind === "folder";
     if (head !== null) {
       menu.addItem((i) => {
-        const frag = createFragment((f) => {
-          const box = f.createDiv({ cls: "ngb-menu-head" });
-          if (head.dir !== "") box.createDiv({ cls: "ngb-menu-head-dir", text: head.dir });
-          box.createDiv({ cls: "ngb-menu-head-name", text: head.name });
-        });
+        const frag = createFragment();
+        const box = frag.createDiv({ cls: "ngb-menu-head" });
+        if (head.dir !== "") box.createDiv({ cls: "ngb-menu-head-dir", text: head.dir });
+        box.createDiv({ cls: "ngb-menu-head-name", text: head.name });
         i.setTitle(frag).setIsLabel(true);
+        box.closest(".menu-item-title")?.addClass("ngb-menu-head-title");
       });
       menu.addSeparator();
     }
@@ -13593,9 +13587,8 @@ var NativeGitBridgePlugin = class extends import_obsidian20.Plugin {
     await this.cmdStatus(true);
   }
   async maybeAutoStatus() {
-    const s = this.deviceSettings;
     if (!this.bridgeReady()) return;
-    if (document.visibilityState === "hidden") return;
+    if (activeDocument.visibilityState === "hidden") return;
     if (this.lock.active || this.runningAction !== null) return;
     if (this.app.workspace.getLeavesOfType(NGB_STATUS_VIEW).length === 0) return;
     if (syncTickIsNear(Date.now(), this.nextPeriodicSyncAt, this.lastPeriodicSyncTickAt)) return;
@@ -13623,8 +13616,9 @@ var NativeGitBridgePlugin = class extends import_obsidian20.Plugin {
     this.restartStatusPoll();
     this.restartPeriodicSync();
     this.registerDomEvent(window, "blur", () => this.onLeavingForeground("blur"));
-    this.registerDomEvent(document, "visibilitychange", () => {
-      if (document.visibilityState === "hidden") this.onLeavingForeground("hide");
+    const mainDoc = window.document;
+    this.registerDomEvent(mainDoc, "visibilitychange", () => {
+      if (mainDoc.visibilityState === "hidden") this.onLeavingForeground("hide");
       else void this.onReturnToForeground();
     });
   }
@@ -15374,7 +15368,8 @@ var NativeGitBridgePlugin = class extends import_obsidian20.Plugin {
     this.store.removeValue(REPAIR_JOB_KEY);
     let step = "";
     try {
-      step = String(JSON.parse(raw).step ?? "");
+      const saved = JSON.parse(raw);
+      if (typeof saved.step === "string") step = saved.step;
     } catch {
     }
     new ResultModal(
@@ -15882,7 +15877,8 @@ var NativeGitBridgePlugin = class extends import_obsidian20.Plugin {
    */
   awaitAppSwitch() {
     return new Promise((resolve) => {
-      if (document.visibilityState === "hidden") return resolve(true);
+      const doc = activeDocument;
+      if (doc.visibilityState === "hidden") return resolve(true);
       const onChange = () => {
         cleanup();
         resolve(true);
@@ -15893,9 +15889,9 @@ var NativeGitBridgePlugin = class extends import_obsidian20.Plugin {
       }, this.companionProbeMs);
       const cleanup = () => {
         window.clearTimeout(timer);
-        document.removeEventListener("visibilitychange", onChange);
+        doc.removeEventListener("visibilitychange", onChange);
       };
-      document.addEventListener("visibilitychange", onChange);
+      doc.addEventListener("visibilitychange", onChange);
     });
   }
   /** True when the companion showed any sign of life within the probe window. */
@@ -16364,12 +16360,10 @@ var NativeGitBridgePlugin = class extends import_obsidian20.Plugin {
       (s) => s.state === "not-checked-out" || s.state === "other-commit" && was.get(s.path) !== "other-commit"
     );
     if (stale.length === 0) return;
-    const frag = document.createDocumentFragment();
-    const msg = document.createElement("div");
+    const frag = createFragment();
+    const msg = frag.createDiv();
     msg.textContent = stale.length === 1 ? `The submodule '${stale[0].path}' is ${describeSubmodule(stale[0])}. Update downloads it at the version this vault records.` : `${stale.length} submodules are not downloaded or not at the version this vault records. Update brings them there.`;
-    const btn = document.createElement("button");
-    btn.textContent = "Update submodules";
-    frag.append(msg, btn);
+    const btn = frag.createEl("button", { text: "Update submodules" });
     const notice = new import_obsidian20.Notice(frag, 0);
     btn.addEventListener("click", (ev) => {
       ev.stopPropagation();
@@ -18851,7 +18845,7 @@ ${err?.stderr ?? ""}`, err?.stdout)) {
       },
       identity: {
         local: nameScopes.includes("local") && emailScopes.includes("local"),
-        global: nameScopes.includes("global") || emailScopes.includes("global"),
+        hasGlobalKey: nameScopes.includes("global") || emailScopes.includes("global"),
         any: nameScopes.length > 0 && emailScopes.length > 0
       },
       globalCredHelper: helperScopes.includes("global") || helperScopes.includes("system"),
@@ -20287,7 +20281,7 @@ ${(d.fsckMissing ?? "").trim()}` : "still missing: nothing"
       "Match this companion by hand",
       [
         `1. Open the release page for ${cv} in a real browser (Chrome/Firefox): the button copies the link.`,
-        "2. From its assets, download main.js, manifest.json and styles.css into .obsidian/plugins/native-git-bridge/ (replacing the three files).",
+        `2. From its assets, download main.js, manifest.json and styles.css into ${this.app.vault.configDir}/plugins/${this.manifest.id}/ (replacing the three files).`,
         "3. Reload the plugin (Settings -> Community plugins: toggle it off and on).",
         "4. Re-run the install command from THAT plugin's settings: it is pinned to the same release, so the runner ends up matching too.",
         "Profiles, tokens and the runtime folder need no changes: the wire protocol and the profile format are the same across these releases."

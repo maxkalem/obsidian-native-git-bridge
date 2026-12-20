@@ -1041,14 +1041,10 @@ async function addRuleLine(deps: DirectDeps, file: string, line: string, what: s
 async function removeRuleLines(deps: DirectDeps, file: string, lines: readonly string[], what: string): Promise<void> {
   const current = await deps.readText(file);
   if (current === null) return;
-  // The byte-order mark some editors put in front of the file belongs to
-  // the file, not to its first rule: it is set aside and put back.
   const bom = current.startsWith("\uFEFF") ? "\uFEFF" : "";
-  const kept = current
-    .slice(bom.length)
-    .split(/(?<=\n)/)
-    .filter((l) => !lines.includes(l.replace(/\r?\n$/, "")));
-  const next = bom + kept.join("");
+  // Keep each rule's original line ending, including a missing final newline.
+  const rules = current.slice(bom.length).match(/[^\n]*\n|[^\n]+$/g) ?? [];
+  const next = bom + rules.filter((line) => !lines.includes(line.replace(/\r?\n$/, ""))).join("");
   if (next === current) return;
   if (!(await deps.writeText(file, next))) throw fail("GIT_FAILED", `Could not write ${what}.`);
 }
@@ -1076,7 +1072,7 @@ async function actionExcludeRemove(req: BridgeRequest, deps: DirectDeps): Promis
  */
 export function validIgnorePattern(p: string): boolean {
   if (p === "" || p.length > 512) return false;
-  // eslint-disable-next-line no-control-regex
+  // eslint-disable-next-line no-control-regex -- A pattern must fit on one line without control bytes.
   return !/[\u0000-\u001f\u007f]/.test(p);
 }
 
@@ -1138,15 +1134,7 @@ async function actionSparseReapply(deps: DirectDeps): Promise<Record<string, str
   };
 }
 
-/**
- * Write a list of sparse patterns and prove the write. After `git
- * sparse-checkout set` the file is read back and three things must hold:
- * the include-everything base `/*` is there, neither `!/*/` nor `!/*` is
- * (either one hides far more than was asked), and cone mode is off. If one
- * fails, git wrote something other than what was asked: the previous file
- * and settings are put back, or sparse is switched off again when it was
- * off before, and the action fails quoting what git wrote. No second write.
- */
+/** Restore the previous sparse settings if Git changes the base rule or enables cone mode. */
 async function sparseWriteVerified(deps: DirectDeps, patterns: readonly string[]): Promise<void> {
   const wasEnabled = await out(deps, ["config", "--get", "core.sparseCheckout"]);
   const wasCone = await out(deps, ["config", "--get", "core.sparseCheckoutCone"]);
@@ -1762,7 +1750,8 @@ async function actionCloneIntoVault(req: BridgeRequest, deps: DirectDeps, here: 
   const filter = strArg(req, "filter");
   if (filter !== "" && filter !== "blob:none") throw fail("BAD_REQUEST", "Invalid filter (only blob:none).");
   const rawDepth = req.args["depth"];
-  const depth = rawDepth === undefined || rawDepth === null || rawDepth === "" ? "" : String(rawDepth);
+  const depth = typeof rawDepth === "number" ? String(rawDepth) : rawDepth ?? "";
+  if (typeof depth !== "string") throw fail("BAD_REQUEST", "Invalid depth.");
   if (depth !== "" && !/^[0-9]+$/.test(depth)) throw fail("BAD_REQUEST", "Invalid depth.");
 
   const tmp = deps.resolve(deps.runtimeDir, "clone-tmp");
@@ -2378,17 +2367,7 @@ async function actionRepairDeepen(deps: DirectDeps): Promise<Record<string, stri
   return { ...(await collectStatusFields(deps)), historyCut: cut, deepenedBy: String(total) };
 }
 
-/**
- * The way out of a sparse definition in git's own default state (`/*` and
- * `!/*/`, which hides everything below the top level) or one that lost its
- * include-everything base. Every exclusion is kept, `!/*/` is dropped, `/*`
- * is put first, and the result goes through the verified write.
- *
- * A definition that holds anything this plugin does not write, an include
- * line other than `/*` or the exclude-everything `!/*`, is somebody's own
- * setup: refused, quoted, nothing changed. And before any rewrite the
- * previous file is copied beside itself, because it is in no commit.
- */
+/** Back up the sparse file before restoring the base rule. Leave custom includes alone. */
 async function actionRepairSparseDefinition(deps: DirectDeps): Promise<Record<string, string>> {
   await refuseConeSparse(deps);
   if ((await out(deps, ["config", "--get", "core.sparseCheckout"])) !== "true") {
@@ -2424,7 +2403,7 @@ export function validRelPath(p: string): boolean {
   const segments = p.split("/");
   if (segments.includes("..")) return false;
   if (segments.some((s) => s.toLowerCase() === ".git")) return false;
-  // eslint-disable-next-line no-control-regex
+  // eslint-disable-next-line no-control-regex -- Match the runner restrictions on ASCII control bytes.
   if (/[\u0000-\u001f\u007f]/.test(p)) return false;
   return true;
 }

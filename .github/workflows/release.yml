@@ -43,13 +43,8 @@ jobs:
           git --version
           npm run test:e2e
 
-      # Same stamp as the committed main.js, or the comparison below fails on
-      # the banner alone (see build-plugin.yml).
       - name: Check versions and build plugin
-        run: |
-          NGB_BUILD_STAMP=$(sed -n 's/^Build: //p' main.js | head -n 1)
-          [ -n "$NGB_BUILD_STAMP" ] || { echo "::error::main.js carries no Build: line."; exit 1; }
-          NGB_BUILD_STAMP="$NGB_BUILD_STAMP" npm run build
+        run: npm run build -- --reuse-stamp
 
       # Check the reproducible build before adding the optional OAuth credential.
       - name: Committed artifacts must match the build exactly
@@ -69,8 +64,7 @@ jobs:
             echo "::warning::No NGB_GITHUB_OAUTH_SECRET: GitHub sign-in in this release is by access token only."
             exit 0
           fi
-          NGB_BUILD_STAMP=$(sed -n 's/^Build: //p' main.js | head -n 1)
-          NGB_BUILD_STAMP="$NGB_BUILD_STAMP" NGB_GITHUB_OAUTH_SECRET="$NGB_GITHUB_OAUTH_SECRET" npm run build
+          npm run build -- --reuse-stamp
 
       - name: Attest build provenance for the plugin assets
         uses: actions/attest-build-provenance@v2

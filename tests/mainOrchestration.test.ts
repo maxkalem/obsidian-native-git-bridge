@@ -264,6 +264,8 @@ function installGlobals(runner: FakeRunner): void {
     createElement: () => ({ href: "", rel: "", click: () => undefined, remove: () => undefined }),
     body: { appendChild: () => undefined },
   };
+  (globalThis as Any).activeDocument = document;
+  (globalThis as Any).window.document = document;
 }
 
 interface Harness {
@@ -3283,6 +3285,14 @@ describe("the settings tab, declared (getSettingDefinitions)", () => {
 });
 
 describe("companion update advice", () => {
+  it("shows the vault's configured plugin folder for a manual install", async () => {
+    const h = await loadPlugin();
+    h.app.vault.configDir = ".mobile";
+    h.plugin.onCompanionAck("run", "1", "0.3.0");
+    h.plugin.cmdStayOnCompanion();
+    expect(__modalBodies.join("\n")).toContain(".mobile/plugins/native-git-bridge/");
+  });
+
   it("does not call a companion outdated just because it answered", async () => {
     const h = await loadPlugin();
     // Harness manifest is 0.6.7; an ack with the SAME version is a healthy pair.

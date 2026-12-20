@@ -204,7 +204,7 @@ describe("decideStaleLock", () => {
 describe("planRepair", () => {
   const base = (over: Partial<RepairTriageFacts> = {}): RepairTriageFacts => ({
     lock: { lockExists: false, lockAgeSeconds: null, liveGit: false, liveProcesses: [] },
-    identity: { local: true, global: false, any: true },
+    identity: { local: true, hasGlobalKey: false, any: true },
     globalCredHelper: false,
     localCredHelper: true,
     sparse: { enabled: true, cone: false, hasBase: true, hasEmptyingDefault: false, foreign: false },
@@ -221,7 +221,7 @@ describe("planRepair", () => {
     const plan = planRepair(
       base({
         historyCut: true,
-        identity: { local: false, global: false, any: false },
+        identity: { local: false, hasGlobalKey: false, any: false },
         rescueBranches: ["ngb-rescue-20261219T000000Z"],
       })
     );
@@ -239,7 +239,7 @@ describe("planRepair", () => {
   it("replays the phone: no local identity means offer-set, and nothing else", () => {
     const plan = planRepair(
       base({
-        identity: { local: false, global: true, any: true },
+        identity: { local: false, hasGlobalKey: true, any: true },
         sparse: { enabled: false, cone: false, hasBase: false, hasEmptyingDefault: false, foreign: false },
       })
     );
@@ -247,11 +247,11 @@ describe("planRepair", () => {
   });
 
   it("offers the global removal ONLY beside an existing local identity", () => {
-    expect(planRepair(base({ identity: { local: true, global: true, any: true } }))).toEqual([
+    expect(planRepair(base({ identity: { local: true, hasGlobalKey: true, any: true } }))).toEqual([
       { step: "identity", act: "offer-drop-global" },
     ]);
     // No identity anywhere: set first; removal is never on the plan.
-    const plan = planRepair(base({ identity: { local: false, global: false, any: false } }));
+    const plan = planRepair(base({ identity: { local: false, hasGlobalKey: false, any: false } }));
     expect(plan).toEqual([{ step: "identity", act: "offer-set" }]);
   });
 
@@ -298,7 +298,7 @@ describe("planRepair", () => {
     const plan = planRepair(
       base({
         lock: { lockExists: true, lockAgeSeconds: 9999, liveGit: false, liveProcesses: [] },
-        identity: { local: false, global: true, any: true },
+        identity: { local: false, hasGlobalKey: true, any: true },
         globalCredHelper: true,
         sparse: { enabled: true, cone: false, hasBase: true, hasEmptyingDefault: true, foreign: false },
         rescueBranches: ["ngb-rescue-20260810T235946Z"],

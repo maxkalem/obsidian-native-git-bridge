@@ -1,5 +1,5 @@
 import { createRequire } from "node:module";
-import { beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it, vi } from "vitest";
 import { nodeExec, type Exec } from "../src/desktop/gitExec";
 
 // The real `nodeExec` against real processes: the limit by silence is timers
@@ -7,7 +7,7 @@ import { nodeExec, type Exec } from "../src/desktop/gitExec";
 describe("nodeExec", { timeout: 30_000 }, () => {
   let exec: Exec;
   beforeAll(() => {
-    (globalThis as { require?: unknown }).require = createRequire(import.meta.url);
+    vi.stubGlobal("window", { require: createRequire(import.meta.url), setTimeout, clearTimeout });
     exec = nodeExec()!;
   });
   const node = (script: string, opts: Parameters<Exec>[2]) => exec(process.execPath, ["-e", script], opts);
@@ -42,7 +42,7 @@ describe("nodeExec", { timeout: 30_000 }, () => {
 
 describe("nodeExec ends everything it started", { timeout: 30_000 }, () => {
   it("stops a program together with the program that one started", async () => {
-    (globalThis as { require?: unknown }).require = createRequire(import.meta.url);
+    vi.stubGlobal("window", { require: createRequire(import.meta.url), setTimeout, clearTimeout });
     const exec = nodeExec()!;
     // The parent starts a child that holds the output open and would run for
     // a minute. Ending only the parent left this call waiting for the child.

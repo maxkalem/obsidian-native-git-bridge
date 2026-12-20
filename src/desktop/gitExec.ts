@@ -77,8 +77,9 @@ export function idleStopNote(idleTimeoutMs: number): string {
 
 /** Look up require at call time so the plugin loads in environments without Node. */
 export function nodeRequire(): NodeRequire | null {
-  const g = globalThis as { require?: unknown };
-  return typeof g.require === "function" ? (g.require as NodeRequire) : null;
+  if (typeof window === "undefined") return null;
+  const { require } = window as Window & { require?: NodeRequire };
+  return typeof require === "function" ? require : null;
 }
 
 /** The real thing. Null where there is no Node to run a process with. */
@@ -123,15 +124,15 @@ export function nodeExec(): Exec | null {
       // A child can keep output pipes open after its parent exits. Bound the
       // wait and return the output collected so far.
       const giveUpWaiting = (note: string): void => {
-        setTimeout(() => {
-          if (idleTimer !== null) clearTimeout(idleTimer);
-          if (totalTimer !== null) clearTimeout(totalTimer);
+        window.setTimeout(() => {
+          if (idleTimer !== null) window.clearTimeout(idleTimer);
+          if (totalTimer !== null) window.clearTimeout(totalTimer);
           resolve({ code: -1, stdout: "", stderr: errSoFar === "" ? note : `${errSoFar}\n${note}` });
         }, STOP_ANSWER_MS);
       };
-      let idleTimer: ReturnType<typeof setTimeout> | null = null;
+      let idleTimer: number | null = null;
       let idleStopped = false;
-      let totalTimer: ReturnType<typeof setTimeout> | null = null;
+      let totalTimer: number | null = null;
       let timedOut = false;
       const child = cp.execFile(
         file,
@@ -147,8 +148,8 @@ export function nodeExec(): Exec | null {
           const stdout =
             typeof rawOut === "string" ? rawOut : (rawOut?.toString(opts.stdoutBase64 ? "base64" : "utf8") ?? "");
           const stderr = typeof rawErr === "string" ? rawErr : (rawErr?.toString("utf8") ?? "");
-          if (idleTimer !== null) clearTimeout(idleTimer);
-          if (totalTimer !== null) clearTimeout(totalTimer);
+          if (idleTimer !== null) window.clearTimeout(idleTimer);
+          if (totalTimer !== null) window.clearTimeout(totalTimer);
           if (timedOut && !idleStopped) {
             const note = `(timed out after ${Math.round((opts.timeoutMs ?? 0) / 1000)}s)`;
             resolve({ code: -1, stdout, stderr: stderr === "" ? note : `${stderr}\n${note}` });
@@ -176,8 +177,8 @@ export function nodeExec(): Exec | null {
       const idleMs = opts.idleTimeoutMs ?? 0;
       const alive = (): void => {
         if (idleMs <= 0) return;
-        if (idleTimer !== null) clearTimeout(idleTimer);
-        idleTimer = setTimeout(() => {
+        if (idleTimer !== null) window.clearTimeout(idleTimer);
+        idleTimer = window.setTimeout(() => {
           idleStopped = true;
           stop(child);
           giveUpWaiting(idleStopNote(idleMs));
@@ -185,7 +186,7 @@ export function nodeExec(): Exec | null {
       };
       alive();
       if ((opts.timeoutMs ?? 0) > 0) {
-        totalTimer = setTimeout(() => {
+        totalTimer = window.setTimeout(() => {
           timedOut = true;
           stop(child);
           giveUpWaiting(`(timed out after ${Math.round((opts.timeoutMs ?? 0) / 1000)}s)`);

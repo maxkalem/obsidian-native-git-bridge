@@ -27,7 +27,7 @@ export const ROOTS_COINCIDE: RootOffset = { kind: "same" };
 export function normalizeOffset(raw: string): string | null {
   const s = raw.trim().replace(/^\.\//, "").replace(/^\/+|\/+$/g, "");
   if (s === "" || s.length > 512) return null;
-  // eslint-disable-next-line no-control-regex
+  // eslint-disable-next-line no-control-regex -- Control bytes can break the Termux profile format.
   if (/[\\"\x00-\x1f\x7f]/.test(s)) return null;
   const parts = s.split("/");
   if (parts.some((p) => p === "" || p === "." || p === "..")) return null;

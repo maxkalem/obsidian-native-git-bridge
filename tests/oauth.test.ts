@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   authorizeUrl,
   exchangeCode,
@@ -28,6 +28,7 @@ describe("OAuth providers", () => {
   });
 
   it("builds the authorize address with PKCE, state and the chosen account", async () => {
+    vi.stubGlobal("window", { crypto });
     const { verifier, challenge } = await pkcePair();
     expect(verifier).toMatch(/^[A-Za-z0-9_-]{43}$/);
     const u = new URL(authorizeUrl(oauthProviderFor("github.com", apps)!, "http://127.0.0.1:5555/callback", "st", challenge, "maxkalem"));

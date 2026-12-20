@@ -1158,6 +1158,13 @@ describe.skipIf(!haveGit)("ignore rules, stop-tracking and the sparse check agai
     g("checkout", "-q", "--", ".gitignore");
   });
 
+  it("preserves blank lines and mixed endings when the final rule has no newline", async () => {
+    writeFileSync(file(".gitignore"), "\uFEFFkeep\r\n*.log\n\nother\n*.log");
+    await run("gitignore-remove", { pattern: "*.log" });
+    expect(text(".gitignore")).toBe("\uFEFFkeep\r\n\nother\n");
+    g("checkout", "-q", "--", ".gitignore");
+  });
+
   it("reads and changes a .gitignore that starts with a byte-order mark", async () => {
     writeFileSync(file(".gitignore"), "\uFEFF*.log\nbuild/\n");
     let res = await run("gitignore-list");

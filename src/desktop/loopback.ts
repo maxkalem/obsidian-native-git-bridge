@@ -62,9 +62,9 @@ export async function openLoopback(
     });
   });
   if (bound === null) return null;
-  const timer = setTimeout(() => finish({ error: "timeout" }), timeoutMs);
+  const timer = window.setTimeout(() => finish({ error: "timeout" }), timeoutMs);
   const close = (): void => {
-    clearTimeout(timer);
+    window.clearTimeout(timer);
     try {
       server.close();
     } catch {

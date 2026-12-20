@@ -1,7 +1,8 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createRequire } from "node:module";
 import { openLoopback } from "../src/desktop/loopback";
 
+vi.stubGlobal("window", { setTimeout, clearTimeout });
 const http = createRequire(import.meta.url)("http");
 
 describe("the loopback address the browser returns to", () => {

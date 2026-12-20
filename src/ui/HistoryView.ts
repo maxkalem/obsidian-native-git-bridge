@@ -489,26 +489,19 @@ export class HistoryView extends ItemView {
     graph.style.width = `${width}px`;
     if (width === 0) return;
     const height = list.offsetHeight;
-    // Plain DOM calls with the class as an attribute. Obsidian's helper sets
-    // `className`, which an SVG element does not let anyone assign: the first
-    // build drew nothing at all for that reason.
-    const doc = graph.ownerDocument;
-    const el = (parent: Element, tag: string, attrs: Record<string, string | number>): Element => {
-      const node = doc.createElementNS("http://www.w3.org/2000/svg", tag);
-      for (const [name, value] of Object.entries(attrs)) node.setAttribute(name, String(value));
-      parent.appendChild(node);
-      return node;
-    };
-    const svg = el(graph, "svg", {
-      class: "ngb-hist-graph-svg",
-      width,
-      height,
-      viewBox: `0 0 ${width} ${height}`,
+    // SVG className is read-only. Set the class through the attribute map.
+    const svg = graph.createSvg("svg", {
+      attr: {
+        class: "ngb-hist-graph-svg",
+        width,
+        height,
+        viewBox: `0 0 ${width} ${height}`,
+      },
     });
     layout.rows.forEach((row, i) => {
       const wrap = this.commitEls[i];
       const header = wrap?.firstElementChild;
-      if (!wrap || !(header instanceof HTMLElement)) return;
+      if (!wrap || !header?.instanceOf(HTMLElement)) return;
       const next = this.commitEls[i + 1];
       const box = {
         top: wrap.offsetTop,
@@ -527,13 +520,17 @@ export class HistoryView extends ItemView {
             ? undefined
             : pending[i]?.get(stroke.lane);
         const extra = side === undefined ? "" : side === "mine" ? " ngb-lane-pending" : " ngb-lane-pending ngb-lane-theirs";
-        el(svg, "path", { class: `ngb-lane ngb-lane-${stroke.lane % LANE_COLORS}${extra}`, d: stroke.d });
+        svg.createSvg("path", {
+          attr: { class: `ngb-lane ngb-lane-${stroke.lane % LANE_COLORS}${extra}`, d: stroke.d },
+        });
       }
-      el(svg, "circle", {
-        class: mergeRow ? "ngb-lane-dot ngb-lane-merge-dot" : `ngb-lane-dot ngb-lane-${row.lane % LANE_COLORS}`,
-        cx: laneX(row.lane),
-        cy: box.dot,
-        r: mergeRow ? LANE_DOT_RADIUS + 0.75 : LANE_DOT_RADIUS,
+      svg.createSvg("circle", {
+        attr: {
+          class: mergeRow ? "ngb-lane-dot ngb-lane-merge-dot" : `ngb-lane-dot ngb-lane-${row.lane % LANE_COLORS}`,
+          cx: laneX(row.lane),
+          cy: box.dot,
+          r: mergeRow ? LANE_DOT_RADIUS + 0.75 : LANE_DOT_RADIUS,
+        },
       });
     });
   }

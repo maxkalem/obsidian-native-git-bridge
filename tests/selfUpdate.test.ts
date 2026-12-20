@@ -1,18 +1,24 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { compareBuilds, mayReloadNow, readBuildStamp } from "../src/ops/selfUpdate";
 
-/**
- * The plugin's own main.js can change under its running code: an update from
- * Community plugins, or a pull that brings the plugin folder from another
- * device. The build stamp in the banner is what tells the two builds apart.
- */
 describe("readBuildStamp", () => {
-  it("reads the stamp from the banner esbuild writes", () => {
-    const head = "/*\nObsidian Native Git Bridge - bundled output.\nBuild: 261219.1550669\n*/\nvar x = 1;";
-    expect(readBuildStamp(head)).toBe("261219.1550669");
+  it("reads the stamp from the shipped bundle without a header", () => {
+    const bundle = readFileSync(new URL("../main.js", import.meta.url), "utf8");
+    expect(bundle.startsWith("/*")).toBe(false);
+    expect(readBuildStamp(bundle)).toMatch(/^\d{6}\.\d{7}$/);
   });
 
-  it("finds nothing in a file without a banner, or with the stamp far below it", () => {
+  it("prefers the compiled stamp over a stale header", () => {
+    const code = '/*\nBuild: 261201.0900000\n*/\nvar BUILD_STAMP = true ? "261219.1550669" : "dev";';
+    expect(readBuildStamp(code)).toBe("261219.1550669");
+  });
+
+  it("recognizes an older release after a rollback", () => {
+    expect(readBuildStamp("/*\nBuild: 261219.1550669\n*/")).toBe("261219.1550669");
+  });
+
+  it("ignores invalid stamps and unrelated text", () => {
     expect(readBuildStamp("var BUILD_STAMP = 1;")).toBeNull();
     expect(readBuildStamp("x".repeat(1000) + "Build: 261219.1550669")).toBeNull();
     expect(readBuildStamp("Build: dev")).toBeNull();

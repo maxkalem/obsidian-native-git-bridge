@@ -139,7 +139,7 @@ export interface LoginRoute {
 
 /** The host in git's "could not read Password for 'https://user@host'" line, lowercased, or "". */
 export function hostFromCredentialError(text: string): string {
-  const m = /for '(?:[a-z+]+:\/\/)?(?:[^@'\/]*@)?([^\/':]+)/i.exec(text);
+  const m = /for '(?:[a-z+]+:\/\/)?(?:[^@'/]*@)?([^/':]+)/i.exec(text);
   return m === null ? "" : (m[1] ?? "").toLowerCase();
 }
 

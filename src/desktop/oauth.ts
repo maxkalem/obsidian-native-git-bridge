@@ -106,14 +106,14 @@ function base64url(bytes: Uint8Array): string {
 
 export function randomToken(bytes = 32): string {
   const a = new Uint8Array(bytes);
-  globalThis.crypto.getRandomValues(a);
+  window.crypto.getRandomValues(a);
   return base64url(a);
 }
 
 /** A PKCE verifier and its S256 challenge. */
 export async function pkcePair(): Promise<{ verifier: string; challenge: string }> {
   const verifier = randomToken(32);
-  const digest = await globalThis.crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier));
+  const digest = await window.crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier));
   return { verifier, challenge: base64url(new Uint8Array(digest)) };
 }
 

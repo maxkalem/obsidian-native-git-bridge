@@ -3,13 +3,11 @@
  * loaded. Compare the fixed-width build stamps to detect a newer build.
  */
 
-/** How far into main.js the banner may be: it is the file's first comment. */
-const BANNER_CHARS = 400;
-
-/** The build stamp from the head of a main.js, or null when there is none. */
 export function readBuildStamp(mainJs: string): string | null {
-  const m = /\bBuild: (\d{6}\.\d{7})\b/.exec(mainJs.slice(0, BANNER_CHARS));
-  return m ? m[1]! : null;
+  const stamp = /^var BUILD_STAMP = (?:true \? )?"(\d{6}\.\d{7})"/m.exec(mainJs);
+  if (stamp) return stamp[1] ?? null;
+  // Older releases stored the stamp in the opening comment.
+  return /^Build: (\d{6}\.\d{7})\r?$/m.exec(mainJs.slice(0, 400))?.[1] ?? null;
 }
 
 export type SelfUpdateVerdict =

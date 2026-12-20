@@ -145,7 +145,7 @@ describe("group header counts agree with the rows under them", () => {
     expect(__findAllByClass(c, "ngb-sv-file")).toHaveLength(DEFAULT_ROWS_PER_GROUP);
     const more = __findAllByClass(c, "ngb-sv-more-children");
     expect(more).toHaveLength(1);
-    expect(more[0].textContent).toBe(`${DEFAULT_ROWS_PER_GROUP}/2415 rows • Tap for more`);
+    expect(__textOf(more[0])).toBe(`${DEFAULT_ROWS_PER_GROUP}/2415 rows • Tap for more`);
     expect(__findAllByClass(c, "ngb-sv-count").map((e: Any) => e.textContent)).toContain("2.4k");
   });
 
@@ -177,7 +177,7 @@ describe("group header counts agree with the rows under them", () => {
     expect(more[0].hasClass("ngb-sv-file")).toBe(true);
     // The whole folder, not the cap's own number: an earlier version expanded
     // only as many children as the ceiling allowed and then reported that.
-    expect(more[0].textContent).toBe(`${DEFAULT_ROWS_PER_GROUP}/500 files • Tap for more`);
+    expect(__textOf(more[0])).toBe(`${DEFAULT_ROWS_PER_GROUP}/500 files • Tap for more`);
   });
 
   it("gives each tree folder its own budget and its own control", () => {
@@ -215,7 +215,7 @@ describe("group header counts agree with the rows under them", () => {
     // 2 rows per page, ten pages: twenty rows and no more.
     expect(__findAllByClass(c, "ngb-sv-file")).toHaveLength(2 * GROUP_PAGES_CEILING);
     const more = __findAllByClass(c, "ngb-sv-more-children");
-    expect(more.some((e: Any) => e.textContent.endsWith("rows • Tap for more"))).toBe(true);
+    expect(more.some((e: Any) => __textOf(e).endsWith("rows • Tap for more"))).toBe(true);
   });
 
   it("budgets every group separately, so one long group cannot starve another", () => {

@@ -174,11 +174,8 @@ import {
   type RootOffset,
 } from "./git/repoRoot";
 import {
-  DEFAULT_AUTO_COMMIT_TEMPLATE,
   DEFAULT_COMMIT_DATE_FORMAT,
   DEFAULT_COMMIT_TEMPLATES,
-  DEFAULT_SYNC_ON_CLOSE_TEMPLATE,
-  DEFAULT_SYNC_TEMPLATE,
   pushRecentMessage,
   renderCommitTemplate,
 } from "./git/commitMessage";
@@ -885,9 +882,7 @@ export default class NativeGitBridgePlugin extends Plugin {
     const verdict = compareBuilds(BUILD_STAMP, readBuildStamp(text));
     if (verdict.kind !== "differs" || verdict.onDisk === this.selfUpdateSeen) return;
     this.selfUpdateSeen = verdict.onDisk;
-    // A reload into this very build already happened and the code still
-    // runs another stamp: the file's banner and its code disagree (a
-    // hand-edited or half-written main.js). Reloading again would loop.
+    // Avoid a reload loop if the last attempt left the same build running.
     if (this.selfStore("get") === verdict.onDisk) {
       this.log.add(
         "warn",
@@ -905,14 +900,12 @@ export default class NativeGitBridgePlugin extends Plugin {
       this.reloadSelfWhenIdle(verdict.onDisk);
       return;
     }
-    const frag = document.createDocumentFragment();
-    const msg = document.createElement("div");
+    const frag = createFragment();
+    const msg = frag.createDiv();
     msg.textContent = verdict.newer
       ? `Native Git Bridge was updated in this vault (build ${verdict.onDisk}); the one running is build ${verdict.running}. Reload it to use the new one.`
       : `The Native Git Bridge files in this vault are an older build (${verdict.onDisk}) than the one running (${verdict.running}), probably from a pull. Reloading runs the files in the vault.`;
-    const btn = document.createElement("button");
-    btn.textContent = "Reload plugin";
-    frag.append(msg, btn);
+    const btn = frag.createEl("button", { text: "Reload plugin" });
     // 0: it stays until pressed or dismissed; a reload is the user's moment.
     const notice = new Notice(frag, 0);
     btn.addEventListener("click", (ev) => {
@@ -1108,12 +1101,12 @@ export default class NativeGitBridgePlugin extends Plugin {
     const submoduleMenu = scope.kind === "file" || scope.kind === "folder";
     if (head !== null) {
       menu.addItem((i) => {
-        const frag = createFragment((f) => {
-          const box = f.createDiv({ cls: "ngb-menu-head" });
-          if (head.dir !== "") box.createDiv({ cls: "ngb-menu-head-dir", text: head.dir });
-          box.createDiv({ cls: "ngb-menu-head-name", text: head.name });
-        });
+        const frag = createFragment();
+        const box = frag.createDiv({ cls: "ngb-menu-head" });
+        if (head.dir !== "") box.createDiv({ cls: "ngb-menu-head-dir", text: head.dir });
+        box.createDiv({ cls: "ngb-menu-head-name", text: head.name });
         i.setTitle(frag).setIsLabel(true);
+        box.closest(".menu-item-title")?.addClass("ngb-menu-head-title");
       });
       menu.addSeparator();
     }
@@ -1415,9 +1408,8 @@ export default class NativeGitBridgePlugin extends Plugin {
   }
 
   private async maybeAutoStatus(): Promise<void> {
-    const s = this.deviceSettings;
     if (!this.bridgeReady()) return;
-    if (document.visibilityState === "hidden") return;
+    if (activeDocument.visibilityState === "hidden") return;
     if (this.lock.active || this.runningAction !== null) return;
     if (this.app.workspace.getLeavesOfType(NGB_STATUS_VIEW).length === 0) return;
     // The periodic sync is due in the same moment: it reads the status itself,
@@ -1456,8 +1448,9 @@ export default class NativeGitBridgePlugin extends Plugin {
     // visibilitychange as a fallback and suppress duplicate requests within the minimum
     // interval.
     this.registerDomEvent(window, "blur", () => this.onLeavingForeground("blur"));
-    this.registerDomEvent(document, "visibilitychange", () => {
-      if (document.visibilityState === "hidden") this.onLeavingForeground("hide");
+    const mainDoc = window.document;
+    this.registerDomEvent(mainDoc, "visibilitychange", () => {
+      if (mainDoc.visibilityState === "hidden") this.onLeavingForeground("hide");
       else void this.onReturnToForeground();
     });
   }
@@ -3474,7 +3467,8 @@ export default class NativeGitBridgePlugin extends Plugin {
     this.store.removeValue(REPAIR_JOB_KEY);
     let step = "";
     try {
-      step = String((JSON.parse(raw) as { step?: unknown }).step ?? "");
+      const saved = JSON.parse(raw) as { step?: unknown };
+      if (typeof saved.step === "string") step = saved.step;
     } catch {
       /* an unreadable record still deserves the offer */
     }
@@ -4144,7 +4138,8 @@ export default class NativeGitBridgePlugin extends Plugin {
    */
   private awaitAppSwitch(): Promise<boolean> {
     return new Promise((resolve) => {
-      if (document.visibilityState === "hidden") return resolve(true);
+      const doc = activeDocument;
+      if (doc.visibilityState === "hidden") return resolve(true);
       const onChange = () => {
         cleanup();
         resolve(true);
@@ -4155,9 +4150,9 @@ export default class NativeGitBridgePlugin extends Plugin {
       }, this.companionProbeMs);
       const cleanup = () => {
         window.clearTimeout(timer);
-        document.removeEventListener("visibilitychange", onChange);
+        doc.removeEventListener("visibilitychange", onChange);
       };
-      document.addEventListener("visibilitychange", onChange);
+      doc.addEventListener("visibilitychange", onChange);
     });
   }
 
@@ -4707,15 +4702,13 @@ export default class NativeGitBridgePlugin extends Plugin {
       (s) => s.state === "not-checked-out" || (s.state === "other-commit" && was.get(s.path) !== "other-commit")
     );
     if (stale.length === 0) return;
-    const frag = document.createDocumentFragment();
-    const msg = document.createElement("div");
+    const frag = createFragment();
+    const msg = frag.createDiv();
     msg.textContent =
       stale.length === 1
         ? `The submodule '${stale[0]!.path}' is ${describeSubmodule(stale[0]!)}. Update downloads it at the version this vault records.`
         : `${stale.length} submodules are not downloaded or not at the version this vault records. Update brings them there.`;
-    const btn = document.createElement("button");
-    btn.textContent = "Update submodules";
-    frag.append(msg, btn);
+    const btn = frag.createEl("button", { text: "Update submodules" });
     const notice = new Notice(frag, 0);
     btn.addEventListener("click", (ev) => {
       ev.stopPropagation();
@@ -7627,7 +7620,7 @@ export default class NativeGitBridgePlugin extends Plugin {
       },
       identity: {
         local: nameScopes.includes("local") && emailScopes.includes("local"),
-        global: nameScopes.includes("global") || emailScopes.includes("global"),
+        hasGlobalKey: nameScopes.includes("global") || emailScopes.includes("global"),
         any: nameScopes.length > 0 && emailScopes.length > 0,
       },
       globalCredHelper: helperScopes.includes("global") || helperScopes.includes("system"),
@@ -9290,7 +9283,7 @@ export default class NativeGitBridgePlugin extends Plugin {
       "Match this companion by hand",
       [
         `1. Open the release page for ${cv} in a real browser (Chrome/Firefox): the button copies the link.`,
-        "2. From its assets, download main.js, manifest.json and styles.css into .obsidian/plugins/native-git-bridge/ (replacing the three files).",
+        `2. From its assets, download main.js, manifest.json and styles.css into ${this.app.vault.configDir}/plugins/${this.manifest.id}/ (replacing the three files).`,
         "3. Reload the plugin (Settings -> Community plugins: toggle it off and on).",
         "4. Re-run the install command from THAT plugin's settings: it is pinned to the same release, so the runner ends up matching too.",
         "Profiles, tokens and the runtime folder need no changes: the wire protocol and the profile format are the same across these releases.",

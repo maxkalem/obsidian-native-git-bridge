@@ -125,19 +125,14 @@ export function markInvisibles(root: HTMLElement, selector = ".d2h-code-line-ctn
     for (const node of textNodes) {
       const text = node.nodeValue ?? "";
       if (!/[ \t\r]/.test(text)) continue;
-      const frag = ctn.ownerDocument.createDocumentFragment();
+      const frag = createFragment();
       for (const part of text.split(/([ \t\r]+)/)) {
         if (part === "") continue;
         if (/^[ \t\r]+$/.test(part)) {
-          // Built with Obsidian's `createSpan` (per its own guidelines, and it
-          // uses the container's document, which matters in a popout window),
-          // then MOVED into the fragment. `createSpan` has to attach somewhere
-          // to exist, and a fragment does not carry Obsidian's helpers.
-          const span = ctn.createSpan({
+          frag.createSpan({
             cls: "ngb-ws-glyph",
             text: part.replace(/ /g, "·").replace(/\t/g, "→").replace(/\r/g, "␍"),
           });
-          frag.appendChild(span);
         } else {
           frag.appendChild(ctn.ownerDocument.createTextNode(part));
         }

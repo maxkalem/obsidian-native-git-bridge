@@ -2,18 +2,14 @@ import esbuild from "esbuild";
 import fs from "fs";
 import process from "process";
 
-/*
- * The manifest version does not identify a build: every build between two
- * releases carries the same one. The stamp does. It is UTC, yyMMdd.HHmm
- * followed by the milliseconds, written into the banner below and into the
- * log entry the plugin adds on every load, so an installed main.js can be
- * matched against the build it came from.
- *
- * NGB_BUILD_STAMP overrides it. CI passes the stamp read from the committed
- * main.js, so its fresh build can still be compared byte for byte with what
- * was committed.
- */
+// CI reuses the committed stamp for a byte-for-byte comparison.
 function buildStamp() {
+  if (process.argv.includes("--reuse-stamp")) {
+    const bundle = fs.readFileSync("main.js", "utf8");
+    const match = /^var BUILD_STAMP = (?:true \? )?"(\d{6}\.\d{7})"/m.exec(bundle);
+    if (!match) throw new Error("Missing or invalid BUILD_STAMP in main.js");
+    return match[1];
+  }
   const fromEnv = process.env.NGB_BUILD_STAMP;
   if (fromEnv !== undefined && fromEnv !== "") {
     if (!/^\d{6}\.\d{7}$/.test(fromEnv)) {
@@ -31,11 +27,6 @@ function buildStamp() {
 }
 
 const stamp = buildStamp();
-
-const banner = `/*
-Obsidian Native Git Bridge - bundled output.
-Build: ${stamp}
-*/`;
 
 const prod = process.argv[2] === "production";
 
@@ -63,7 +54,6 @@ function syncStaticFiles() {
 syncStaticFiles();
 
 const ctx = await esbuild.context({
-  banner: { js: banner },
   entryPoints: ["src/main.ts"],
   bundle: true,
   external: ["obsidian", "electron", "@codemirror/*", "@lezer/*"],

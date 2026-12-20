@@ -70,7 +70,7 @@ Run this check in a clean checkout. Use the existing stamp only for verification
 
 ```sh
 npm ci
-NGB_BUILD_STAMP="$(sed -n 's/^Build: //p' main.js | head -n 1)" npm run build
+npm run build -- --reuse-stamp
 git diff --exit-code -- main.js manifest.json styles.css versions.json native-git-bridge/
 ```
 

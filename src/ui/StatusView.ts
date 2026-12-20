@@ -851,7 +851,7 @@ export class StatusView extends ItemView {
     });
     // Short on purpose: this sits in a file list on a phone, where a sentence
     // wraps to two lines and stops looking like a control.
-    row.setText(`${shown}/${items.length} files • Tap for more`);
+    row.createSpan({ text: `${shown}/${items.length} files • Tap for more` });
     row.setAttribute(
       "aria-label",
       `Showing ${shown} of ${items.length} files here; tap to show ${Math.min(rest, this.page())} more`
@@ -890,7 +890,7 @@ export class StatusView extends ItemView {
     const row = list.createDiv({ cls: "ngb-sv-empty ngb-sv-more-children" });
     // "rows", not "files": a folder row is a row and not a file, so the unit is
     // named rather than implied. Same short shape as the per-folder control.
-    row.setText(`${shown}/${total} rows • Tap for more`);
+    row.createSpan({ text: `${shown}/${total} rows • Tap for more` });
     row.setAttribute(
       "aria-label",
       `Showing ${shown} rows of ${total} files in this group; tap to show ${Math.min(rest, page)} more`

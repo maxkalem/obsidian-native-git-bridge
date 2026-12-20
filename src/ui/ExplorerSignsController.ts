@@ -96,7 +96,7 @@ export class ExplorerSignsController {
     isFolder: boolean,
     predicted: boolean
   ): void {
-    const existing = row.querySelector(".ngb-sign") as HTMLElement | null;
+    const existing = row.querySelector<HTMLElement>(".ngb-sign");
     if (letter === "") {
       if (existing) existing.remove();
       row.removeClass("ngb-signed");

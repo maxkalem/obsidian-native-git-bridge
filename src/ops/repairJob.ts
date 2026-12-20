@@ -112,7 +112,7 @@ export interface RepairTriageFacts {
     /** Both user.name and user.email exist in the LOCAL scope. */
     local: boolean;
     /** Either key exists in the GLOBAL scope. */
-    global: boolean;
+    hasGlobalKey: boolean;
     /** Both keys resolve in SOME scope: a commit would succeed. */
     any: boolean;
   };
@@ -187,7 +187,7 @@ export function planRepair(f: RepairTriageFacts): RepairPlanItem[] {
   else if (lock.kind === "ask-kill") plan.push({ step: "lock", act: "ask-kill" });
   if (!f.identity.any || !f.identity.local) {
     plan.push({ step: "identity", act: "offer-set" });
-  } else if (f.identity.global) {
+  } else if (f.identity.hasGlobalKey) {
     plan.push({ step: "identity", act: "offer-drop-global" });
   }
   if (f.globalCredHelper) {
