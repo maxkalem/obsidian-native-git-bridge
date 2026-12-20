@@ -36,9 +36,12 @@ jobs:
       - name: Install dependencies (locked)
         run: npm ci
 
-      - name: Tests (unit + e2e)
+      - name: Unit tests (vitest)
+        run: npm test
+
+      - name: End-to-end tests (real git, sparse repo)
         run: |
-          npm test
+          git --version
           npm run test:e2e
 
       # Same stamp as the committed main.js, or the comparison below fails on

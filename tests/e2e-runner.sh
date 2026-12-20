@@ -2861,7 +2861,9 @@ git reset -q 2>/dev/null || true
 # about the operation rather than about the repository.
 # ---------------------------------------------------------------------------
 echo "# phase 13: repairing a damaged object database"
-cd "$ROOT/vault"
+cd "$ROOT/vault" || exit 1
+# A background repack can keep a second copy of the loose objects we damage here.
+git config --local maintenance.auto false || exit 1
 git checkout -- . 2>/dev/null || true
 git reset -q 2>/dev/null || true
 
@@ -3005,12 +3007,16 @@ check '[ "$(git config --get extensions.partialclone || true)" = "" ]' "…and t
 # An unpushed commit may be the only reference to a missing object. A fresh
 # clone cannot recover local-only history.
 printf 'local only\n' > Notes/local-only.md
-git add Notes/local-only.md >/dev/null 2>&1
-git commit -qm "e2e: never pushed" >/dev/null 2>&1
-ORPHAN="$(git rev-parse "HEAD^{tree}")"
-chmod -R u+w .git/objects 2>/dev/null || true
-rm -f ".git/objects/${ORPHAN:0:2}/${ORPHAN:2}"
-check '! git cat-file -e "$ORPHAN" 2>/dev/null' "an object exists nowhere, not even on the remote"
+git add Notes/local-only.md || exit 1
+git commit -qm "e2e: never pushed" || exit 1
+ORPHAN="$(git rev-parse "HEAD^{tree}")" || exit 1
+ORPHAN_FILE=".git/objects/${ORPHAN:0:2}/${ORPHAN:2}"
+if [ ! -f "$ORPHAN_FILE" ] || git -C "$ROOT/remote.git" cat-file -e "$ORPHAN" 2>/dev/null; then
+  bad "expected a loose tree that exists only in the local repository"
+  exit 1
+fi
+rm -f "$ORPHAN_FILE" || exit 1
+check '! git cat-file -e "$ORPHAN" 2>/dev/null' "the local-only tree is missing after removing its loose copy"
 
 req "r-20260810T100030Z-rep04" repair-scan "$TOKEN" '{}'
 bash "$RUNNER"
@@ -3089,6 +3095,7 @@ rm -f Notes/local-only.md
 git reset -q --hard "origin/$MAIN_BRANCH"
 git reflog expire --expire=now --all >/dev/null 2>&1 || true
 git gc -q --prune=now >/dev/null 2>&1 || true
+git config --local --unset maintenance.auto || exit 1
 
 # In a modify/delete conflict, choosing the deleted side removes the file. There
 # is no blob to check out.

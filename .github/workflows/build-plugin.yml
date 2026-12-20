@@ -24,7 +24,9 @@ jobs:
         run: npm test
 
       - name: End-to-end tests (real git, sparse repo)
-        run: npm run test:e2e
+        run: |
+          git --version
+          npm run test:e2e
 
       # The bundle carries a build stamp taken from the clock. Rebuilding with
       # the stamp of the committed main.js keeps the comparison below exact.
