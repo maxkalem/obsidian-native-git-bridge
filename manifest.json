@@ -1,7 +1,7 @@
 {
   "id": "native-git-bridge",
   "name": "Native Git Bridge",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "minAppVersion": "1.13.4",
   "description": "Use native Git for vaults on Android with Termux and on Windows, macOS and Linux with local Git. Supports sparse checkout and submodules.",
   "author": "maxkalem",

@@ -48,7 +48,7 @@ function mayReloadNow(state) {
 // src/constants.ts
 var PLUGIN_ID = "native-git-bridge";
 var PROTOCOL_VERSION = 1;
-var BUILD_STAMP = true ? "261220.0527777" : "dev";
+var BUILD_STAMP = true ? "261220.0533748" : "dev";
 var RUNNER_MIN_VERSION = 12;
 var RUNNER_SHIPPED_VERSION = 18;
 var COMPANION_MIN_VERSION = "0.4.1";
